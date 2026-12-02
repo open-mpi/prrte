@@ -213,14 +213,24 @@ other way round: PRRTE is the only party that knows when the jobs have
 finished and the nodes are free. A request carrying it is refused with
 ``PMIX_ERR_NOT_SUPPORTED``.
 
-PRRTE **sends** it when a session the scheduler instantiated is reclaimed.
-The notification carries the session id, the allocation id, and a
+PRRTE **sends** it when a session the scheduler instantiated ends, however
+it ends: its jobs finishing, a terminate, its time limit, a release by its
+allocation id, or the namespace that owns it ending. The notification
+carries the session id, the allocation id, and a
 ``PMIX_JOB_INFO_ARRAY`` for each job that ran in the session, giving that
 job's ``PMIX_NSPACE`` and ``PMIX_JOB_TERM_STATUS``. Those statuses are
 accumulated as the jobs retire, because the job objects themselves do not
-survive to the end of the session. The PRRTE-side teardown is completed
-before the notification is sent, so the claim it makes — that the resources
-have been recovered — is already true when the scheduler receives it.
+survive to the end of the session. The notification is sent only once the
+resources have been recovered: where the session's nodes go back to the
+scheduler, they are shrunk out of the DVM first, and the notification
+follows the shrink's completion, so the scheduler never grants a node that
+still has the old session's daemon on it.
+
+PRRTE also tells the scheduler when some of a session's nodes come back
+while the session goes on - nodes released from it by name, once they
+have been shrunk out of the DVM - with ``PMIX_SESSION_RETURNED``, naming
+them in ``PMIX_SESSION_RESOURCES`` (``PMIX_ALLOC_NODE_LIST``). It does so
+only with a PMIx that defines that attribute.
 
 Session lifetime
 ----------------

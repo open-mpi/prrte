@@ -134,7 +134,8 @@ static pmix_server_module_t pmix_server = {
     .group = pmix_server_group_fn,
     .allocate = pmix_server_alloc_fn,
     .client_connected2 = pmix_server_client_connected2_fn,
-    .session_control = pmix_server_session_ctrl_fn
+    .session_control = pmix_server_session_ctrl_fn,
+    .resource_block = pmix_server_resource_block_fn
 };
 
 typedef struct {
@@ -1373,6 +1374,36 @@ int pmix_server_init(void)
     PMIX_INFO_FREE(info, ninfo);
     rc = PRTE_SUCCESS;
 
+    /* A persistent system controller asked PMIx to attach to a scheduler if
+     * one is around (PMIX_CONNECT_TO_SCHEDULER, above). PMIx does so inside
+     * PMIx_server_init and makes the scheduler its primary server, but says
+     * nothing to us - the tool-connected upcall that records a scheduler
+     * attaching to US never runs for a connection we made. Left unrecorded,
+     * the first request bound for the scheduler (prte_pmix_set_scheduler)
+     * tried to attach all over again and was refused PMIX_ERR_EXISTS, and a
+     * session-control directive from the scheduler was not recognized as
+     * the scheduler's. The primary server is the first PMIx lists. */
+    if (PRTE_PROC_IS_MASTER && prte_persistent && prte_pmix_server_globals.system_controller) {
+        pmix_proc_t *servers = NULL;
+        size_t nservers = 0;
+
+        prc = PMIx_tool_get_servers(&servers, &nservers);
+        if (PMIX_SUCCESS == prc && 0 < nservers && NULL != servers) {
+            PMIX_XFER_PROCID(&prte_pmix_server_globals.scheduler, &servers[0]);
+            prte_pmix_server_globals.scheduler_connected = true;
+            prte_pmix_server_globals.scheduler_lookup_done = true;
+            PMIX_XFER_PROCID(&prte_pmix_server_globals.primary_server, &servers[0]);
+            prte_pmix_server_globals.primary_server_set = true;
+            pmix_output_verbose(2, prte_pmix_server_globals.output,
+                                "%s attached to scheduler %s at startup",
+                                PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
+                                PRTE_NAME_PRINT(&servers[0]));
+        }
+        if (NULL != servers) {
+            PMIX_PROC_FREE(servers, nservers);
+        }
+    }
+
     /* find out what version of PMIx is being used - note that
      * it is NOT an error to not be able to retrieve this
      * value as it just means the PMIx library pre-dates
@@ -1555,6 +1586,9 @@ void pmix_server_finalize(void)
     pmix_output_verbose(2, prte_pmix_server_globals.output,
                         "%s Finalizing PMIX server",
                         PRTE_NAME_PRINT(PRTE_PROC_MY_NAME));
+
+    /* queries held for a DVM that never started get their answer */
+    prte_pmix_server_drop_early_queries();
 
     /* stop receives */
     PRTE_RML_CANCEL(PRTE_NAME_WILDCARD, PRTE_RML_TAG_DIRECT_MODEX);
@@ -2902,6 +2936,18 @@ static void _relayed_session_ctrl(int sd, short args, void *cbdata)
     prte_pmix_server_session_ctrl_local(req);
 }
 
+/* Pass a relayed resource-block definition on to the scheduler from the
+ * progress thread: doing so may attach to the scheduler, which is no work for
+ * an RML receive callback, so it is posted like the branches above */
+static void _relayed_resblk(int sd, short args, void *cbdata)
+{
+    prte_pmix_server_req_t *req = (prte_pmix_server_req_t *) cbdata;
+    PRTE_HIDE_UNUSED_PARAMS(sd, args);
+
+    PMIX_ACQUIRE_OBJECT(req);
+    prte_pmix_server_resource_block_forward(req);
+}
+
 static void send_alloc_resp(pmix_status_t status,
                             pmix_info_t info[], size_t ninfo,
                             void *cbdata,
@@ -2989,6 +3035,10 @@ static void pmix_server_sched(int status, pmix_proc_t *sender,
     prte_pmix_server_req_t *req = NULL;
     size_t ctxid;
     int refid;
+    pmix_resource_block_directive_t rbdir = 0;
+    char *block = NULL;
+    pmix_resource_unit_t *units = NULL;
+    size_t nunits = 0;
     PRTE_HIDE_UNUSED_PARAMS(status, tg, cbdata);
 
     /* unpack the command */
@@ -3029,6 +3079,38 @@ static void pmix_server_sched(int status, pmix_proc_t *sender,
         /* session control request */
         cnt = 1;
         rc = PMIx_Data_unpack(NULL, buffer, &sessionID, &cnt, PMIX_UINT32);
+        if (PMIX_SUCCESS != rc) {
+            PMIX_ERROR_LOG(rc);
+            goto reply;
+        }
+    } else if (PRTE_PMIX_RESBLK == cmd) {
+        /* a resource-block definition: the directive, the block's name and
+         * its units - see the matching pack in prte_server_send_request() */
+        cnt = 1;
+        rc = PMIx_Data_unpack(NULL, buffer, &rbdir, &cnt, PMIX_RESBLOCK_DIRECTIVE);
+        if (PMIX_SUCCESS == rc) {
+            cnt = 1;
+            rc = PMIx_Data_unpack(NULL, buffer, &block, &cnt, PMIX_STRING);
+        }
+        if (PMIX_SUCCESS == rc && NULL == block) {
+            rc = PMIX_ERR_BAD_PARAM;
+        }
+        if (PMIX_SUCCESS == rc) {
+            cnt = 1;
+            rc = PMIx_Data_unpack(NULL, buffer, &nunits, &cnt, PMIX_SIZE);
+        }
+        if (PMIX_SUCCESS == rc && !prte_pmix_count_fits(buffer, nunits)) {
+            rc = PMIX_ERR_BAD_PARAM;
+        }
+        if (PMIX_SUCCESS == rc && 0 < nunits) {
+            units = PMIx_Resource_unit_create(nunits);
+            if (NULL == units) {
+                rc = PMIX_ERR_NOMEM;
+            } else {
+                cnt = (int32_t) nunits;
+                rc = PMIx_Data_unpack(NULL, buffer, units, &cnt, PMIX_RESOURCE_UNIT);
+            }
+        }
         if (PMIX_SUCCESS != rc) {
             PMIX_ERROR_LOG(rc);
             goto reply;
@@ -3104,6 +3186,34 @@ static void pmix_server_sched(int status, pmix_proc_t *sender,
         /* the reply is packed after a thread shift, so the array is handed
          * over with a release function rather than freed here */
         send_alloc_resp(PMIX_SUCCESS, ctxinfo, 1, req, ctxid_relfn, ctxinfo);
+        return;
+    }
+
+    if (PRTE_PMIX_RESBLK == cmd) {
+        req = PMIX_NEW(prte_pmix_server_req_t);
+        pmix_asprintf(&req->operation, "RESOURCE BLOCK: %s %s",
+                      PMIx_Resource_block_directive_string(rbdir), block);
+        req->rbdir = rbdir;
+        req->block = block;
+        block = NULL;
+        req->units = units;
+        req->nunits = nunits;
+        units = NULL;
+        req->remote_index = refid;
+        req->copy = true;
+        req->info = info;
+        req->ninfo = ninfo;
+        PMIX_PROC_LOAD(&req->proxy, sender->nspace, sender->rank);
+        PMIX_PROC_LOAD(&req->tproc, source.nspace, source.rank);
+        /* answered through send_alloc_resp, which takes the reference the
+         * request was created with - so, as on the session-control branch
+         * below, no extra retain */
+        req->local_index = pmix_pointer_array_add(&prte_pmix_server_globals.local_reqs, req);
+        req->infocbfunc = send_alloc_resp;
+        req->cbdata = req;
+        prte_event_set(prte_event_base, &req->ev, -1, PRTE_EV_WRITE, _relayed_resblk, req);
+        PMIX_POST_OBJECT(req);
+        prte_event_active(&req->ev, PRTE_EV_WRITE, 1);
         return;
     }
 
@@ -3208,6 +3318,10 @@ reply:
         send_sched_error(sender, refid, rc);
         if (0 < ninfo) {
             PMIX_INFO_FREE(info, ninfo);
+        }
+        free(block);
+        if (NULL != units) {
+            PMIx_Resource_unit_free(units, nunits);
         }
     } else {
         /* send an error response */
@@ -3326,6 +3440,7 @@ static void rqcon(prte_pmix_server_req_t *p)
     p->copy = false;
     p->dvm_held = false;
     p->answer_when_queued = false;
+    memset(&p->submitted, 0, sizeof(p->submitted));
     p->moncopy = false;
     p->dircopy = false;
     p->alloc_gid_named = false;
@@ -3337,6 +3452,10 @@ static void rqcon(prte_pmix_server_req_t *p)
     p->pid = 0;
     p->allocdir = 0;
     p->sessionID = UINT32_MAX;
+    p->rbdir = 0;
+    p->block = NULL;
+    p->units = NULL;
+    p->nunits = 0;
     p->info = NULL;
     p->ninfo = 0;
     p->monitor = NULL;
@@ -3390,6 +3509,12 @@ static void rqdes(prte_pmix_server_req_t *p)
     }
     if (NULL != p->info && p->copy) {
         PMIX_INFO_FREE(p->info, p->ninfo);
+    }
+    if (NULL != p->block) {
+        free(p->block);
+    }
+    if (NULL != p->units) {
+        PMIx_Resource_unit_free(p->units, p->nunits);
     }
     if (NULL != p->monitor && p->moncopy) {
         PMIX_INFO_FREE(p->monitor, 1);

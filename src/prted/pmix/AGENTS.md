@@ -173,7 +173,7 @@ the scheduler's ID of the session, which clients and tools read.
 - **A collision fails.** Two DVMs of one user whose IDs coincide on a node
   find the name held, and the second's `PMIx_server_init` fails - the
   only answer to a hash collision.
-- **It is not the DVM's `prte_default_session`**, which stays `UINT32_MAX`;
+- **It is not the DVM's `prte_default_session`**, which is session 0;
   the ID names the rendezvous file and nothing else, so what jobs see as
   `PMIX_SESSION_ID` is unchanged.
 
@@ -906,10 +906,54 @@ Naming another's reservation (`PMIX_ALLOC_ID`) or a node in it
 (`PMIX_HOSTNAME`, `PMIX_NODEID`) is `PMIX_ERR_NO_PERMISSIONS`, as is asking
 for its properties. Whether a caller may operate on a session can take a
 group lookup, so `visible_build()` decides it once per session for the
-query rather than once per node. `PMIX_QUERY_ALLOCATION` still sends every
-topology: a node's `PMIX_TOPOLOGY_INDEX` is its topology's slot in
-`prte_node_topologies`, and the list is sent in slot order, so leaving one
-out would shift every topology after it onto the wrong nodes.
+query rather than once per node.
+
+`PMIX_QUERY_ALLOCATION` describes each node it lists beyond its name and
+slots:
+- **`PMIX_TOPOLOGY_INDEX`:** its topology's slot in `prte_node_topologies`.
+- **`PMIX_AVAIL_CPUSET`:** the PUs it offers, worked out afresh from that
+  topology (`prte_hwloc_base_filter_cpus()`). It is deliberately not
+  `node->available`, which the mappers shrink as they bind and so says what
+  is free at the moment.
+- **`PMIX_TOPOLOGY_DIFF`:** where the node has a `node->topodiff`, that diff
+  as hwloc diff XML. Nodes of the same structure share one topology, and the
+  diff is what tells them apart.
+
+Each topology a listed node has goes once, as a `PMIX_TOPOLOGY_INFO` array
+holding the topology (`PMIX_TOPOLOGY2`) and its `PMIX_TOPOLOGY_INDEX`. A
+reader therefore matches topologies to nodes by the index, not by their
+order, and a topology that no listed node has is not sent. They used to go
+as bare `PMIX_HWLOC_XML_V2` strings in slot order, where leaving one out
+would have shifted every later one onto the wrong nodes.
+
+`PMIx_Resource_block()` reaches us through the `resource_block` upcall
+(`pmix_server_resource_block_fn()` in `pmix_server_allocate.c`). A block is
+the scheduler's to keep, so:
+- a daemon relays the call to the master (`PRTE_PMIX_RESBLK`);
+- the master passes it to the scheduler with `PMIx_Resource_block_nb()`,
+  adding `PMIX_REQUESTOR` and, for a process in one of our sessions,
+  `PMIX_SESSION_ID` and `PMIX_ALLOC_ID`. Those two are ours to say: the
+  requester's own are dropped, since a block's name is scoped to its
+  definer's session;
+- without a scheduler the call is refused `PMIX_ERR_NOT_SUPPORTED`. It is
+  never handed back to PMIx, which would only bring it here again.
+
+A query naming `PMIX_QUERY_ALLOCATION` that reaches the master before the
+DVM has first started (`prte_dvm_started`) is held, not answered: until
+then the nodes are not all known. A system controller attaches to its
+scheduler inside `pmix_server_init()`, well before the allocation is
+read, and a scheduler asking at once would be told of nodes without their
+slots. The held queries are answered when the DVM is first ready
+(`prte_pmix_server_release_early_queries()`, from `state_dvm.c`), or
+refused with `PMIX_ERR_UNREACH` if the server finalizes first.
+
+That startup attach (`PMIX_CONNECT_TO_SCHEDULER` on `PMIx_server_init()`)
+is made by PMIx, which makes the scheduler its primary server and tells us
+nothing. So `pmix_server_init()` asks `PMIx_tool_get_servers()` for the
+primary server right after, and records it as the scheduler, as the
+tool-connected upcall does for a scheduler that attaches to us later.
+Without that, the first request bound for the scheduler tried to attach
+again and was refused `PMIX_ERR_EXISTS`.
 
 `PMIX_QUERY_ALLOC_PROPERTIES` answers about one of the caller's
 reservations only. Its properties are what lets a user
@@ -919,7 +963,8 @@ tell its allocations apart and clean them up: besides
 not granted (`PRTE_SESSION_FLAG_PENDING`, which `PMIX_QUERY_ALLOC_IDS`
 lists too and which is not releasable), `PMIX_SUCCESS` once granted -
 `PMIX_ALLOC_GRANT_TIME` where known (`session->granted`, set by `ras/slurm`
-for an extend), the
+for an extend) and `PMIX_ALLOC_SUBMIT_TIME` beside it (`session->submitted`,
+when the master received the request), the
 `PMIX_ALLOC_REQ_ID` it was requested under, the process that requested it
 (`PMIX_REQUESTOR`, from `session->requested_by`) and that process's
 `PMIX_CMD_LINE` (`session->requested_cmd`, recorded at the request since

@@ -68,6 +68,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #ifdef HAVE_DLFCN_H
 #    include <dlfcn.h>
 #endif
@@ -86,6 +87,7 @@
 #include "src/mca/base/pmix_mca_base_var.h"
 #include "src/mca/ras/base/base.h"
 #include "src/mca/ras/ras.h"
+#include "src/prted/pmix/pmix_server_internal.h"
 #include "src/mca/prteinstalldirs/prteinstalldirs.h"
 
 #define CHECK(label, cond)                                              \
@@ -2001,6 +2003,8 @@ static int mkhostfile_and_activate(const char *path, const char *content,
  */
 static pmix_status_t resize_status;
 static bool resize_answered;
+/* the answered request's submit time, read before it is released */
+static struct timeval resize_submitted;
 
 static void resize_cb(pmix_status_t status, pmix_info_t *info, size_t ninfo,
                       void *cbdata, pmix_release_cbfunc_t release_fn,
@@ -2011,6 +2015,7 @@ static void resize_cb(pmix_status_t status, pmix_info_t *info, size_t ninfo,
 
     resize_status = status;
     resize_answered = true;
+    resize_submitted = req->submitted;
     /* release_fn thread-shifts the release onto an event base nothing runs
      * in a unit test, so drop the request here instead */
     PMIX_RELEASE(req);
@@ -2034,6 +2039,31 @@ static pmix_status_t resize_request(pmix_alloc_directive_t dir, bool with_nodes)
     resize_status = PMIX_SUCCESS;
     prte_ras_base_modify(0, 0, req);
     return resize_answered ? resize_status : PMIX_ERR_TIMEOUT;
+}
+
+/* prte_ras_base_modify stamps a request with the time it received it,
+ * before anything can refuse it. */
+static int test_modify_stamps_submit_time(void)
+{
+    int failures = 0;
+    bool saved_elastic = prte_elastic_mode;
+    struct timeval before, after;
+
+    prte_elastic_mode = false;
+    fprintf(stdout, "-- the next test refuses a size change; the messages it "
+                    "prints are expected --\n");
+    gettimeofday(&before, NULL);
+    (void) resize_request(PMIX_ALLOC_EXTEND, true);
+    gettimeofday(&after, NULL);
+    CHECK("submit time: a request is stamped when the master receives it",
+          resize_answered && !timercmp(&before, &resize_submitted, >) &&
+              !timercmp(&resize_submitted, &after, >));
+    prte_elastic_mode = saved_elastic;
+
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_modify_stamps_submit_time\n");
+    }
+    return failures;
 }
 
 static int test_resize_requires_elastic(void)
@@ -3433,6 +3463,118 @@ static int test_req_id_scope(void)
     return failures;
 }
 
+/* A NEW granted by a scheduler that directs us by session control: the
+ * scheduler instantiated the session before answering, and the answer is
+ * finished from the request (prte_ras_base_adopt_session) */
+static prte_session_t *adopt_mksession(uint32_t id, const char *aid, uid_t uid, gid_t gid)
+{
+    prte_session_t *s;
+
+    s = PMIX_NEW(prte_session_t);
+    s->session_id = id;
+    s->alloc_refid = strdup(aid);
+    /* as session_instantiate() leaves it */
+    s->flags |= PRTE_SESSION_FLAG_DYNAMIC | PRTE_SESSION_FLAG_RESERVED |
+                PRTE_SESSION_FLAG_SCHEDULER | PRTE_SESSION_FLAG_DETACHED |
+                PRTE_SESSION_FLAG_GROUP_ACCESS;
+    s->owner_uid = uid;
+    s->owner_gid = gid;
+    if (PRTE_SUCCESS != prte_set_session_object(s)) {
+        PMIX_RELEASE(s);
+        return NULL;
+    }
+    PMIX_RETAIN(s);
+    return s;
+}
+
+static prte_pmix_server_req_t *adopt_mkreq(uint32_t uid, uint32_t gid, const char *reqid)
+{
+    prte_pmix_server_req_t *req;
+    uint8_t inherit = PMIX_ALLOC_INHERIT_NONE;
+
+    req = PMIX_NEW(prte_pmix_server_req_t);
+    req->allocdir = PMIX_ALLOC_NEW;
+    PMIX_LOAD_PROCID(&req->tproc, "prte-unit-test-adopter", 0);
+    PMIX_INFO_CREATE(req->info, 4);
+    req->ninfo = 4;
+    req->copy = true;
+    PMIX_INFO_LOAD(&req->info[0], PMIX_ALLOC_UID, &uid, PMIX_UINT32);
+    PMIX_INFO_LOAD(&req->info[1], PMIX_ALLOC_GID, &gid, PMIX_UINT32);
+    PMIX_INFO_LOAD(&req->info[2], PMIX_ALLOC_REQ_ID, reqid, PMIX_STRING);
+    PMIX_INFO_LOAD(&req->info[3], PMIX_ALLOC_INHERITANCE, &inherit, PMIX_ALLOC_INHERIT);
+    return req;
+}
+
+static int test_adopt_session(void)
+{
+    int failures = 0;
+    prte_session_t *s;
+    prte_pmix_server_req_t *req;
+    uint32_t me = (uint32_t) prte_process_info.euid;
+    uint32_t mygrp = (uint32_t) prte_process_info.egid;
+    bool saved_done = prte_pmix_server_globals.scheduler_lookup_done;
+
+    /* the scheduler is told when an abandoned session is over; there is
+     * none here, and none is to be looked for */
+    prte_pmix_server_globals.scheduler_lookup_done = true;
+
+    s = adopt_mksession(4545, "prte-unit-test.4545", (uid_t) me, (gid_t) mygrp);
+    CHECK("adopt/register", NULL != s);
+    if (NULL == s) {
+        prte_pmix_server_globals.scheduler_lookup_done = saved_done;
+        return failures;
+    }
+    req = adopt_mkreq(me, mygrp, "mine");
+    CHECK("adopt: the session the answer names is adopted",
+          PMIX_SUCCESS == prte_ras_base_adopt_session(req, "prte-unit-test.4545"));
+    CHECK("adopt: ...owned by the requester's namespace",
+          PMIX_CHECK_NSPACE(s->owner, "prte-unit-test-adopter"));
+    CHECK("adopt: ...living as long as that namespace",
+          !PRTE_FLAG_TEST(s, PRTE_SESSION_FLAG_DETACHED));
+    CHECK("adopt: ...by the disposition the request asked for",
+          PMIX_ALLOC_INHERIT_NONE == s->inheritance);
+    CHECK("adopt: ...shared with no group the request did not name",
+          !PRTE_FLAG_TEST(s, PRTE_SESSION_FLAG_GROUP_ACCESS));
+    CHECK("adopt: ...under the request's own id",
+          NULL != s->user_refid && 0 == strcmp(s->user_refid, "mine"));
+    CHECK("adopt: ...still the scheduler's to be told about",
+          PRTE_FLAG_TEST(s, PRTE_SESSION_FLAG_SCHEDULER));
+    CHECK("adopt: ...and still registered", s == prte_get_session_object(4545));
+    PMIX_RELEASE(req);
+    s->flags &= ~PRTE_SESSION_FLAG_SCHEDULER;
+    prte_ras_base_teardown_reservation(s, false);
+    PMIX_RELEASE(s);
+
+    fprintf(stdout, "-- the next cases refuse grants; the messages they print are expected --\n");
+    req = adopt_mkreq(me, mygrp, "none");
+    CHECK("adopt: an answer naming no session the scheduler made is refused",
+          PMIX_ERR_NOT_FOUND == prte_ras_base_adopt_session(req, "prte-unit-test.none"));
+    CHECK("adopt: an answer naming no session at all is refused",
+          PMIX_ERR_BAD_PARAM == prte_ras_base_adopt_session(req, NULL));
+    PMIX_RELEASE(req);
+
+    /* a session made for another user than the one asked for is not this
+     * request's: it is given back */
+    s = adopt_mksession(4646, "prte-unit-test.4646", (uid_t) (me + 1), (gid_t) mygrp);
+    CHECK("adopt/register other", NULL != s);
+    if (NULL != s) {
+        req = adopt_mkreq(me, mygrp, "theirs");
+        CHECK("adopt: a session made for another user is refused",
+              PMIX_ERROR == prte_ras_base_adopt_session(req, "prte-unit-test.4646"));
+        CHECK("adopt: ...and given back", NULL == prte_get_session_object(4646));
+        CHECK("adopt: ...reported to the scheduler, once",
+              !PRTE_FLAG_TEST(s, PRTE_SESSION_FLAG_SCHEDULER));
+        PMIX_RELEASE(req);
+        PMIX_RELEASE(s);
+    }
+
+    prte_pmix_server_globals.scheduler_lookup_done = saved_done;
+    if (0 == failures) {
+        fprintf(stdout, "PASS: adopt_session\n");
+    }
+    return failures;
+}
+
 int main(void)
 {
     int rc, failures = 0;
@@ -3485,11 +3627,13 @@ int main(void)
     failures += test_flag_string();
     failures += test_dvm_growing();
     failures += test_resize_requires_elastic();
+    failures += test_modify_stamps_submit_time();
     failures += test_activate_hosts();
     failures += test_activate_nodes();
     failures += test_spawn_alloc();
     failures += test_alloc_owner();
     failures += test_teardown_reservation();
+    failures += test_adopt_session();
     failures += test_return_to_pool();
     failures += test_alloc_time();
     failures += test_alloc_id();

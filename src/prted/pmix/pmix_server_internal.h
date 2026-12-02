@@ -100,11 +100,20 @@ typedef struct {
      * allocation a spawn carries - is answered only once it is granted,
      * since its caller reads phase one as the grant. */
     bool answer_when_queued;
+    /* when the master received the allocation request, zero until then:
+     * served as PMIX_ALLOC_SUBMIT_TIME (see prte_ras_base_modify) */
+    struct timeval submitted;
     uid_t uid;
     gid_t gid;
     pid_t pid;
     pmix_alloc_directive_t allocdir;
     uint32_t sessionID;
+    /* a resource-block definition being passed on to the scheduler - the
+     * request's own copies, released with it */
+    pmix_resource_block_directive_t rbdir;
+    char *block;
+    pmix_resource_unit_t *units;
+    size_t nunits;
     pmix_info_t *info;
     size_t ninfo;
     pmix_info_t *monitor;
@@ -369,6 +378,19 @@ PRTE_EXPORT extern pmix_status_t pmix_server_alloc_fn(const pmix_proc_t *client,
                                                       pmix_info_cbfunc_t cbfunc, void *cbdata);
 
 PRTE_EXPORT extern pmix_status_t
+pmix_server_resource_block_fn(const pmix_proc_t *requestor,
+                              pmix_resource_block_directive_t directive,
+                              const char *block,
+                              const pmix_resource_unit_t *units, size_t nunits,
+                              const pmix_info_t *info, size_t ninfo,
+                              pmix_op_cbfunc_t cbfunc, void *cbdata);
+
+/* Pass a resource-block definition on to the scheduler, from the master -
+ * either one a process attached to the master made, or one a daemon relayed
+ * (PRTE_PMIX_RESBLK). Answers the request when the scheduler has. */
+PRTE_EXPORT extern void prte_pmix_server_resource_block_forward(prte_pmix_server_req_t *req);
+
+PRTE_EXPORT extern pmix_status_t
 pmix_server_job_ctrl_fn(const pmix_proc_t *requestor, const pmix_proc_t targets[], size_t ntargets,
                         const pmix_info_t directives[], size_t ndirs, pmix_info_cbfunc_t cbfunc,
                         void *cbdata);
@@ -417,6 +439,13 @@ PRTE_EXPORT extern void prte_pmix_server_launch_job(prte_job_t *jdata,
  * from the DVM state machine as each job retires. A no-op for a session the
  * scheduler did not instantiate. */
 PRTE_EXPORT extern void prte_pmix_server_session_complete(prte_session_t *session);
+
+/* Report to the scheduler that some of a session it instantiated has come
+ * back - the named nodes, once shrunk out of the DVM - while the session
+ * goes on (PMIX_SESSION_RETURNED). A no-op for a session the scheduler did
+ * not instantiate, or where PMIx cannot say it. */
+PRTE_EXPORT extern void prte_pmix_server_session_returned(prte_session_t *session,
+                                                          char **nodes);
 
 /* Notice from the DVM state machine that a job in the given session has
  * terminated. Records the job's termination status for the completion report
@@ -484,6 +513,11 @@ PRTE_EXPORT extern pmix_status_t prte_pmix_set_scheduler(void);
  * whichever of allocation, session control or tool connection needs a
  * scheduler first.  The component pushes what it knows at selection time
  * instead. */
+/* answer the queries for the allocation held until the DVM first started */
+PRTE_EXPORT void prte_pmix_server_release_early_queries(void);
+/* answer them with an error, as the DVM goes without having started */
+PRTE_EXPORT void prte_pmix_server_drop_early_queries(void);
+
 PRTE_EXPORT void prte_pmix_set_scheduler_directives(pmix_info_t *directives,
                                                     size_t ndirs);
 
@@ -521,6 +555,9 @@ PRTE_EXPORT extern void pmix_server_monitor_resp(int status, pmix_proc_t *sender
  * command carries nothing of its own - the id does not depend on anything the
  * requestor knows - so the relay packs only the common header. */
 #define PRTE_PMIX_GROUP_CTXID    2
+/* Pass a resource-block definition on to the scheduler. Carries the
+ * directive, the block's name and its units after the common header. */
+#define PRTE_PMIX_RESBLK         3
 
 PRTE_EXPORT extern pmix_status_t
 pmix_server_session_ctrl_fn(const pmix_proc_t *requestor,
@@ -804,6 +841,11 @@ PRTE_EXPORT gid_t prte_pmix_server_requester_gid(const pmix_info_t *info, size_t
  * and when the relay is root or the user this DVM runs as. */
 PRTE_EXPORT bool prte_pmix_server_relay_permitted(uid_t relay, uid_t origin);
 
+/* The session a process belongs to, if it is one of ours other than the
+ * general pool - a process of the general pool, or a tool, has none. It is
+ * what we tell the scheduler a requester runs in (PMIX_SESSION_ID) */
+PRTE_EXPORT prte_session_t *prte_pmix_server_requestor_session(const pmix_proc_t *proc);
+
 /* The most entries prte_pmix_server_relay_copy adds */
 #define PRTE_PMIX_ORIGIN_MAX 5
 
@@ -978,6 +1020,8 @@ PRTE_EXPORT void prte_pmix_server_access_release_job(prte_job_t *jdata);
  * act for in PMIX_ORIGIN_* instead - the claim we were given, if the relay
  * that gave it may make it (prte_pmix_server_relay_permitted), and
  * otherwise the identity PMIx gave us for the process we heard from.
+ * Nor is a PMIX_REQUESTOR: the caller adds the requestor it acts for after
+ * the copy, and the up-call's own is only its sender's claim.
  * Everything else, a PMIX_REQUESTED_GRPID among it, is copied as is. dst
  * must have room for nsrc + PRTE_PMIX_ORIGIN_MAX entries; returns how
  * many were written. */

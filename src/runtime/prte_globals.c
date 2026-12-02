@@ -94,12 +94,16 @@ static void campaign_construct(prte_shrink_campaign_t *p)
     p->alloc_id = NULL;
     p->req_id = NULL;
     p->have_requester = false;
+    p->session = NULL;
 }
 static void campaign_destruct(prte_shrink_campaign_t *p)
 {
     free(p->targets);
     free(p->alloc_id);
     free(p->req_id);
+    if (NULL != p->session) {
+        PMIX_RELEASE(p->session);
+    }
 }
 PMIX_CLASS_INSTANCE(prte_shrink_campaign_t, pmix_list_item_t,
                     campaign_construct, campaign_destruct);
@@ -1345,6 +1349,7 @@ static void session_con(prte_session_t *s)
     s->inheritance = PRTE_INHERIT_DEFAULT_VALUE;
     s->acquisition = 0;
     memset(&s->granted, 0, sizeof(struct timeval));
+    memset(&s->submitted, 0, sizeof(struct timeval));
 }
 static void session_des(prte_session_t *s)
 {

@@ -273,6 +273,24 @@ static pmix_status_t scan_resources(prte_sessctrl_t *ctl,
             }
             add_nodelist(ctl, ndstring);
 
+        } else if (PMIX_CHECK_KEY(&info[n], PMIX_ALLOC_NODE_RESOURCES)) {
+            /* what is granted on each node. A session holds whole nodes, so
+             * the description is accepted when it grants every node whole -
+             * the nodes themselves are named by PMIX_ALLOC_NODE_LIST - and a
+             * grant of part of a node is refused rather than widened */
+            char *partial = NULL;
+
+            rc = prte_ras_base_check_node_resources(&info[n], &partial);
+            if (PMIX_ERR_NOT_SUPPORTED == rc) {
+                prte_show_help_proc(&ctl->requestor, "help-ras-base.txt",
+                                    "ras-base:partial-node-grant", true,
+                                    "session control", partial);
+                free(partial);
+            }
+            if (PMIX_SUCCESS != rc) {
+                return rc;
+            }
+
         } else if (PMIX_CHECK_KEY(&info[n], PMIX_ALLOC_ID)) {
             rc = get_string_directive(&info[n], &ctl->alloc_refid);
             if (PMIX_SUCCESS != rc) {
@@ -777,13 +795,11 @@ static void reclaim_session(prte_session_t *session)
      * below still has to read the session's id and results. */
     PMIX_RETAIN(session);
 
-    /* Do the PRRTE-side teardown first, while we are on the thread that owns
-     * these objects. Only then report completion, so the statement we make to
-     * the scheduler - "all resources have been recovered" - is already true
-     * when we make it. */
+    /* The teardown reports completion to the scheduler, if it instantiated
+     * the session - once the nodes have been shrunk out of the DVM, where
+     * they are, so that the statement we make to the scheduler - "all
+     * resources have been recovered" - is true when we make it. */
     prte_ras_base_teardown_reservation(session, returns_to_scheduler(session));
-
-    prte_pmix_server_session_complete(session);
 
     PMIX_RELEASE(session);
 }
@@ -1192,8 +1208,9 @@ static pmix_status_t session_instantiate(prte_pmix_server_req_t *req,
     bool grew = false;
 
     if (UINT32_MAX == req->sessionID) {
-        /* UINT32_MAX names every session, and is PRRTE's own id for the
-         * default (unreserved) pool - neither can be instantiated */
+        /* UINT32_MAX names every session, and is no session's own id - it
+         * cannot be instantiated. Nor can the default (unreserved) pool,
+         * session 0, which is in use below. */
         return PMIX_ERR_BAD_PARAM;
     }
     if (prte_session_id_in_use(req->sessionID)) {
@@ -1362,7 +1379,10 @@ static pmix_status_t session_instantiate(prte_pmix_server_req_t *req,
 error:
     /* Unwind the half-built session, returning any nodes it took.  Teardown
      * deregisters it and drops the registry's reference, which - the session
-     * having never launched anything - is the only one it has. */
+     * having never launched anything - is the only one it has. The scheduler
+     * is told of the failure in our answer, so this is no session of its to
+     * report complete. */
+    session->flags &= ~PRTE_SESSION_FLAG_SCHEDULER;
     prte_ras_base_teardown_reservation(session, false);
     return rc;
 }
@@ -1738,6 +1758,81 @@ void prte_pmix_server_session_complete(prte_session_t *session)
         }
         free_response_array(ar);
     }
+}
+
+void prte_pmix_server_session_returned(prte_session_t *session, char **nodes)
+{
+#if defined(PMIX_SESSION_RETURNED)
+    prte_sessctrl_array_t *ar;
+    pmix_info_t *info, res;
+    pmix_data_array_t darray;
+    char *list;
+    size_t n, ninfo;
+    pmix_status_t rc;
+
+    if (NULL == session || session == prte_default_session || NULL == nodes ||
+        NULL == nodes[0] || !(session->flags & PRTE_SESSION_FLAG_SCHEDULER)) {
+        return;
+    }
+    rc = prte_pmix_set_scheduler();
+    if (PMIX_SUCCESS != rc) {
+        pmix_output_verbose(2, prte_pmix_server_globals.output,
+                            "%s session ctrl: no scheduler to report nodes returned "
+                            "from session %u to", PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
+                            session->session_id);
+        return;
+    }
+
+    /* the returned directive, the session id, what came back - in the form
+     * a session's resources are given in - and the allocation id if the
+     * session carries one */
+    list = PMIx_Argv_join(nodes, ',');
+    if (NULL == list) {
+        return;
+    }
+    PMIX_INFO_LOAD(&res, PMIX_ALLOC_NODE_LIST, list, PMIX_STRING);
+    free(list);
+    darray.type = PMIX_INFO;
+    darray.size = 1;
+    darray.array = &res;
+
+    ninfo = 3 + ((NULL == session->alloc_refid) ? 0 : 1);
+    PMIX_INFO_CREATE(info, ninfo);
+    if (NULL == info) {
+        PMIX_INFO_DESTRUCT(&res);
+        return;
+    }
+    PMIX_INFO_LOAD(&info[0], PMIX_SESSION_RETURNED, NULL, PMIX_BOOL);
+    PMIX_INFO_LOAD(&info[1], PMIX_SESSION_ID, &session->session_id, PMIX_UINT32);
+    PMIX_INFO_LOAD(&info[2], PMIX_SESSION_RESOURCES, &darray, PMIX_DATA_ARRAY);
+    PMIX_INFO_DESTRUCT(&res);
+    n = 3;
+    if (NULL != session->alloc_refid) {
+        PMIX_INFO_LOAD(&info[n], PMIX_ALLOC_ID, session->alloc_refid, PMIX_STRING);
+    }
+
+    pmix_output_verbose(2, prte_pmix_server_globals.output,
+                        "%s session ctrl: reporting nodes returned from session %u",
+                        PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), session->session_id);
+
+    ar = (prte_sessctrl_array_t *) malloc(sizeof(prte_sessctrl_array_t));
+    if (NULL == ar) {
+        PMIX_INFO_FREE(info, ninfo);
+        return;
+    }
+    ar->info = info;
+    ar->ninfo = ninfo;
+    rc = PMIx_Session_control(session->session_id, info, ninfo,
+                              session_complete_cbfunc, ar);
+    if (PMIX_SUCCESS != rc) {
+        if (PMIX_OPERATION_SUCCEEDED != rc) {
+            PMIX_ERROR_LOG(rc);
+        }
+        free_response_array(ar);
+    }
+#else
+    PRTE_HIDE_UNUSED_PARAMS(session, nodes);
+#endif
 }
 
 void prte_pmix_server_session_job_terminated(prte_session_t *session,

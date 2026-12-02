@@ -94,6 +94,7 @@
 #include "src/util/prte_cmd_line.h"
 #include "src/hwloc/hwloc-internal.h"
 #include "src/grpcomm/grpcomm.h"
+#include "src/mca/ras/base/base.h"
 #include "src/prted/pmix/pmix_server.h"
 #include "src/prted/pmix/pmix_server_internal.h"
 #    include "src/server/pmix_server_ops.h"
@@ -2846,7 +2847,7 @@ static pmix_status_t vq_run(const char *key, uint32_t uid, const char *allocid,
 static int test_query_visible_nodes(void)
 {
     int failures = 0, i;
-    bool made = false, saved_hnp = prte_hnp_is_allocated;
+    bool made = false, saved_hnp = prte_hnp_is_allocated, saved_started = prte_dvm_started;
     prte_node_t *nodes[3];
     prte_session_t *mine, *theirs;
     const uint32_t me = 4242, them = 7777;
@@ -2874,6 +2875,8 @@ static int test_query_visible_nodes(void)
     }
     /* the head node's slot is the first; count it */
     prte_hnp_is_allocated = true;
+    /* a DVM that has started: one that has not holds allocation queries */
+    prte_dvm_started = true;
 
     mine = PMIX_NEW(prte_session_t);
     mine->session_id = 4601;
@@ -2958,8 +2961,492 @@ static int test_query_visible_nodes(void)
         prte_node_topologies = NULL;
     }
     prte_hnp_is_allocated = saved_hnp;
+    prte_dvm_started = saved_started;
     if (0 == failures) {
         fprintf(stdout, "PASSED test_query_visible_nodes\n");
+    }
+    return failures;
+}
+
+/* Ask for the allocation as the DVM's own user, and run the event loop a
+ * while: the query is the caller's to keep until it is answered, which
+ * a held one is not */
+static pmix_status_t held_query_ask(pmix_query_t *q)
+{
+    pmix_proc_t requestor;
+    uint32_t uid = (uint32_t) prte_process_info.euid;
+    int spins;
+    pmix_status_t rc;
+
+    PMIX_QUERY_CONSTRUCT(q);
+    PMIx_Argv_append_nosize(&q->keys, PMIX_QUERY_ALLOCATION);
+    PMIX_INFO_CREATE(q->qualifiers, 1);
+    q->nqual = 1;
+    PMIX_INFO_LOAD(&q->qualifiers[0], PMIX_USERID, &uid, PMIX_UINT32);
+    PMIX_LOAD_PROCID(&requestor, "unit-test-held", 0);
+    vq_status = PMIX_SUCCESS;
+    vq_done = false;
+    vq_nodes = 0;
+    memset(vq_seen, 0, sizeof(vq_seen));
+    rc = pmix_server_query_fn(&requestor, q, 1, vq_cbfunc, NULL);
+    for (spins = 0; PMIX_SUCCESS == rc && !vq_done && spins < 100; spins++) {
+        prte_event_loop(prte_event_base, PRTE_EVLOOP_ONCE | PRTE_EVLOOP_NONBLOCK);
+    }
+    return rc;
+}
+
+static void held_query_spin(void)
+{
+    int spins;
+
+    for (spins = 0; !vq_done && spins < 1000; spins++) {
+        prte_event_loop(prte_event_base, PRTE_EVLOOP_ONCE | PRTE_EVLOOP_NONBLOCK);
+    }
+}
+
+/* A query for the allocation that reaches the master before the DVM has
+ * first started is held until it has - the nodes are not all known until
+ * then - and refused if the server finalizes before it does. */
+static int test_query_held_until_ready(void)
+{
+    int failures = 0;
+    bool made = false, saved_hnp = prte_hnp_is_allocated, saved_started = prte_dvm_started;
+    prte_node_t *node;
+    pmix_query_t q;
+
+    if (NULL == prte_node_pool) {
+        prte_node_pool = PMIX_NEW(pmix_pointer_array_t);
+        pmix_pointer_array_init(prte_node_pool, 8, INT32_MAX, 8);
+        prte_sessions = PMIX_NEW(pmix_pointer_array_t);
+        pmix_pointer_array_init(prte_sessions, 8, INT32_MAX, 8);
+        prte_default_session = PMIX_NEW(prte_session_t);
+        PMIX_RELEASE(prte_default_session->nodes);
+        prte_default_session->nodes = prte_node_pool;
+        prte_set_session_object(prte_default_session);
+        prte_node_topologies = PMIX_NEW(pmix_pointer_array_t);
+        pmix_pointer_array_init(prte_node_topologies, 8, INT32_MAX, 8);
+        made = true;
+    }
+    prte_hnp_is_allocated = true;
+    node = PMIX_NEW(prte_node_t);
+    node->name = strdup(vq_names[0]);
+    node->slots = 4;
+    node->state = PRTE_NODE_STATE_UP;
+    node->index = pmix_pointer_array_add(prte_node_pool, node);
+
+    /* not yet started: held, then answered once the DVM is ready */
+    prte_dvm_started = false;
+    CHECK("held: no answer before the DVM has started",
+          PMIX_SUCCESS == held_query_ask(&q) && !vq_done);
+    prte_dvm_started = true;
+    prte_pmix_server_release_early_queries();
+    held_query_spin();
+    CHECK("held: answered once the DVM is ready",
+          vq_done && PMIX_SUCCESS == vq_status && 1 == vq_nodes && vq_seen[0]);
+    PMIX_QUERY_DESTRUCT(&q);
+
+    /* not yet started, and the server goes: refused */
+    prte_dvm_started = false;
+    CHECK("held: no answer before the DVM has started, again",
+          PMIX_SUCCESS == held_query_ask(&q) && !vq_done);
+    prte_pmix_server_drop_early_queries();
+    CHECK("held: refused when the server goes first",
+          vq_done && PMIX_ERR_UNREACH == vq_status);
+    PMIX_QUERY_DESTRUCT(&q);
+
+    /* started: answered at once, nothing held */
+    prte_dvm_started = true;
+    CHECK("held: answered at once after the DVM has started",
+          PMIX_SUCCESS == held_query_ask(&q) && vq_done && 1 == vq_nodes);
+    PMIX_QUERY_DESTRUCT(&q);
+
+    pmix_pointer_array_set_item(prte_node_pool, node->index, NULL);
+    PMIX_RELEASE(node);
+    if (made) {
+        pmix_pointer_array_set_item(prte_sessions, prte_default_session->index, NULL);
+        PMIX_RELEASE(prte_default_session);
+        prte_default_session = NULL;
+        prte_node_pool = NULL;
+        PMIX_RELEASE(prte_sessions);
+        prte_sessions = NULL;
+        PMIX_RELEASE(prte_node_topologies);
+        prte_node_topologies = NULL;
+    }
+    prte_hnp_is_allocated = saved_hnp;
+    prte_dvm_started = saved_started;
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_query_held_until_ready\n");
+    }
+    return failures;
+}
+
+/*
+ * What PMIX_QUERY_ALLOCATION says about each node beyond its name and
+ * slots: the PUs it offers (PMIX_AVAIL_CPUSET), how it differs from the
+ * topology it shares (PMIX_TOPOLOGY_DIFF), and the topologies themselves,
+ * each with the index nodes name it by (PMIX_TOPOLOGY_INFO). The
+ * topologies used to go as bare PMIX_HWLOC_XML_V2 strings matched to their
+ * nodes by position, and nothing said what a node could use or how it
+ * differed from the first node of the same hardware.
+ */
+static int inv_ntopo, inv_ntopo_ok, inv_nxml;
+static int inv_topo_index[4];
+static char *inv_avail[3];
+static bool inv_diff[3];
+
+static void inv_cbfunc(pmix_status_t status, pmix_info_t *info, size_t ninfo,
+                       void *cbdata, pmix_release_cbfunc_t release_fn, void *release_cbdata)
+{
+    size_t n, k, j, t;
+    pmix_info_t *list, *ni, *ti;
+    bool idx, topo;
+    PRTE_HIDE_UNUSED_PARAMS(cbdata);
+
+    vq_status = status;
+    for (n = 0; n < ninfo; n++) {
+        if (!PMIx_Check_key(info[n].key, PMIX_QUERY_ALLOCATION) ||
+            PMIX_DATA_ARRAY != info[n].value.type || NULL == info[n].value.data.darray) {
+            continue;
+        }
+        list = (pmix_info_t *) info[n].value.data.darray->array;
+        for (k = 0; k < info[n].value.data.darray->size; k++) {
+            if (PMIx_Check_key(list[k].key, PMIX_HWLOC_XML_V2)) {
+                ++inv_nxml;
+            } else if (PMIx_Check_key(list[k].key, PMIX_TOPOLOGY_INFO) &&
+                       PMIX_DATA_ARRAY == list[k].value.type) {
+                ti = (pmix_info_t *) list[k].value.data.darray->array;
+                idx = topo = false;
+                for (t = 0; t < list[k].value.data.darray->size; t++) {
+                    if (PMIx_Check_key(ti[t].key, PMIX_TOPOLOGY_INDEX) &&
+                        PMIX_INT == ti[t].value.type && inv_ntopo < 4) {
+                        inv_topo_index[inv_ntopo] = ti[t].value.data.integer;
+                        idx = true;
+                    } else if (PMIx_Check_key(ti[t].key, PMIX_TOPOLOGY2) &&
+                               PMIX_TOPO == ti[t].value.type &&
+                               NULL != ti[t].value.data.topo &&
+                               NULL != ti[t].value.data.topo->topology) {
+                        topo = true;
+                    }
+                }
+                ++inv_ntopo;
+                if (idx && topo) {
+                    ++inv_ntopo_ok;
+                }
+            } else if (PMIx_Check_key(list[k].key, PMIX_NODE_INFO) &&
+                       PMIX_DATA_ARRAY == list[k].value.type) {
+                ni = (pmix_info_t *) list[k].value.data.darray->array;
+                for (j = 0; j < 3; j++) {
+                    if (PMIX_STRING != ni[0].value.type ||
+                        0 != strcmp(vq_names[j], ni[0].value.data.string)) {
+                        continue;
+                    }
+                    for (t = 1; t < list[k].value.data.darray->size; t++) {
+                        if (PMIx_Check_key(ni[t].key, PMIX_AVAIL_CPUSET) &&
+                            PMIX_STRING == ni[t].value.type) {
+                            inv_avail[j] = strdup(ni[t].value.data.string);
+                        } else if (PMIx_Check_key(ni[t].key, PMIX_TOPOLOGY_DIFF) &&
+                                   PMIX_STRING == ni[t].value.type &&
+                                   NULL != strstr(ni[t].value.data.string, "topologydiff")) {
+                            inv_diff[j] = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    vq_done = true;
+    if (NULL != release_fn) {
+        release_fn(release_cbdata);
+    }
+}
+
+static prte_topology_t *inv_topology(const char *synthetic, int index)
+{
+    prte_topology_t *t = PMIX_NEW(prte_topology_t);
+
+    t->index = index;
+    if (0 != hwloc_topology_init(&t->topo) ||
+        0 != hwloc_topology_set_synthetic(t->topo, synthetic) ||
+        0 != hwloc_topology_load(t->topo)) {
+        PMIX_RELEASE(t);
+        return NULL;
+    }
+    pmix_pointer_array_set_item(prte_node_topologies, index, t);
+    return t;
+}
+
+static int test_query_inventory(void)
+{
+    int failures = 0, i, spins = 0;
+    bool made = false, saved_hnp = prte_hnp_is_allocated, saved_started = prte_dvm_started;
+    prte_node_t *nodes[3];
+    prte_topology_t *wide, *narrow, *unused;
+    hwloc_topology_t other;
+    pmix_query_t q;
+    pmix_proc_t requestor;
+    uint32_t dvm = (uint32_t) prte_process_info.euid;
+    pmix_status_t rc;
+
+    if (NULL == prte_node_pool) {
+        prte_node_pool = PMIX_NEW(pmix_pointer_array_t);
+        pmix_pointer_array_init(prte_node_pool, 8, INT32_MAX, 8);
+        prte_sessions = PMIX_NEW(pmix_pointer_array_t);
+        pmix_pointer_array_init(prte_sessions, 8, INT32_MAX, 8);
+        prte_default_session = PMIX_NEW(prte_session_t);
+        PMIX_RELEASE(prte_default_session->nodes);
+        prte_default_session->nodes = prte_node_pool;
+        prte_set_session_object(prte_default_session);
+        prte_node_topologies = PMIX_NEW(pmix_pointer_array_t);
+        pmix_pointer_array_init(prte_node_topologies, 8, INT32_MAX, 8);
+        made = true;
+    }
+    prte_hnp_is_allocated = true;
+    prte_dvm_started = true;
+
+    /* two kinds of node, and a topology no node has */
+    wide = inv_topology("pack:2 [numa(memory=1073741824)] core:4 pu:1", 0);
+    narrow = inv_topology("pack:1 core:2 pu:1", 1);
+    unused = inv_topology("pack:1 core:1 pu:1", 2);
+    if (NULL == wide || NULL == narrow || NULL == unused) {
+        fprintf(stderr, "FAIL [inventory]: could not build the synthetic topologies\n");
+        return 1;
+    }
+    for (i = 0; i < 3; i++) {
+        nodes[i] = PMIX_NEW(prte_node_t);
+        nodes[i]->name = strdup(vq_names[i]);
+        nodes[i]->slots = 2;
+        nodes[i]->state = PRTE_NODE_STATE_UP;
+        nodes[i]->topology = (2 == i) ? narrow : wide;
+        PMIX_RETAIN(nodes[i]->topology);
+        nodes[i]->index = pmix_pointer_array_add(prte_node_pool, nodes[i]);
+    }
+    /* the second node has the first's structure but twice its memory - the
+     * difference PRRTE keeps as the node's diff */
+    if (0 == hwloc_topology_init(&other) &&
+        0 == hwloc_topology_set_synthetic(other, "pack:2 [numa(memory=2147483648)] core:4 pu:1") &&
+        0 == hwloc_topology_load(other)) {
+        CHECK("inventory: the memory difference is a simple diff",
+              0 == hwloc_topology_diff_build(wide->topo, other, 0, &nodes[1]->topodiff) &&
+                  NULL != nodes[1]->topodiff);
+        hwloc_topology_destroy(other);
+    }
+
+    PMIX_QUERY_CONSTRUCT(&q);
+    PMIx_Argv_append_nosize(&q.keys, PMIX_QUERY_ALLOCATION);
+    PMIX_INFO_CREATE(q.qualifiers, 1);
+    q.nqual = 1;
+    PMIX_INFO_LOAD(&q.qualifiers[0], PMIX_USERID, &dvm, PMIX_UINT32);
+    PMIX_LOAD_PROCID(&requestor, "unit-test-inv", 0);
+    vq_done = false;
+    inv_ntopo = inv_ntopo_ok = inv_nxml = 0;
+    memset(inv_avail, 0, sizeof(inv_avail));
+    memset(inv_diff, 0, sizeof(inv_diff));
+    rc = pmix_server_query_fn(&requestor, &q, 1, inv_cbfunc, NULL);
+    while (PMIX_SUCCESS == rc && !vq_done && spins < 1000) {
+        prte_event_loop(prte_event_base, PRTE_EVLOOP_ONCE | PRTE_EVLOOP_NONBLOCK);
+        ++spins;
+    }
+    PMIX_QUERY_DESTRUCT(&q);
+
+    CHECK("inventory: answered", PMIX_SUCCESS == rc && vq_done && PMIX_SUCCESS == vq_status);
+    CHECK("inventory: the PUs of each node",
+          NULL != inv_avail[0] && 0 == strcmp("0-7", inv_avail[0]) &&
+              NULL != inv_avail[1] && 0 == strcmp("0-7", inv_avail[1]) &&
+              NULL != inv_avail[2] && 0 == strcmp("0-1", inv_avail[2]));
+    CHECK("inventory: the node that differs carries its diff, the others none",
+          !inv_diff[0] && inv_diff[1] && !inv_diff[2]);
+    CHECK("inventory: the topologies the nodes have, and no other",
+          2 == inv_ntopo && 2 == inv_ntopo_ok);
+    CHECK("inventory: each topology carries its own index",
+          2 == inv_ntopo &&
+              ((0 == inv_topo_index[0] && 1 == inv_topo_index[1]) ||
+               (1 == inv_topo_index[0] && 0 == inv_topo_index[1])));
+    CHECK("inventory: no bare topology strings", 0 == inv_nxml);
+    for (i = 0; i < 3; i++) {
+        free(inv_avail[i]);
+    }
+
+    for (i = 0; i < 3; i++) {
+        pmix_pointer_array_set_item(prte_node_pool, nodes[i]->index, NULL);
+        PMIX_RELEASE(nodes[i]);
+    }
+    for (i = 0; i < 3; i++) {
+        prte_topology_t *t = pmix_pointer_array_get_item(prte_node_topologies, i);
+        pmix_pointer_array_set_item(prte_node_topologies, i, NULL);
+        if (NULL != t) {
+            PMIX_RELEASE(t);
+        }
+    }
+    if (made) {
+        pmix_pointer_array_set_item(prte_sessions, prte_default_session->index, NULL);
+        PMIX_RELEASE(prte_default_session);
+        prte_default_session = NULL;
+        prte_node_pool = NULL;
+        PMIX_RELEASE(prte_sessions);
+        prte_sessions = NULL;
+        PMIX_RELEASE(prte_node_topologies);
+        prte_node_topologies = NULL;
+    }
+    prte_hnp_is_allocated = saved_hnp;
+    prte_dvm_started = saved_started;
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_query_inventory\n");
+    }
+    return failures;
+}
+
+/*
+ * A scheduler says what it granted on each node in PMIX_ALLOC_NODE_RESOURCES.
+ * A PRRTE session holds whole nodes, so a description that grants each node
+ * whole is accepted and one that grants part of a node is refused, naming
+ * the node - never widened to the whole node.
+ */
+static void nr_node(pmix_info_t *dst, const char *host, const char *cpus, const char *devs)
+{
+    void *list;
+    pmix_data_array_t darray;
+    pmix_status_t rc;
+
+    PMIX_INFO_LIST_START(list);
+    if (NULL != host) {
+        PMIX_INFO_LIST_ADD(rc, list, PMIX_HOSTNAME, host, PMIX_STRING);
+    }
+    if (NULL != cpus) {
+        PMIX_INFO_LIST_ADD(rc, list, PMIX_ALLOC_CPUSET, cpus, PMIX_STRING);
+    }
+    if (NULL != devs) {
+        PMIX_INFO_LIST_ADD(rc, list, PMIX_ALLOC_DEVICES, devs, PMIX_STRING);
+    }
+    PMIX_INFO_LIST_CONVERT(rc, list, &darray);
+    PMIX_INFO_LIST_RELEASE(list);
+    (void) rc;
+    PMIX_INFO_LOAD(dst, PMIX_NODE_INFO_ARRAY, &darray, PMIX_DATA_ARRAY);
+    PMIX_DATA_ARRAY_DESTRUCT(&darray);
+}
+
+static pmix_status_t nr_check(pmix_info_t *nodes, size_t nnodes, char **partial)
+{
+    pmix_info_t grant;
+    pmix_data_array_t darray;
+    pmix_status_t rc;
+
+    PMIX_DATA_ARRAY_CONSTRUCT(&darray, nnodes, PMIX_INFO);
+    if (0 < nnodes) {
+        memcpy(darray.array, nodes, nnodes * sizeof(pmix_info_t));
+    }
+    PMIX_INFO_LOAD(&grant, PMIX_ALLOC_NODE_RESOURCES, &darray, PMIX_DATA_ARRAY);
+    /* the load copied the entries - drop the shallow copies without
+     * destructing what they point at, which nodes[] still owns */
+    if (0 < nnodes) {
+        memset(darray.array, 0, nnodes * sizeof(pmix_info_t));
+    }
+    PMIX_DATA_ARRAY_DESTRUCT(&darray);
+    rc = prte_ras_base_check_node_resources(&grant, partial);
+    PMIX_INFO_DESTRUCT(&grant);
+    return rc;
+}
+
+static int test_node_resources_check(void)
+{
+    int failures = 0;
+    pmix_info_t nodes[2], bad;
+    char *partial = NULL;
+    size_t n;
+
+    nr_node(&nodes[0], "unit-test-nr-a", NULL, NULL);
+    nr_node(&nodes[1], "unit-test-nr-b", NULL, NULL);
+    CHECK("node resources: whole nodes are accepted",
+          PMIX_SUCCESS == nr_check(nodes, 2, &partial) && NULL == partial);
+    CHECK("node resources: an empty description is accepted",
+          PMIX_SUCCESS == nr_check(nodes, 0, &partial) && NULL == partial);
+
+    PMIX_INFO_DESTRUCT(&nodes[1]);
+    nr_node(&nodes[1], "unit-test-nr-b", "0-3", NULL);
+    CHECK("node resources: part of a node's cpus is refused, naming it",
+          PMIX_ERR_NOT_SUPPORTED == nr_check(nodes, 2, &partial) && NULL != partial &&
+              0 == strcmp("unit-test-nr-b", partial));
+    free(partial);
+    partial = NULL;
+
+    PMIX_INFO_DESTRUCT(&nodes[1]);
+    nr_node(&nodes[1], "unit-test-nr-b", NULL, "0000:06:00.0");
+    CHECK("node resources: part of a node's devices is refused",
+          PMIX_ERR_NOT_SUPPORTED == nr_check(nodes, 2, &partial) && NULL != partial);
+    free(partial);
+    partial = NULL;
+
+    PMIX_INFO_DESTRUCT(&nodes[1]);
+    nr_node(&nodes[1], NULL, NULL, NULL);
+    CHECK("node resources: an entry naming no node is malformed",
+          PMIX_ERR_BAD_PARAM == nr_check(nodes, 2, &partial) && NULL == partial);
+
+    PMIX_INFO_LOAD(&bad, PMIX_ALLOC_NODE_RESOURCES, "node01", PMIX_STRING);
+    CHECK("node resources: a value of the wrong type is malformed",
+          PMIX_ERR_BAD_PARAM == prte_ras_base_check_node_resources(&bad, &partial));
+    PMIX_INFO_DESTRUCT(&bad);
+
+    for (n = 0; n < 2; n++) {
+        PMIX_INFO_DESTRUCT(&nodes[n]);
+    }
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_node_resources_check\n");
+    }
+    return failures;
+}
+
+/*
+ * A resource block is the scheduler's to keep. A DVM with no scheduler has
+ * nothing to keep it, and says so - the call must not be handed back to
+ * PMIx, which would only bring it here again.
+ */
+static pmix_status_t rb_status;
+static bool rb_done;
+
+static void rb_opcb(pmix_status_t status, void *cbdata)
+{
+    PRTE_HIDE_UNUSED_PARAMS(cbdata);
+    rb_status = status;
+    rb_done = true;
+}
+
+static int test_resource_block_no_scheduler(void)
+{
+    int failures = 0, spins = 0;
+    bool saved_done = prte_pmix_server_globals.scheduler_lookup_done;
+    bool saved_conn = prte_pmix_server_globals.scheduler_connected;
+    pmix_resource_unit_t unit = {.type = PMIX_DEVTYPE_CORE, .count = 4};
+    pmix_proc_t requestor;
+    pmix_status_t rc;
+
+    /* the request is tracked in local_reqs, which nothing has set up here */
+    PMIX_CONSTRUCT(&prte_pmix_server_globals.local_reqs, pmix_pointer_array_t);
+    pmix_pointer_array_init(&prte_pmix_server_globals.local_reqs, 8, INT32_MAX, 8);
+    /* the one look for a scheduler has been made, and found none */
+    prte_pmix_server_globals.scheduler_lookup_done = true;
+    prte_pmix_server_globals.scheduler_connected = false;
+    PMIX_LOAD_PROCID(&requestor, "unit-test-rb", 0);
+    rb_done = false;
+    rb_status = PMIX_SUCCESS;
+    rc = pmix_server_resource_block_fn(&requestor, PMIX_RESOURCE_BLOCK_DEFINE, "unit-test-block",
+                                       &unit, 1, NULL, 0, rb_opcb, NULL);
+    while (PMIX_SUCCESS == rc && !rb_done && spins < 1000) {
+        prte_event_loop(prte_event_base, PRTE_EVLOOP_ONCE | PRTE_EVLOOP_NONBLOCK);
+        ++spins;
+    }
+    CHECK("resource block: refused without a scheduler",
+          PMIX_SUCCESS == rc && rb_done && PMIX_ERR_NOT_SUPPORTED == rb_status);
+    CHECK("resource block: a block with no name is refused at once",
+          PMIX_ERR_BAD_PARAM == pmix_server_resource_block_fn(&requestor, PMIX_RESOURCE_BLOCK_DEFINE,
+                                                              NULL, &unit, 1, NULL, 0,
+                                                              rb_opcb, NULL));
+
+    CHECK("resource block: the request is not left tracked",
+          NULL == pmix_pointer_array_get_item(&prte_pmix_server_globals.local_reqs, 0));
+    PMIX_DESTRUCT(&prte_pmix_server_globals.local_reqs);
+    prte_pmix_server_globals.scheduler_lookup_done = saved_done;
+    prte_pmix_server_globals.scheduler_connected = saved_conn;
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_resource_block_no_scheduler\n");
     }
     return failures;
 }
@@ -4928,6 +5415,32 @@ static int test_access(void)
         for (k = 0; k < nout; k++) {
             PMIX_INFO_DESTRUCT(&out[k]);
         }
+
+        /* a requestor the up-call names is not passed on: the caller adds
+         * the one it acts for, and two would leave the server to guess */
+        {
+            pmix_proc_t claimed;
+            size_t nreqr = 0, nother = 0;
+
+            PMIX_LOAD_PROCID(&claimed, "prte.unit.someone-else", 3);
+            PMIX_INFO_DESTRUCT(&rel[1]);
+            PMIX_INFO_LOAD(&rel[1], PMIX_REQUESTOR, &claimed, PMIX_PROC);
+            PMIX_INFO_DESTRUCT(&rel[3]);
+            PMIX_INFO_LOAD(&rel[3], "prte.unit.other", "x", PMIX_STRING);
+            nout = prte_pmix_server_relay_copy(out, rel, 4);
+            for (k = 0; k < nout; k++) {
+                if (PMIX_CHECK_KEY(&out[k], PMIX_REQUESTOR)) {
+                    ++nreqr;
+                } else if (PMIX_CHECK_KEY(&out[k], "prte.unit.other")) {
+                    ++nother;
+                }
+            }
+            CHECK("relay/requestor-not-copied", 0 == nreqr);
+            CHECK("relay/requestor-rest-still-copied", 1 == nother);
+            for (k = 0; k < nout; k++) {
+                PMIX_INFO_DESTRUCT(&out[k]);
+            }
+        }
         for (k = 0; k < 4; k++) {
             PMIX_INFO_DESTRUCT(&rel[k]);
         }
@@ -5010,6 +5523,10 @@ int main(void)
     failures += test_tool_registration();
     failures += test_query_qualifiers();
     failures += test_query_visible_nodes();
+    failures += test_query_held_until_ready();
+    failures += test_query_inventory();
+    failures += test_node_resources_check();
+    failures += test_resource_block_no_scheduler();
     failures += test_group_left();
     failures += test_prefix_normalization();
     failures += test_singleton_id();
