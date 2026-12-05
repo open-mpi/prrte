@@ -645,6 +645,16 @@ void prte_set_job_session(prte_job_t *jdata, prte_session_t *session)
     old = jdata->session;
     if (NULL != session) {
         PMIX_RETAIN(session);
+        /* Record the id where the daemons will find it. jdata->session is
+         * known only here on the HNP; the job's global attributes travel
+         * with it, and each daemon gives PMIx the job's session from this
+         * attribute when it registers the namespace. PMIx cannot work the
+         * session out for itself, so a job bound to one by any path - a
+         * spawn target included - has to carry it */
+        prte_set_attribute(&jdata->attributes, PRTE_JOB_SESSION_ID, PRTE_ATTR_GLOBAL,
+                           &session->session_id, PMIX_UINT32);
+    } else {
+        prte_remove_attribute(&jdata->attributes, PRTE_JOB_SESSION_ID);
     }
     jdata->session = session;
     if (NULL != old) {
@@ -1328,6 +1338,7 @@ static void session_con(prte_session_t *s)
     s->alloc_refid = NULL;
     s->alloc_module = NULL;
     memset(&s->timeout, 0, sizeof(struct timeval));
+    s->expires = 0;
     s->timer = NULL;
     s->results = NULL;
     s->nresults = 0;

@@ -290,6 +290,19 @@ AC_DEFUN([PRTE_CHECK_PMIX],[
                          AC_MSG_WARN([conflicts with another setting of its parameter.])
                          AC_MSG_ERROR([Please update PMIx and configure again])])
 
+    dnl The daemon hands PMIx its server module with PMIx_server_init2,
+    dnl naming the size of the structure it was compiled with, so that a
+    dnl library newer than our headers never reads past the end of it.
+    AC_MSG_CHECKING([for PMIx_server_init2])
+    PRTE_CHECK_PMIX_CAP([SERVER_MODULE_SIZE],
+                        [AC_MSG_RESULT([yes])],
+                        [AC_MSG_RESULT([no])
+                         AC_MSG_WARN([PRRTE requires PMIx_server_init2(), which this PMIx])
+                         AC_MSG_WARN([does not provide. It tells the library the size of])
+                         AC_MSG_WARN([the server module PRRTE was compiled with, so the])
+                         AC_MSG_WARN([library reads no further than that.])
+                         AC_MSG_ERROR([Please update PMIx and configure again])])
+
     AC_MSG_CHECKING([for PMIx node-resource attributes])
     PRTE_CHECK_PMIX_CAP([NODE_RESOURCES],
                         [AC_MSG_RESULT([yes])],
@@ -452,6 +465,19 @@ AC_DEFUN([PRTE_CHECK_PMIX],[
     AC_DEFINE_UNQUOTED([PRTE_PMIX_DEREG_DEPARTS],
                        [$prte_pmix_dereg_departs],
                        [Whether PMIx_server_deregister_client takes the rank out of its job's collectives])
+
+    dnl PMIx_server_register_nspace takes PMIX_NSPACE_UPDATE set true as an
+    dnl update to a namespace it already holds. Without the capability, an
+    dnl update is made by passing a negative nlocalprocs.
+    AC_MSG_CHECKING([for PMIx namespace update attribute])
+    PRTE_CHECK_PMIX_CAP([NSPACE_UPDATE],
+                        [AC_MSG_RESULT([yes])
+                         prte_pmix_nspace_update=1],
+                        [AC_MSG_RESULT([no])
+                         prte_pmix_nspace_update=0])
+    AC_DEFINE_UNQUOTED([PRTE_PMIX_NSPACE_UPDATE],
+                       [$prte_pmix_nspace_update],
+                       [Whether PMIx_server_register_nspace takes PMIX_NSPACE_UPDATE to mark an update])
 
     AC_MSG_CHECKING([for LTO compatibility])
     PRTE_CHECK_PMIX_CAP([LTO],

@@ -100,6 +100,11 @@ typedef struct {
      * allocation a spawn carries - is answered only once it is granted,
      * since its caller reads phase one as the grant. */
     bool answer_when_queued;
+    /* the request is the allocation a spawn carries (PMIX_SPAWN_ALLOC): it
+     * is made in the name of whoever asked for the spawn, but for the job
+     * being spawned (jdata), which owns a reservation made for it and so
+     * keeps it for as long as it runs - see prte_ras_base_spawn_alloc() */
+    bool spawn_alloc;
     /* when the master received the allocation request, zero until then:
      * served as PMIX_ALLOC_SUBMIT_TIME (see prte_ras_base_modify) */
     struct timeval submitted;
@@ -588,6 +593,32 @@ PRTE_EXPORT extern long prte_pmix_server_parse_session_time(const char *str);
 PRTE_EXPORT void prte_pmix_server_session_set_limit(prte_session_t *session, long seconds,
                                                     bool held);
 
+/* Extend a session's time limit by `seconds`: the extension is added to
+ * whatever time the limit has left, as an extension of an allocation in
+ * time (PMIX_ALLOC_TIME on PMIX_ALLOC_EXTEND or PMIX_SESSION_EXTEND) asks.
+ * A session with no limit has nothing to extend, and keeps none. `held` is
+ * as for prte_pmix_server_session_set_limit. MUST be called on the PRRTE
+ * progress thread. */
+PRTE_EXPORT void prte_pmix_server_session_extend_limit(prte_session_t *session, long seconds,
+                                                       bool held);
+
+/* How a request or directive changes a session's time limit: add to what it
+ * has left, take some off, or set it to a given length from now */
+typedef enum {
+    PRTE_SESSION_LIMIT_ADD,
+    PRTE_SESSION_LIMIT_TAKE,
+    PRTE_SESSION_LIMIT_SET
+} prte_session_limit_op_t;
+
+/* Change a session's time limit by `seconds`, as `op` says. Adding to or
+ * taking from a session with no limit changes nothing; setting gives it one.
+ * A limit taken or set to nothing ends the session now - on a fresh event,
+ * as its expiry would. `held` is as for prte_pmix_server_session_set_limit.
+ * MUST be called on the PRRTE progress thread. */
+PRTE_EXPORT void prte_pmix_server_session_change_limit(prte_session_t *session,
+                                                       prte_session_limit_op_t op,
+                                                       long seconds, bool held);
+
 /* Execute a session control directive against this DVM's own sessions, and
  * answer the request. Used when the directive came from the scheduler (a
  * directive TO us) or when there is no scheduler to defer to, in which case
@@ -983,16 +1014,26 @@ PRTE_EXPORT int prte_pmix_server_scheduler_uids_resolve(void);
  * users prte_pmix_scheduler_uids names. */
 PRTE_EXPORT bool prte_pmix_server_scheduler_permitted(uid_t uid);
 
-/* May the requester an up-call's info names operate on session - grow,
- * shrink, release, terminate it? The scheduler, root, our own user, the
- * session's owner, or a member of the owner's group. Who is asking is all
- * that matters: which jobs use the session's resources does not. */
+/* May the requester an up-call's info names manage session - grow, shrink,
+ * release, cancel, terminate, pause or signal it? The scheduler, root, our
+ * own user, or the session's owner. The owner's group does not: it may use
+ * the session (prte_pmix_server_session_usable), but what the session holds
+ * is the owner's to give back or change. Who is asking is all that
+ * matters: which jobs use the session's resources does not. */
 PRTE_EXPORT bool prte_pmix_server_session_permitted(prte_session_t *session,
                                                     const pmix_proc_t *requestor,
                                                     const pmix_info_t *info, size_t ninfo);
-/* The same once the requester's uid is known: root, our own user, the
- * session's owner, or a member of the owner's group */
+/* The same once the requester's uid is known: root, our own user, or the
+ * session's owner */
 PRTE_EXPORT bool prte_pmix_server_session_permitted_uid(prte_session_t *session, uid_t uid);
+/* May the requester use session - run jobs on it, see it and its nodes in a
+ * query? Everyone who may manage it, and the members of the owner's group
+ * when the group was named for it (PRTE_SESSION_FLAG_GROUP_ACCESS) */
+PRTE_EXPORT bool prte_pmix_server_session_usable(prte_session_t *session,
+                                                 const pmix_proc_t *requestor,
+                                                 const pmix_info_t *info, size_t ninfo);
+/* The same once the requester's uid is known */
+PRTE_EXPORT bool prte_pmix_server_session_usable_uid(prte_session_t *session, uid_t uid);
 
 /* May uid act on something owned by owner (and, where one is known, owned
  * by the group group)? Root, our own user, the owner, or a member of the

@@ -69,6 +69,7 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <time.h>
 #ifdef HAVE_DLFCN_H
 #    include <dlfcn.h>
 #endif
@@ -1215,20 +1216,62 @@ static int test_pmix_gate(void)
         prte_ras_base_module_t *mod = (prte_ras_base_module_t *) module;
         pmix_list_t nodes;
 
-        /* it discovers nothing: this component forwards runtime requests to
-         * a scheduler and never contributes a node to initial discovery.
-         * Worth pinning because the query gate above now makes it the sole
-         * selected module whenever anyone points it at a scheduler, so this
-         * return is what sends the base to its local-node fallback rather
-         * than to another allocator. */
+        /* Ordinarily it discovers nothing: this component forwards runtime
+         * requests to a scheduler and contributes no node to initial
+         * discovery - not even hosts the command line named, which it
+         * reports rather than reads.  Worth pinning because the query gate
+         * above makes it the sole selected module whenever anyone points it
+         * at a scheduler, so this return is what sends the base to its
+         * local-node fallback rather than to another allocator.
+         *
+         * ras_pmix_seed_pool is the exception: the DVM then starts on the
+         * hosts named, as ras/hosts would read them, for the scheduler to
+         * allocate. */
         CHECK("pmix: has an allocate", NULL != mod->allocate);
         if (NULL != mod->allocate) {
+            prte_job_t *jdata;
+            prte_app_context_t *app;
+            prte_node_t *nd;
+            bool *seed = NULL;
+            int seedvar;
+
+            jdata = PMIX_NEW(prte_job_t);
+            app = PMIX_NEW(prte_app_context_t);
+            app->idx = pmix_pointer_array_add(jdata->apps, app);
+            jdata->num_apps = 1;
+
             PMIX_CONSTRUCT(&nodes, pmix_list_t);
-            CHECK("pmix: allocate contributes nothing",
-                  PRTE_ERR_TAKE_NEXT_OPTION == mod->allocate(NULL, &nodes));
-            CHECK("pmix: allocate leaves the list empty",
+            CHECK("pmix: allocate with no hosts contributes nothing",
+                  PRTE_ERR_TAKE_NEXT_OPTION == mod->allocate(jdata, &nodes));
+            CHECK("pmix: ... and leaves the list empty",
                   0 == pmix_list_get_size(&nodes));
+
+            prte_set_attribute(&app->attributes, PRTE_APP_DASH_HOST, PRTE_ATTR_GLOBAL,
+                               "seed-a:2,seed-b:2", PMIX_STRING);
+            CHECK("pmix: allocate does not read --host unless seeding",
+                  PRTE_ERR_TAKE_NEXT_OPTION == mod->allocate(jdata, &nodes));
+            CHECK("pmix: ... and leaves the list empty",
+                  0 == pmix_list_get_size(&nodes));
+
+            seedvar = pmix_mca_base_var_find("prte", "ras", "pmix", "seed_pool");
+            if (0 > seedvar ||
+                PMIX_SUCCESS != pmix_mca_base_var_get_value(seedvar, &seed, NULL, NULL) ||
+                NULL == seed) {
+                CHECK("pmix: ras_pmix_seed_pool is registered", false);
+            } else {
+                *seed = true;
+                rc = mod->allocate(jdata, &nodes);
+                *seed = false;
+                CHECK("pmix: seeding reads --host", PRTE_SUCCESS == rc);
+                CHECK("pmix: ... every host named", 2 == pmix_list_get_size(&nodes));
+                PMIX_LIST_FOREACH(nd, &nodes, prte_node_t) {
+                    CHECK("pmix: ... by name",
+                          0 == strcmp(nd->name, "seed-a") || 0 == strcmp(nd->name, "seed-b"));
+                    CHECK("pmix: ... with its slots", 2 == nd->slots);
+                }
+            }
             PMIX_LIST_DESTRUCT(&nodes);
+            PMIX_RELEASE(jdata);
         }
 
         /* init() must hand the component's connection parameters to the code
@@ -2907,9 +2950,23 @@ static int test_alloc_owner(void)
  * success - and the session's limit was what it had been. The DVM now serves
  * the time itself, and a limit set by those who decide what the DVM's
  * sessions hold (PRTE_SESSION_FLAG_LIMIT_HELD) is not the owner's to change,
- * while one the owner set is. An extend that asks for nothing is an error. */
-static pmix_status_t time_extend(uint32_t ruid, uint32_t rgid, uint32_t ouid, uint32_t ogid,
-                                 const char *aid, const char *time)
+ * while one the owner set is. An extend that asks for nothing is an error.
+ *
+ * An extension's time is added to what the limit has left: it extends the
+ * limit, it does not replace it. An allocation with no limit has no end to
+ * move, and keeps none. A second may pass between setting a limit and
+ * extending it, so a limit is checked to within that second (near()). */
+static bool near(const prte_session_t *s, long secs)
+{
+    return NULL != s->timer && secs - 1 <= (long) s->timeout.tv_sec &&
+           (long) s->timeout.tv_sec <= secs;
+}
+
+/* A request changing an allocation's time: `dir` EXTEND or RELEASE, with
+ * `time` under `key` (PMIX_ALLOC_TIME or PMIX_ALLOC_TIME_LIMIT), if any */
+static pmix_status_t time_change(pmix_alloc_directive_t dir, uint32_t ruid, uint32_t rgid,
+                                 uint32_t ouid, uint32_t ogid, const char *aid,
+                                 const char *key, const char *time)
 {
     prte_pmix_server_req_t *req;
     pmix_info_t x[4];
@@ -2920,9 +2977,9 @@ static pmix_status_t time_extend(uint32_t ruid, uint32_t rgid, uint32_t ouid, ui
     PMIX_INFO_LOAD(&x[nx++], PMIX_ALLOC_GID, &ogid, PMIX_UINT32);
     PMIX_INFO_LOAD(&x[nx++], PMIX_ALLOC_ID, aid, PMIX_STRING);
     if (NULL != time) {
-        PMIX_INFO_LOAD(&x[nx++], PMIX_ALLOC_TIME, time, PMIX_STRING);
+        PMIX_INFO_LOAD(&x[nx++], key, time, PMIX_STRING);
     }
-    req = mkalloc_req(PMIX_ALLOC_EXTEND, ruid, rgid, x, nx);
+    req = mkalloc_req(dir, ruid, rgid, x, nx);
     req->pstatus = PMIX_SUCCESS;
     prte_ras_base_complete_request(req);
     rc = req->pstatus;
@@ -2931,6 +2988,12 @@ static pmix_status_t time_extend(uint32_t ruid, uint32_t rgid, uint32_t ouid, ui
         PMIX_INFO_DESTRUCT(&x[k]);
     }
     return rc;
+}
+
+static pmix_status_t time_extend(uint32_t ruid, uint32_t rgid, uint32_t ouid, uint32_t ogid,
+                                 const char *aid, const char *time)
+{
+    return time_change(PMIX_ALLOC_EXTEND, ruid, rgid, ouid, ogid, aid, PMIX_ALLOC_TIME, time);
 }
 
 static int test_alloc_time(void)
@@ -2955,43 +3018,81 @@ static int test_alloc_time(void)
     CHECK("alloc_time/register", PRTE_SUCCESS == prte_set_session_object(s));
     PMIX_RETAIN(s);
 
-    CHECK("alloc_time: the owner may set a time limit",
+    CHECK("alloc_time: an allocation with no limit may be extended in time",
           PMIX_SUCCESS == time_extend(user, ugrp, user, ugrp, aid, "60"));
-    CHECK("alloc_time: ...and it is in force",
-          NULL != s->timer && 60 == s->timeout.tv_sec);
+    CHECK("alloc_time: ...and keeps no limit", NULL == s->timer);
+
+    /* the limit the owner asked for with the allocation */
+    prte_pmix_server_session_set_limit(s, 60, false);
+    CHECK("alloc_time: the owner's limit is in force", near(s, 60));
     CHECK("alloc_time: ...as the owner's own",
           !PRTE_FLAG_TEST(s, PRTE_SESSION_FLAG_LIMIT_HELD));
-    CHECK("alloc_time: the owner may change its own limit",
-          PMIX_SUCCESS == time_extend(user, ugrp, user, ugrp, aid, "90") &&
-          90 == s->timeout.tv_sec);
+    CHECK("alloc_time: the owner may extend its own limit, which adds to it",
+          PMIX_SUCCESS == time_extend(user, ugrp, user, ugrp, aid, "90") && near(s, 150));
 
     CHECK("alloc_time: an extend asking for nothing is refused",
           PMIX_ERR_BAD_PARAM == time_extend(user, ugrp, user, ugrp, aid, NULL));
     CHECK("alloc_time: a time that is not one is refused",
           PMIX_ERR_BAD_PARAM == time_extend(user, ugrp, user, ugrp, aid, "soon"));
-    CHECK("alloc_time: ...and changes nothing", 90 == s->timeout.tv_sec);
+    CHECK("alloc_time: ...and changes nothing", near(s, 150));
 
     /* our own user is one who may change the DVM */
-    CHECK("alloc_time: the DVM's user may set the limit",
+    CHECK("alloc_time: the DVM's user may extend the limit",
           PMIX_SUCCESS == time_extend(me, mygrp, user, ugrp, aid, "120"));
     CHECK("alloc_time: ...which the owner then does not hold",
-          PRTE_FLAG_TEST(s, PRTE_SESSION_FLAG_LIMIT_HELD) && 120 == s->timeout.tv_sec);
+          PRTE_FLAG_TEST(s, PRTE_SESSION_FLAG_LIMIT_HELD) && near(s, 270));
     fprintf(stdout, "-- the next case refuses an owner's change to a held limit;"
                     " the message it prints is expected --\n");
     CHECK("alloc_time: the owner may not change a limit it does not hold",
           PMIX_ERR_NO_PERMISSIONS == time_extend(user, ugrp, user, ugrp, aid, "999"));
-    CHECK("alloc_time: ...which stays as it was", 120 == s->timeout.tv_sec);
-    CHECK("alloc_time: the DVM's user may change it again",
-          PMIX_SUCCESS == time_extend(me, mygrp, user, ugrp, aid, "30") &&
-          30 == s->timeout.tv_sec);
+    CHECK("alloc_time: ...which stays as it was", near(s, 270));
+    CHECK("alloc_time: the DVM's user may extend it again",
+          PMIX_SUCCESS == time_extend(me, mygrp, user, ugrp, aid, "30") && near(s, 300));
 
     /* under a scheduler the scheduler decided the time, and says so with
      * session control - the request's own value is not ours to apply */
     prte_ras_base.scheduler_owned = true;
     (void) time_extend(user, ugrp, user, ugrp, aid, "999");
-    CHECK("alloc_time: under a scheduler the request's time is not applied",
-          30 == s->timeout.tv_sec);
+    CHECK("alloc_time: under a scheduler the request's time is not applied", near(s, 300));
+    CHECK("alloc_time: ...nor a release of time",
+          PMIX_SUCCESS == time_change(PMIX_ALLOC_RELEASE, me, mygrp, user, ugrp, aid,
+                                      PMIX_ALLOC_TIME, "100") &&
+          near(s, 300));
     prte_ras_base.scheduler_owned = false;
+
+    /* time given back is taken off what the limit has left, and the
+     * allocation goes on: a release naming only time is not a release of
+     * the whole allocation */
+    CHECK("alloc_time: the DVM's user may release time, which is taken off",
+          PMIX_SUCCESS == time_change(PMIX_ALLOC_RELEASE, me, mygrp, user, ugrp, aid,
+                                      PMIX_ALLOC_TIME, "100") &&
+          near(s, 200));
+    CHECK("alloc_time: ...and the allocation goes on",
+          s == prte_get_session_object_from_id(aid));
+    CHECK("alloc_time: the owner may not release time from a limit it does not hold",
+          PMIX_ERR_NO_PERMISSIONS == time_change(PMIX_ALLOC_RELEASE, user, ugrp, user, ugrp, aid,
+                                                 PMIX_ALLOC_TIME, "10") &&
+          near(s, 200));
+#if defined(PMIX_ALLOC_TIME_LIMIT)
+    /* or the limit is set, longer or shorter, by either directive */
+    CHECK("alloc_time: an extend may set the limit outright",
+          PMIX_SUCCESS == time_change(PMIX_ALLOC_EXTEND, me, mygrp, user, ugrp, aid,
+                                      PMIX_ALLOC_TIME_LIMIT, "500") &&
+          near(s, 500));
+    CHECK("alloc_time: ...and so may a release",
+          PMIX_SUCCESS == time_change(PMIX_ALLOC_RELEASE, me, mygrp, user, ugrp, aid,
+                                      PMIX_ALLOC_TIME_LIMIT, "50") &&
+          near(s, 50));
+    CHECK("alloc_time: a new allocation has no limit yet to set",
+          PMIX_ERR_BAD_PARAM == time_change(PMIX_ALLOC_NEW, me, mygrp, user, ugrp, aid,
+                                            PMIX_ALLOC_TIME_LIMIT, "50"));
+#endif
+    /* taking off more than is left leaves none: the session is ended, on a
+     * fresh event, as its expiry would end it */
+    CHECK("alloc_time: releasing more time than is left ends the allocation now",
+          PMIX_SUCCESS == time_change(PMIX_ALLOC_RELEASE, me, mygrp, user, ugrp, aid,
+                                      PMIX_ALLOC_TIME, "999") &&
+          NULL != s->timer && 0 == s->timeout.tv_sec && s->expires <= time(NULL));
 
     prte_ras_base_teardown_reservation(s, false);
     CHECK("alloc_time: teardown disarms the limit", NULL == s->timer);
