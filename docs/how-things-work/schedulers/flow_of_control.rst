@@ -89,7 +89,13 @@ would serve the standalone one, and only launches the job once it is granted
 rather than onto everything else. The two failures are kept apart: an
 allocation that is refused fails the spawn with ``PMIX_ERR_JOB_ALLOC_FAILED``
 and launches nothing, while a spawn that fails *after* the grant hands the
-allocation back before returning its own error. This saves a caller the
+allocation back before returning its own error. The request is made in the
+name of whoever asked for the spawn, but the allocation is the job's: it
+lasts as long as the job, and ends with it. A tool that spawns a job and
+leaves while it runs leaves the job its allocation, and a process whose
+spawned job finishes first does not keep that job's resources held. This
+holds for a new allocation; one that extends an existing allocation, or
+names its owner with ``PMIX_ALLOC_TARGET``, keeps that owner. This saves a caller the
 "request, wait, read the id, spawn into it" sequence, and closes the window
 in that sequence where resources are held for a job that does not exist.
 
@@ -102,9 +108,14 @@ allocation's ``PMIX_ALLOC_ID``, naming the requester in
 The answer then only tells the requester what was granted. PRRTE finds the
 session the answer names, and finishes it from the request - what only the
 request says: the namespace that owns it (``PMIX_ALLOC_TARGET``, or the
-requester), what becomes of its nodes when that namespace ends
-(``PMIX_ALLOC_INHERITANCE``), and that it lives as long as its owner rather
-than standing on its own. A request that is not waiting
+requester), and what becomes of its nodes when that namespace ends
+(``PMIX_ALLOC_INHERITANCE``). The allocation stands on its own: it lasts
+until it is released, its time runs out or the scheduler ends it, and the
+tool that asked for it may leave as soon as it has its answer. It lasts
+only as long as its owner when the request asks for that - by naming
+``PMIX_ALLOC_INHERITANCE``, or with ``PMIX_SESSION_SEP`` set to false - and
+the allocation a spawn carries lasts as long as the job. A session made to
+run apps ends when they do. A request that is not waiting
 (``PMIX_ALLOC_NOT_WAITING``) is only acknowledged; its session is the one
 the scheduler's directive makes, when it is granted.
 

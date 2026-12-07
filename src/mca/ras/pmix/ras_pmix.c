@@ -131,10 +131,59 @@ prte_ras_base_module_t prte_ras_pmix_module = {
     .finalize = finalize
 };
 
+/* Was the DVM given hosts of its own on the command line - a rankfile,
+ * -host or -hostfile?  The default hostfile is the site's configuration
+ * rather than something this DVM was asked to use, so it is not counted. */
+static bool hosts_given(prte_job_t *jdata, const char **what)
+{
+    prte_app_context_t *app;
+    int i;
+
+    if (prte_get_attribute(&jdata->attributes, PRTE_JOB_FILE, NULL, PMIX_STRING)) {
+        *what = "rankfile";
+        return true;
+    }
+    for (i = 0; i < jdata->apps->size; i++) {
+        app = (prte_app_context_t *) pmix_pointer_array_get_item(jdata->apps, i);
+        if (NULL == app) {
+            continue;
+        }
+        if (prte_get_attribute(&app->attributes, PRTE_APP_DASH_HOST, NULL, PMIX_STRING)) {
+            *what = "--host";
+            return true;
+        }
+        if (prte_get_attribute(&app->attributes, PRTE_APP_HOSTFILE, NULL, PMIX_STRING)) {
+            *what = "--hostfile";
+            return true;
+        }
+    }
+    return false;
+}
+
+/* The DVM's initial nodes.
+ *
+ * A scheduler hands out the nodes it manages by instantiating sessions on
+ * them, so ordinarily there is nothing to discover here and the DVM starts
+ * on its head node alone. With ras_pmix_seed_pool set, the DVM instead
+ * starts on the nodes -host, -hostfile or the default hostfile name, exactly
+ * as ras/hosts would read them. They form the default session, which a
+ * scheduler that asks for the DVM's allocation takes as the pool it grants
+ * from - whether it attached before the DVM started or after. This component
+ * remains the allocator, so requests for those nodes, and their return, go
+ * to the scheduler. */
 static int allocate(prte_job_t *jdata, pmix_list_t *nodes)
 {
-    PRTE_HIDE_UNUSED_PARAMS(jdata, nodes);
+    const char *what = NULL;
 
+    if (prte_mca_ras_pmix_component.seed_pool) {
+        return prte_ras_base_allocate_from_hosts(jdata, nodes);
+    }
+
+    /* hosts the user named would otherwise be dropped without a word, and
+     * the DVM come up on one node */
+    if (hosts_given(jdata, &what)) {
+        prte_show_help_job(jdata, "help-ras-base.txt", "ras-base:hosts-not-seeded", true, what);
+    }
     return PRTE_ERR_TAKE_NEXT_OPTION;
 }
 
@@ -552,6 +601,67 @@ static void new_answered(prte_pmix_server_req_t *req, prte_ras_pmix_caddy_t *cd)
     }
 }
 
+/* An extension. Like a new allocation it is granted by session control:
+ * the scheduler extends the session (PMIX_SESSION_EXTEND) and answers once
+ * that is done, so the answer only says what was added - applying it again
+ * would add the nodes twice. What it says is checked: every node it names
+ * must now be in the session it names, or the scheduler granted what it
+ * never had us apply, and the answer is refused. A request that is not
+ * waiting has only been acknowledged. */
+static void extend_answered(prte_pmix_server_req_t *req, prte_ras_pmix_caddy_t *cd)
+{
+    const char *alloc_id = NULL;
+    char *ndstring = NULL, **names = NULL;
+    prte_session_t *session;
+    prte_node_t *node;
+    pmix_status_t rc = PMIX_SUCCESS;
+    size_t n;
+    int k;
+
+    if (PMIX_SUCCESS == req->pstatus && !request_says(req, PMIX_ALLOC_NOT_WAITING)) {
+        for (n = 0; NULL != cd->info && n < cd->ninfo; n++) {
+            if (PMIx_Check_key(cd->info[n].key, PMIX_ALLOC_ID) &&
+                PMIX_STRING == cd->info[n].value.type) {
+                alloc_id = cd->info[n].value.data.string;
+            } else if (PMIx_Check_key(cd->info[n].key, PMIX_ALLOC_NODE_LIST) &&
+                       NULL == ndstring) {
+                rc = prte_ras_base_parse_node_list(&cd->info[n], &ndstring);
+            }
+        }
+        session = (NULL == alloc_id) ? NULL : prte_get_session_object_from_id(alloc_id);
+        if (PMIX_SUCCESS == rc && NULL != ndstring) {
+            names = PMIx_Argv_split(ndstring, ',');
+        }
+        for (k = 0; PMIX_SUCCESS == rc && NULL != names && NULL != names[k]; k++) {
+            node = prte_node_match(NULL, names[k]);
+            if (NULL == session || NULL == node || session != node->session) {
+                prte_show_help_proc(&req->tproc, "help-ras-base.txt", "ras-base:extend-not-applied",
+                                    true, (NULL == alloc_id) ? "(none)" : alloc_id, names[k]);
+                rc = PMIX_ERR_NOT_FOUND;
+            }
+        }
+        if (PMIX_SUCCESS == rc && NULL == session) {
+            /* an extension of time alone names no nodes, but it names the
+             * allocation it extended */
+            prte_show_help_proc(&req->tproc, "help-ras-base.txt", "ras-base:grant-not-instantiated",
+                                true, PMIx_Alloc_directive_string(req->allocdir),
+                                (NULL == alloc_id) ? "(none)" : alloc_id);
+            rc = PMIX_ERR_NOT_FOUND;
+        }
+        PMIx_Argv_free(names);
+        free(ndstring);
+        if (PMIX_SUCCESS != rc) {
+            req->status = rc;
+            req->pstatus = rc;
+        }
+    }
+    if (PMIX_SUCCESS == req->pstatus) {
+        take_answer(req, cd->info, cd->ninfo);
+    } else {
+        take_answer(req, NULL, 0);
+    }
+}
+
 /* Runs on the PRRTE progress thread: record the scheduler's answer on the
  * request, apply it, and relay it to whoever asked. */
 static void passthru(int sd, short args, void *cbdata)
@@ -585,6 +695,11 @@ static void passthru(int sd, short args, void *cbdata)
         giveback(req->allocdir, cd->info, cd->ninfo);
         req->status = PMIX_ERR_NOT_SUPPORTED;
         req->pstatus = PMIX_ERR_NOT_SUPPORTED;
+    }
+
+    if (PMIX_ALLOC_EXTEND == req->allocdir) {
+        extend_answered(req, cd);
+        goto relay;
     }
 
     merge_answer(req, cd->info, cd->ninfo);

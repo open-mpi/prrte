@@ -28,6 +28,7 @@
 
 #include <errno.h>
 #include <limits.h>
+#include <time.h>
 #include <signal.h>
 #include <string.h>
 
@@ -57,6 +58,7 @@ typedef enum {
     PRTE_SESSCTRL_RESTORE,
     PRTE_SESSCTRL_SIGNAL,
     PRTE_SESSCTRL_EXTEND,
+    PRTE_SESSCTRL_REDUCE,
     PRTE_SESSCTRL_COMPLETE,
     PRTE_SESSCTRL_MODIFY        /* no operation, only modifiers (e.g. SEP) */
 } prte_sessctrl_op_t;
@@ -95,7 +97,8 @@ typedef struct {
     bool have_alloc_gid;
     uint8_t inheritance;        /* PMIX_ALLOC_INHERITANCE disposition */
     bool have_inheritance;
-    long timelimit;             /* seconds; -1 if not specified */
+    long timelimit;             /* PMIX_ALLOC_TIME, seconds; -1 if not specified */
+    long timeset;               /* PMIX_ALLOC_TIME_LIMIT, seconds; -1 if not specified */
     /* operational */
     int sigvalue;
     char **nspaces;             /* PMIX_NSPACE targets for preempt/restore */
@@ -106,6 +109,7 @@ static void sessctrl_construct(prte_sessctrl_t *ctl)
     memset(ctl, 0, sizeof(prte_sessctrl_t));
     PMIX_LOAD_PROCID(&ctl->requestor, NULL, PMIX_RANK_INVALID);
     ctl->timelimit = -1;
+    ctl->timeset = -1;
     ctl->uid = PRTE_INVALID_UID;
     ctl->gid = PRTE_INVALID_GID;
     ctl->alloc_uid = PRTE_INVALID_UID;
@@ -313,6 +317,18 @@ static pmix_status_t scan_resources(prte_sessctrl_t *ctl,
                 return PMIX_ERR_BAD_PARAM;
             }
 
+#if defined(PMIX_ALLOC_TIME_LIMIT)
+        } else if (PMIX_CHECK_KEY(&info[n], PMIX_ALLOC_TIME_LIMIT)) {
+            rc = get_string_directive(&info[n], &tstr);
+            if (PMIX_SUCCESS != rc) {
+                return rc;
+            }
+            ctl->timeset = prte_pmix_server_parse_session_time(tstr);
+            if (0 > ctl->timeset) {
+                return PMIX_ERR_BAD_PARAM;
+            }
+#endif
+
 #if defined(PMIX_ALLOC_INHERITANCE)
         } else if (PMIX_CHECK_KEY(&info[n], PMIX_ALLOC_INHERITANCE)) {
             rc = PMIx_Value_get_number(&info[n].value, &ctl->inheritance,
@@ -502,6 +518,18 @@ static pmix_status_t parse_directives(prte_pmix_server_req_t *req,
                 return PMIX_ERR_BAD_PARAM;
             }
 
+#if defined(PMIX_ALLOC_TIME_LIMIT)
+        } else if (PMIX_CHECK_KEY(info, PMIX_ALLOC_TIME_LIMIT)) {
+            rc = get_string_directive(info, &tstr);
+            if (PMIX_SUCCESS != rc) {
+                return rc;
+            }
+            ctl->timeset = prte_pmix_server_parse_session_time(tstr);
+            if (0 > ctl->timeset) {
+                return PMIX_ERR_BAD_PARAM;
+            }
+#endif
+
 #if defined(PMIX_ALLOC_INHERITANCE)
         } else if (PMIX_CHECK_KEY(info, PMIX_ALLOC_INHERITANCE)) {
             /* governs what becomes of the session's nodes when it is reclaimed:
@@ -546,6 +574,11 @@ static pmix_status_t parse_directives(prte_pmix_server_req_t *req,
 
         } else if (PMIX_CHECK_KEY(info, PMIX_SESSION_EXTEND)) {
             set_op(ctl, PRTE_SESSCTRL_EXTEND, PMIX_INFO_TRUE(info));
+
+#if defined(PMIX_SESSION_REDUCE)
+        } else if (PMIX_CHECK_KEY(info, PMIX_SESSION_REDUCE)) {
+            set_op(ctl, PRTE_SESSCTRL_REDUCE, PMIX_INFO_TRUE(info));
+#endif
 
         } else if (PMIX_CHECK_KEY(info, PMIX_SESSION_SIGNAL)) {
             rc = PMIx_Value_get_number(&info->value, &ctl->sigvalue, PMIX_INT);
@@ -643,10 +676,11 @@ static pmix_status_t parse_directives(prte_pmix_server_req_t *req,
 
 /*****   OPERATIONS   *****/
 
-/* True if the requester may operate on this session - grow, shrink,
- * release, terminate it. Who is asking is the whole question: the
- * scheduler, root, our own user, the session's owner or a member of its
- * group (prte_pmix_server_session_permitted). Which jobs are using the
+/* True if the requester may manage this session - grow, shrink, release,
+ * pause, signal, terminate it. Who is asking is the whole question: the
+ * scheduler, root, our own user or the session's owner
+ * (prte_pmix_server_session_permitted) - not its group, whose members may
+ * only use it. Which jobs are using the
  * session's resources has nothing to do with it. */
 #define AUTHORIZED(s, r) \
     prte_pmix_server_session_permitted((s), &(r)->tproc, (r)->info, (r)->ninfo)
@@ -734,8 +768,10 @@ static void arm_session_timer(prte_session_t *session, long seconds)
     session->timeout.tv_sec = seconds;
     session->timeout.tv_usec = 0;
     if (0 >= seconds) {
+        session->expires = 0;
         return;
     }
+    session->expires = time(NULL) + (time_t) seconds;
     session->timer = PMIX_NEW(prte_timer_t);
     session->timer->payload = session;
     prte_event_evtimer_set(prte_event_base, session->timer->ev,
@@ -753,6 +789,69 @@ void prte_pmix_server_session_set_limit(prte_session_t *session, long seconds, b
     if (held) {
         PRTE_FLAG_SET(session, PRTE_SESSION_FLAG_LIMIT_HELD);
     }
+}
+
+/* End a session now, as its limit expiring would: on a fresh event, so the
+ * teardown never runs inside whatever asked for it */
+static void end_session_now(prte_session_t *session, bool held)
+{
+    struct timeval now = {0, 0};
+
+    arm_session_timer(session, 0);
+    session->timer = PMIX_NEW(prte_timer_t);
+    session->timer->payload = session;
+    prte_event_evtimer_set(prte_event_base, session->timer->ev, session_timeout_cb, session);
+    prte_event_evtimer_add(session->timer->ev, &now);
+    session->expires = time(NULL);
+    if (held) {
+        PRTE_FLAG_SET(session, PRTE_SESSION_FLAG_LIMIT_HELD);
+    }
+    pmix_output_verbose(2, prte_pmix_server_globals.output,
+                        "%s session ctrl: session %u has no time left - ending it",
+                        PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), session->session_id);
+}
+
+void prte_pmix_server_session_change_limit(prte_session_t *session, prte_session_limit_op_t op,
+                                           long seconds, bool held)
+{
+    time_t now;
+    long left;
+
+    if (PRTE_SESSION_LIMIT_SET == op) {
+        if (0 == seconds) {
+            end_session_now(session, held);
+        } else {
+            prte_pmix_server_session_set_limit(session, seconds, held);
+        }
+        return;
+    }
+    if (NULL == session->timer || 0 == session->expires) {
+        /* no limit in force: there is no end to move */
+        pmix_output_verbose(2, prte_pmix_server_globals.output,
+                            "%s session ctrl: session %u has no time limit to change",
+                            PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), session->session_id);
+        return;
+    }
+    now = time(NULL);
+    left = (session->expires > now) ? (long) (session->expires - now) : 0;
+    if (PRTE_SESSION_LIMIT_TAKE == op) {
+        if (seconds >= left) {
+            end_session_now(session, held);
+        } else {
+            prte_pmix_server_session_set_limit(session, left - seconds, held);
+        }
+        return;
+    }
+    /* a sum past what a long holds is a limit nobody will reach */
+    if (seconds > LONG_MAX - left) {
+        seconds = LONG_MAX - left;
+    }
+    prte_pmix_server_session_set_limit(session, left + seconds, held);
+}
+
+void prte_pmix_server_session_extend_limit(prte_session_t *session, long seconds, bool held)
+{
+    prte_pmix_server_session_change_limit(session, PRTE_SESSION_LIMIT_ADD, seconds, held);
 }
 
 /* True when the session's disposition says its nodes go back to the scheduler
@@ -862,6 +961,7 @@ static void session_timeout_cb(int fd, short args, void *cbdata)
         session->timer = NULL;
     }
     session->timeout.tv_sec = 0;
+    session->expires = 0;
 
     session_terminate(session);
 }
@@ -871,6 +971,11 @@ static pmix_status_t session_extend(prte_session_t *session, prte_sessctrl_t *ct
 {
     int i, ret;
     bool grew = false;
+
+    if (0 <= ctl->timelimit && 0 <= ctl->timeset) {
+        /* more time, or a given limit - not both */
+        return PMIX_ERR_BAD_PARAM;
+    }
 
     if (NULL != ctl->nodelists) {
         pmix_status_t prc = PMIX_SUCCESS;
@@ -895,20 +1000,66 @@ static pmix_status_t session_extend(prte_session_t *session, prte_sessctrl_t *ct
             return prc;
         }
     }
-    if (0 <= ctl->timelimit) {
-        prte_pmix_server_session_set_limit(session, ctl->timelimit, true);
+    if (0 <= ctl->timeset) {
+        /* the limit it is to have from now on */
+        prte_pmix_server_session_change_limit(session, PRTE_SESSION_LIMIT_SET, ctl->timeset,
+                                              true);
+    } else if (0 <= ctl->timelimit) {
+        /* more time is added to what the limit has left */
+        prte_pmix_server_session_extend_limit(session, ctl->timelimit, true);
     }
     if (ctl->have_inheritance) {
         /* an extend may also revise what becomes of the nodes at the end */
         session->inheritance = ctl->inheritance;
     }
-    if (!grew && 0 > ctl->timelimit && !ctl->have_inheritance) {
+    if (!grew && 0 > ctl->timelimit && 0 > ctl->timeset && !ctl->have_inheritance) {
         /* an extend that extends nothing */
         return PMIX_ERR_BAD_PARAM;
     }
     if (grew) {
         /* launch daemons onto the newly added nodes */
         prte_ras_base_activate_dvm_grow();
+    }
+    return PMIX_SUCCESS;
+}
+
+/* Take resources from an existing session, take time off its limit or set
+ * the limit, or both - the counterpart of session_extend. The nodes named
+ * must all be the session's; they are shrunk out of the DVM, and reported
+ * back to the scheduler (PMIX_SESSION_RETURNED) once they have gone. */
+static pmix_status_t session_reduce(prte_session_t *session, prte_sessctrl_t *ctl)
+{
+    char **names = NULL, **more;
+    int i, k, ret;
+
+    if (NULL == ctl->nodelists && 0 > ctl->timelimit && 0 > ctl->timeset) {
+        /* a reduction that reduces nothing */
+        return PMIX_ERR_BAD_PARAM;
+    }
+    if (0 <= ctl->timelimit && 0 <= ctl->timeset) {
+        /* less time, or a given limit - not both */
+        return PMIX_ERR_BAD_PARAM;
+    }
+    for (i = 0; NULL != ctl->nodelists && NULL != ctl->nodelists[i]; i++) {
+        more = PMIx_Argv_split(ctl->nodelists[i], ',');
+        for (k = 0; NULL != more && NULL != more[k]; k++) {
+            PMIx_Argv_append_nosize(&names, more[k]);
+        }
+        PMIx_Argv_free(more);
+    }
+    if (NULL != names) {
+        ret = prte_ras_base_release_session_nodes(session, names, &ctl->requestor);
+        PMIx_Argv_free(names);
+        if (PRTE_SUCCESS != ret) {
+            return prte_pmix_convert_rc(ret);
+        }
+    }
+    if (0 <= ctl->timeset) {
+        prte_pmix_server_session_change_limit(session, PRTE_SESSION_LIMIT_SET, ctl->timeset,
+                                              true);
+    } else if (0 <= ctl->timelimit) {
+        prte_pmix_server_session_change_limit(session, PRTE_SESSION_LIMIT_TAKE, ctl->timelimit,
+                                              true);
     }
     return PMIX_SUCCESS;
 }
@@ -1259,12 +1410,12 @@ static pmix_status_t session_instantiate(prte_pmix_server_req_t *req,
     session->flags |= PRTE_SESSION_FLAG_DYNAMIC | PRTE_SESSION_FLAG_RESERVED |
                       PRTE_SESSION_FLAG_SCHEDULER;
     /* A session is DETACHED by default - i.e. its lifetime does not follow
-     * the namespace that asked for it. That is the opposite of an allocation
-     * reservation, deliberately: a reservation is nodes a tool took for its
-     * own use, and dies with the tool, but a session is named, addressable by
-     * anyone authorized, and destroyed by an explicit terminate, by its own
-     * time limit, or - when it was created to run apps - when those apps
-     * finish. Following the requester instead makes the API unusable for the
+     * the namespace that asked for it. That is the opposite of a reservation
+     * the DVM makes for itself without a scheduler, deliberately: such a
+     * reservation is nodes a tool took for its own use, and dies with the
+     * tool, but a session is named, addressable by anyone authorized, and
+     * destroyed by an explicit terminate, by its own time limit, or - when
+     * it was created to run apps - when those apps finish. Following the requester instead makes the API unusable for the
      * thing it exists to do: the requester is a tool, its namespace lasts
      * only as long as the request, and the session would be reclaimed out
      * from under its own jobs the moment the caller disconnected.
@@ -1461,6 +1612,10 @@ static pmix_status_t apply_to_session(prte_pmix_server_req_t *req,
         rc = session_extend(session, ctl);
         break;
 
+    case PRTE_SESSCTRL_REDUCE:
+        rc = session_reduce(session, ctl);
+        break;
+
     case PRTE_SESSCTRL_COMPLETE:
         /* PMIX_SESSION_COMPLETE is what an RTE says to its scheduler, not
          * something a scheduler says to its RTE: PRRTE is the only party that
@@ -1561,7 +1716,8 @@ static bool grant_permitted(prte_pmix_server_req_t *req, prte_sessctrl_t *ctl)
         prte_show_help_proc(&req->tproc, "help-ras-base.txt",
                             "ras-base:grow-not-permitted", true,
                             (PRTE_SESSCTRL_INSTANTIATE == ctl->op) ? "SESSION INSTANTIATE"
-                                                         : "SESSION EXTEND",
+                            : (PRTE_SESSCTRL_EXTEND == ctl->op)    ? "SESSION EXTEND"
+                                                                   : "SESSION REDUCE",
                             "hosts");
     }
     return ok;
@@ -1603,7 +1759,8 @@ static pmix_status_t process_directive(prte_pmix_server_req_t *req)
     /* a directive to make a session, or to change what one holds, is judged
      * before anything is looked up. With a scheduler attached, a request
      * from anyone else went up to it rather than coming here. */
-    if ((PRTE_SESSCTRL_INSTANTIATE == ctl.op || PRTE_SESSCTRL_EXTEND == ctl.op) &&
+    if ((PRTE_SESSCTRL_INSTANTIATE == ctl.op || PRTE_SESSCTRL_EXTEND == ctl.op ||
+         PRTE_SESSCTRL_REDUCE == ctl.op) &&
         !grant_permitted(req, &ctl)) {
         rc = PMIX_ERR_NO_PERMISSIONS;
         goto done;

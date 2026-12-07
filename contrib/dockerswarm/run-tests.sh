@@ -1808,7 +1808,9 @@ test_state() {
         bad "a failed launch agent hung the tool (${dt}s) instead of reporting"
     else
         ok "a failed launch agent terminated the DVM promptly (${dt}s, rc=$rc)"
-        grep -qi 'launch agent\|agent-not-found\|unable to find' "$BOUT" \
+        # plm/ssh says so with its agent-not-found topic, which names the
+        # parameter and says the path "could not be found"
+        grep -qi 'plm_ssh_agent\|launch agent\|agent-not-found\|unable to find' "$BOUT" \
             && ok "and reported the launch-agent failure" \
             || bad "but reported nothing about the agent: $(tr '\n' ' ' < "$BOUT" | tail -c 200)"
     fi
@@ -4414,6 +4416,490 @@ test_session() {
 # prte_pmix_scheduler_uids - lets it create a session and be the scheduler.
 ########################################################################
 ROLETOOL=/opt/prte/prte/bin/roletool
+########################################################################
+# ras/pmix: a DVM seeded from a hostfile, allocated by a scheduler
+########################################################################
+# A DVM pointed at a PMIx scheduler (--scheduler, which selects ras/pmix)
+# ordinarily starts on its head node alone: the scheduler hands out nodes by
+# instantiating sessions, and nothing reads a hostfile.  ras_pmix_seed_pool
+# starts it on the hostfile's nodes instead, as the scheduler's to allocate -
+# the arrangement a developer needs to try a scheduler on a handful of
+# machines, and the only way this harness gets a multi-node DVM that a
+# scheduler owns.
+#
+# The scheduler is DynaSched's dsched, which build.sh builds when DSCHED_SRC
+# names a checkout; without it the phase skips.  It runs twice, once with
+# dsched started first (PRRTE attaches to it as it starts) and once with
+# PRRTE started first (dsched attaches to PRRTE), because the two orders reach
+# the inventory by different paths.  Each run then drives the one exchange
+# nothing else here can: a release of PART of a session, passed through
+# PRRTE to the scheduler.  PRRTE shrinks the node out of the DVM and reports
+# it back (PMIX_SESSION_RETURNED), and only then may the scheduler grant it
+# again - here to a request that was waiting for it, which grows the DVM back
+# onto the node.
+SEED_DIR=/tmp/seedpool
+
+# the PMIX_ALLOC_ID / node list an "elastic new" was answered with, from its
+# output file on the head node - empty until it has been answered
+seed_answer() {
+    RUN "sed -n 's/^>>> ALLOC_ID //p' $SEED_DIR/$1.out 2>/dev/null" | tr -d '\r' | head -1
+}
+seed_nodes() {
+    RUN "sed -n 's/.* pmix\.alloc\.nlist = //p' $SEED_DIR/$1.out 2>/dev/null" | tr -d '\r' | head -1
+}
+# wait up to $2 seconds for request $1 to be answered; echo its alloc id
+seed_wait() {
+    local id=""
+    for _ in $(seq 1 "$2"); do
+        id=$(seed_answer "$1")
+        [ -n "$id" ] && break
+        sleep 1
+    done
+    echo "$id"
+}
+
+test_seed_pool() {
+    local order dsenv prteargs uri aid anodes rel wid wnodes c n ok_pool out
+
+    banner "ras/pmix: a seeded DVM is the scheduler's to allocate, and takes a partial return back"
+    if ! RUN 'command -v dsched' >/dev/null 2>&1; then
+        skp "seed pool: DynaSched is not installed -- re-run ./build.sh with DSCHED_SRC=<checkout>"
+        return 0
+    fi
+    if ! pmix_attr PMIX_SESSION_RETURNED; then
+        skp "seed pool: this PMIx has no PMIX_SESSION_RETURNED, so a partial return cannot be reported"
+        return 0
+    fi
+
+    # dsched refuses to run as root unless told twice, like PRRTE
+    dsenv="DSCHED_ALLOW_RUN_AS_ROOT=1 DSCHED_ALLOW_RUN_AS_ROOT_CONFIRM=1"
+    # what a scheduler-owned DVM needs (see DynaSched's "Running DynaSched
+    # with PRRTE"), plus the seed
+    prteargs="--daemonize --system-server --scheduler system --report-uri $PRTED_URI \
+              --hostfile $SEED_DIR/hosts --prtemca pmix_system_controller 1 \
+              --prtemca prte_elastic_mode 1 --prtemca ras_pmix_seed_pool 1"
+
+    for order in dsched-first prrte-first; do
+        cleanup_swarm
+        kill_stray 1 dsched
+        kill_stray 1 elastic
+        RUN "rm -rf $SEED_DIR $PRTED_URI; mkdir -p $SEED_DIR; \
+             printf 'node1 slots=2\nnode2 slots=2\nnode3 slots=2\nnode4 slots=2\n' > $SEED_DIR/hosts" \
+            >/dev/null 2>&1
+
+        if [ "$order" = dsched-first ]; then
+            RUN_BG "$SEED_DIR/ds.out" "env $dsenv dsched -v"
+            sleep 2
+            RUN "timeout -k 5 60 prte $prteargs" >/dev/null 2>&1
+        else
+            RUN "timeout -k 5 60 prte $prteargs" >/dev/null 2>&1
+            sleep 4
+            RUN_BG "$SEED_DIR/ds.out" "env $dsenv dsched -v --controller file:$PRTED_URI"
+        fi
+        ok_pool=0
+        for _ in $(seq 1 20); do
+            RUN "grep -q 'node pool: 4 nodes, 8 slots, from the system controller' $SEED_DIR/ds.out" \
+                >/dev/null 2>&1 && { ok_pool=1; break; }
+            sleep 1
+        done
+        if [ "$ok_pool" = 1 ]; then
+            ok "$order: the scheduler took the four seeded nodes as its pool"
+        else
+            bad "$order: the scheduler did not take the seeded pool: $(RUN "grep -i 'pool\|error' $SEED_DIR/ds.out" 2>&1 | tr '\n' ' ' | tail -c 250)"
+            continue
+        fi
+        c=$(prted_count 2 3 4)
+        [ "$c" = 3 ] && ok "$order: the DVM came up on every seeded node" \
+                     || bad "$order: daemons on $c of node2-4, expected all three"
+        uri=$(RUN "head -1 $PRTED_URI" 2>/dev/null | tr -d '\r\n')
+
+        # H holds one node, A two; that leaves one free, so W - asking for
+        # two - has to wait for the node A gives back
+        RUN_BG "$SEED_DIR/h.out" "env PRTE_DVM_URI='$uri' elastic new 1 --req-id h --no-wait --hold 120"
+        [ -n "$(seed_wait h 20)" ] || { bad "$order: the first grant (H) was not answered"; continue; }
+        RUN_BG "$SEED_DIR/a.out" "env PRTE_DVM_URI='$uri' elastic new 2 --req-id a --no-wait --hold 120"
+        aid=$(seed_wait a 20)
+        anodes=$(seed_nodes a)
+        if [ -z "$aid" ] || [ -z "$anodes" ]; then
+            bad "$order: the second grant (A) was not answered with its id and nodes: $(RUN "cat $SEED_DIR/a.out" 2>&1 | tr '\n' ' ' | tail -c 250)"
+            continue
+        fi
+        ok "$order: the scheduler granted $anodes as $aid"
+        RUN_BG "$SEED_DIR/w.out" "env PRTE_DVM_URI='$uri' elastic new 2 --req-id w --no-wait --hold 60"
+        sleep 3
+        [ -z "$(seed_answer w)" ] && ok "$order: a request for more than is free waits" \
+                                  || bad "$order: W was granted with only one node free"
+
+        # give back one of A's nodes - not the head node, which a release
+        # never shrinks out
+        rel=$(echo "$anodes" | tr ',' '\n' | grep -vx node1 | tail -1)
+        out=$(RUN "timeout 60 env PRTE_DVM_URI='$uri' elastic release-id $aid --nodes $rel --req-id r --no-wait" 2>&1)
+        echo "$out" | grep -q "PHASE 1.*SUCCESS" \
+            && ok "$order: the release of $rel from $aid was accepted" \
+            || bad "$order: the release of $rel was not accepted: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+
+        wid=$(seed_wait w 30)
+        n=$(RUN "grep -c 'gave back 1 of its nodes' $SEED_DIR/ds.out" 2>/dev/null | tr -d '\r')
+        [ "${n:-0}" -ge 1 ] && ok "$order: PRRTE reported $rel returned, and the scheduler freed it" \
+                            || bad "$order: the scheduler never heard $rel was given back"
+        wnodes=$(seed_nodes w)
+        if [ -n "$wid" ] && echo ",$wnodes," | grep -q ",$rel,"; then
+            ok "$order: the waiting request was granted the returned node ($wnodes)"
+        else
+            bad "$order: W was not granted $rel (id '$wid', nodes '$wnodes')"
+        fi
+        # the shrink took the node's daemon away; W's grant brought it back.
+        # A daemon counted there could be the old one on its way out, so a job
+        # is run on the node, in W's allocation, to show the new one joined
+        c=""
+        for _ in $(seq 1 15); do
+            c=$(RUN "timeout 20 prun --dvm-uri file:$PRTED_URI --alloc-id $wid -n 1 --host $rel hostname" \
+                    2>/dev/null | tr -d '\r' | tail -1)
+            [ "$c" = "$rel" ] && break
+            sleep 1
+        done
+        [ "$c" = "$rel" ] && ok "$order: the DVM grew back onto $rel, and a job ran there" \
+                          || bad "$order: no job ran on $rel after it was granted again ('$c')"
+        # A still holds its other node
+        RUN "grep -q 'session .* is complete' $SEED_DIR/ds.out" >/dev/null 2>&1 \
+            && bad "$order: a session was reported complete while all its holders were alive" \
+            || ok "$order: A went on with the rest of its nodes"
+
+        RUN "timeout -k 5 30 pterm --dvm-uri file:$PRTED_URI" >/dev/null 2>&1
+        kill_stray 1 elastic
+        kill_stray 1 dsched
+    done
+    cleanup_swarm
+}
+
+
+# What a scheduler serves besides a new allocation and its return, through
+# PRRTE: growing an allocation (PMIX_ALLOC_EXTEND), which the scheduler
+# applies by PMIX_SESSION_EXTEND and which waits ahead of a new allocation;
+# releasing nodes by name alone; cancelling a waiting request, and being
+# told a granted one must be released instead; and a time limit, which
+# PRRTE enforces and which an extension of time alone lengthens. Needs
+# DynaSched, as test_seed_pool does, and a four-node seeded DVM.
+test_sched_requests() {
+    local dsenv prteargs uri ok_pool aid anodes xid xnodes bid bnodes rel eid enodes
+    local tid xtid out c EL rid sid pid pnodes prel dsuri
+
+    banner "dsched: extend, cancel, release by name, and time limits, through PRRTE"
+    if ! RUN 'command -v dsched' >/dev/null 2>&1; then
+        skp "scheduler requests: DynaSched is not installed -- re-run ./build.sh with DSCHED_SRC=<checkout>"
+        return 0
+    fi
+    if ! pmix_attr PMIX_SESSION_RETURNED; then
+        skp "scheduler requests: this PMIx has no PMIX_SESSION_RETURNED"
+        return 0
+    fi
+    dsenv="DSCHED_ALLOW_RUN_AS_ROOT=1 DSCHED_ALLOW_RUN_AS_ROOT_CONFIRM=1"
+    # not daemonized: its output is kept beside the scheduler's, for a
+    # failure to be read from
+    prteargs="--system-server --scheduler system --report-uri $PRTED_URI \
+              --hostfile $SEED_DIR/hosts --prtemca pmix_system_controller 1 \
+              --prtemca prte_elastic_mode 1 --prtemca ras_pmix_seed_pool 1"
+
+    cleanup_swarm
+    kill_stray 1 dsched
+    kill_stray 1 elastic
+    RUN "rm -rf $SEED_DIR $PRTED_URI; mkdir -p $SEED_DIR; \
+         printf 'node1 slots=2\nnode2 slots=2\nnode3 slots=2\nnode4 slots=2\n' > $SEED_DIR/hosts" \
+        >/dev/null 2>&1
+    RUN_BG "$SEED_DIR/ds.out" "env $dsenv dsched -v --report-uri $SEED_DIR/ds.uri"
+    sleep 2
+    RUN_BG "$SEED_DIR/prte.out" "prte $prteargs"
+    ok_pool=0
+    for _ in $(seq 1 20); do
+        RUN "grep -q 'node pool: 4 nodes' $SEED_DIR/ds.out" >/dev/null 2>&1 && { ok_pool=1; break; }
+        sleep 1
+    done
+    if [ "$ok_pool" != 1 ]; then
+        bad "scheduler requests: the scheduler did not take the seeded pool"
+        cleanup_swarm; kill_stray 1 dsched
+        return 0
+    fi
+    uri=$(RUN "head -1 $PRTED_URI" 2>/dev/null | tr -d '\r\n')
+    EL="env PRTE_DVM_URI='$uri' elastic"
+
+    # A holds one node, and grows by another
+    RUN_BG "$SEED_DIR/a.out" "$EL new 1 --req-id a --no-wait --hold 300"
+    aid=$(seed_wait a 20)
+    anodes=$(seed_nodes a)
+    RUN_BG "$SEED_DIR/ax.out" "$EL extend 1 --alloc-id $aid --req-id ax --no-wait --hold 5"
+    xid=$(seed_wait ax 20)
+    xnodes=$(seed_nodes ax)
+    if [ -n "$aid" ] && [ "$xid" = "$aid" ] && [ -n "$xnodes" ] && \
+       ! echo ",$anodes," | grep -q ",$xnodes,"; then
+        ok "an extension of $aid added $xnodes to it"
+    else
+        bad "the extension was not granted as one of $aid ('$xid', '$xnodes' beside '$anodes'): $(RUN "cat $SEED_DIR/ax.out" 2>&1 | tr '\n' ' ' | tail -c 250)"
+    fi
+    RUN "grep -q 'extended by' $SEED_DIR/ds.out" >/dev/null 2>&1 \
+        && ok "the scheduler had PRRTE extend the session before answering" \
+        || bad "the scheduler never directed the extension"
+    [ -n "$xnodes" ] && [ "$(prted_count "${xnodes#node}")" = 1 ] \
+        && ok "the DVM spans $xnodes" \
+        || bad "no daemon on the node the extension added ($xnodes)"
+
+    # B takes the other two: nothing is free. Then a new request W, and an
+    # extension E of A after it - E is served first
+    RUN_BG "$SEED_DIR/b.out" "$EL new 2 --req-id b --no-wait --hold 300"
+    bid=$(seed_wait b 20)
+    bnodes=$(seed_nodes b)
+    [ -n "$bid" ] || bad "B was not granted the last two nodes: $(RUN "cat $SEED_DIR/b.out" 2>&1 | tr '\n' ' ' | tail -c 250)"
+    RUN_BG "$SEED_DIR/w.out" "$EL new 1 --req-id w --no-wait --hold 60"
+    sleep 2
+    RUN_BG "$SEED_DIR/e.out" "$EL extend 1 --alloc-id $aid --req-id e --no-wait --hold 5"
+    sleep 2
+    [ -z "$(seed_answer w)" ] && [ -z "$(seed_answer e)" ] \
+        && ok "with nothing free, a new request and an extension both wait" \
+        || bad "a request was answered with nothing free"
+
+    # give back one of B's nodes by name alone - no allocation named
+    rel=$(echo "$bnodes" | tr ',' '\n' | grep -vx node1 | tail -1)
+    out=$(RUN "timeout 60 $EL shrink $rel --req-id r --no-wait" 2>&1)
+    echo "$out" | grep -q "PHASE 1.*SUCCESS" \
+        && ok "a release naming only $rel was accepted" \
+        || bad "a release naming only $rel was refused: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    eid=$(seed_wait e 30)
+    enodes=$(seed_nodes e)
+    [ "$eid" = "$aid" ] && [ "$enodes" = "$rel" ] \
+        && ok "the returned $rel went to the extension, which was waiting behind the new request" \
+        || bad "the extension did not get $rel first ('$eid', '$enodes')"
+    [ -z "$(seed_answer w)" ] && ok "the new request still waits" \
+                              || bad "the new request was granted ahead of the extension"
+    # the node was shrunk out and grown back into A at once: a job run there
+    # shows a daemon really joined, which a count of daemons would not
+    c=""
+    for _ in $(seq 1 15); do
+        c=$(RUN "timeout 20 prun --dvm-uri file:$PRTED_URI --alloc-id $aid -n 1 --host $rel hostname" \
+                2>/dev/null | tr -d '\r' | tail -1)
+        [ "$c" = "$rel" ] && break
+        sleep 1
+    done
+    [ "$c" = "$rel" ] && ok "a job ran on $rel in the extended allocation" \
+                      || bad "no job ran on $rel after it was granted again ('$c')"
+
+    # cancel W by its request id; then try to cancel A, granted already
+    out=$(RUN "timeout 60 $EL cancel w" 2>&1)
+    echo "$out" | grep -q "PHASE 1.*SUCCESS" \
+        && ok "the waiting request was cancelled" \
+        || bad "the cancel was refused: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    sleep 1
+    RUN "grep -q 'PHASE 1.*PMIX_ERR_JOB_CANCELED' $SEED_DIR/w.out" >/dev/null 2>&1 \
+        && ok "...and its requester was told so" \
+        || bad "the cancelled request's requester was not told: $(RUN "cat $SEED_DIR/w.out" 2>&1 | tr '\n' ' ' | tail -c 200)"
+    out=$(RUN "timeout 60 $EL cancel a" 2>&1)
+    echo "$out" | grep -q "PHASE 1.*PMIX_ERR_EXISTS" && echo "$out" | grep -q "$aid" \
+        && ok "cancelling a granted request says to release $aid instead" \
+        || bad "cancelling a granted request: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+
+    # time limits: free B's last node, then an allocation of 6 seconds ends
+    # on its own while its holder is still there
+    RUN "timeout 60 $EL release-id $bid --req-id rb --no-wait" >/dev/null 2>&1
+    for _ in $(seq 1 20); do
+        RUN "grep -q '($bid) is complete' $SEED_DIR/ds.out" >/dev/null 2>&1 && break
+        sleep 1
+    done
+    RUN_BG "$SEED_DIR/t.out" "$EL new 1 --req-id t --time 6 --no-wait --hold 60"
+    tid=$(seed_wait t 20)
+    c=0
+    for _ in $(seq 1 25); do
+        RUN "grep -q '($tid) is complete' $SEED_DIR/ds.out" >/dev/null 2>&1 && { c=1; break; }
+        sleep 1
+    done
+    [ -n "$tid" ] && [ "$c" = 1 ] \
+        && ok "an allocation of 6 seconds ended at its limit, and the scheduler was told" \
+        || bad "the 6-second allocation '$tid' did not end at its limit"
+    # ...and an extension of time is added to the limit, not put in its
+    # place: 10 seconds, extended by 4 at once, runs some 14 - so it is
+    # still there 8 seconds after the extension, which a limit of 4 counted
+    # from then would have ended, and gone 10 seconds after that
+    RUN_BG "$SEED_DIR/x.out" "$EL new 1 --req-id x --time 10 --no-wait --hold 60"
+    xtid=$(seed_wait x 20)
+    out=$(RUN "timeout 60 $EL extend - --alloc-id $xtid --time 4 --req-id xt --no-wait" 2>&1)
+    echo "$out" | grep -q "PHASE 1.*SUCCESS" \
+        && ok "an extension of time alone was granted" \
+        || bad "an extension of time alone was refused: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    sleep 8
+    [ -n "$xtid" ] && ! RUN "grep -q '($xtid) is complete' $SEED_DIR/ds.out" >/dev/null 2>&1 \
+        && ok "...and was added to the limit, not put in its place" \
+        || bad "the allocation '$xtid' ended as if its extension replaced its limit"
+    c=0
+    for _ in $(seq 1 15); do
+        RUN "grep -q '($xtid) is complete' $SEED_DIR/ds.out" >/dev/null 2>&1 && { c=1; break; }
+        sleep 1
+    done
+    [ "$c" = 1 ] && ok "...and the allocation ended at its extended limit" \
+                 || bad "the allocation '$xtid' outlived its extended limit"
+
+    # Less time, a limit set outright, and a release made around PRRTE - what
+    # PMIX_SESSION_REDUCE and PMIX_ALLOC_TIME_LIMIT let the scheduler direct
+    if ! pmix_attr PMIX_SESSION_REDUCE; then
+        skp "time given back, limits set, releases around PRRTE: this PMIx has no PMIX_SESSION_REDUCE"
+    else
+        # A's nodes, for what follows
+        RUN "timeout 60 $EL release-id $aid --req-id ra --no-wait" >/dev/null 2>&1
+        for _ in $(seq 1 20); do
+            RUN "grep -q '($aid) is complete' $SEED_DIR/ds.out" >/dev/null 2>&1 && break
+            sleep 1
+        done
+
+        # time given back is taken off the limit: 30 seconds less 25 ends
+        # some 5 seconds in, well inside the 15 it is watched for
+        RUN_BG "$SEED_DIR/r30.out" "$EL new 1 --req-id r30 --time 30 --no-wait --hold 60"
+        rid=$(seed_wait r30 20)
+        out=$(RUN "timeout 60 $EL release-id $rid --time 25 --req-id rt --no-wait" 2>&1)
+        echo "$out" | grep -q "PHASE 1.*SUCCESS" \
+            && ok "time was given back from $rid" \
+            || bad "giving back time was refused: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        c=0
+        for _ in $(seq 1 15); do
+            RUN "grep -q '($rid) is complete' $SEED_DIR/ds.out" >/dev/null 2>&1 && { c=1; break; }
+            sleep 1
+        done
+        [ -n "$rid" ] && [ "$c" = 1 ] \
+            && ok "...and the allocation ended when what was left ran out" \
+            || bad "the allocation '$rid' ran on as if no time had been given back"
+
+        # a limit set outright: 60 seconds, set to 4
+        RUN_BG "$SEED_DIR/s60.out" "$EL new 1 --req-id s60 --time 60 --no-wait --hold 60"
+        sid=$(seed_wait s60 20)
+        out=$(RUN "timeout 60 $EL extend - --alloc-id $sid --time-limit 4 --req-id st --no-wait" 2>&1)
+        echo "$out" | grep -q "PHASE 1.*SUCCESS" \
+            && ok "the limit of $sid was set outright" \
+            || bad "setting a limit was refused: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        c=0
+        for _ in $(seq 1 15); do
+            RUN "grep -q '($sid) is complete' $SEED_DIR/ds.out" >/dev/null 2>&1 && { c=1; break; }
+            sleep 1
+        done
+        [ -n "$sid" ] && [ "$c" = 1 ] \
+            && ok "...and the allocation ended at it" \
+            || bad "the allocation '$sid' ran on past the limit it was set"
+
+        # a release of part of a session, asked of the scheduler directly:
+        # PRRTE never hears of it, so the scheduler has to direct it
+        RUN_BG "$SEED_DIR/p.out" "$EL new 2 --req-id p --no-wait --hold 120"
+        pid=$(seed_wait p 20)
+        pnodes=$(seed_nodes p)
+        prel=$(echo "$pnodes" | tr ',' '\n' | grep -vx node1 | tail -1)
+        dsuri=$(RUN "head -1 $SEED_DIR/ds.uri" 2>/dev/null | tr -d '\r\n')
+        out=$(RUN "timeout 60 env PRTE_DVM_URI='$dsuri' ELASTIC_TOOL_NSPACE=elastic-direct \
+                   elastic release-id $pid --nodes $prel --req-id rp --no-wait" 2>&1)
+        echo "$out" | grep -q "PHASE 1.*SUCCESS" \
+            && ok "the scheduler took a release of $prel made directly to it" \
+            || bad "a release made directly to the scheduler was refused: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        c=0
+        for _ in $(seq 1 20); do
+            RUN "grep -q '($pid) gave back 1 of its nodes' $SEED_DIR/ds.out" >/dev/null 2>&1 && { c=1; break; }
+            sleep 1
+        done
+        [ "$c" = 1 ] && ok "...had PRRTE release it, and was told it came back" \
+                     || bad "the scheduler never heard $prel come back from $pid"
+        [ -n "$prel" ] && [ "$(prted_settle 10 "${prel#node}")" = 0 ] \
+            && ok "...and the DVM shrank off $prel" \
+            || bad "a daemon is still on $prel"
+    fi
+
+    RUN "timeout -k 5 30 pterm --dvm-uri file:$PRTED_URI" >/dev/null 2>&1
+    kill_stray 1 elastic
+    kill_stray 1 dsched
+    cleanup_swarm
+}
+
+# How long an allocation a scheduler grants through PRRTE lasts. One asked
+# for through the DVM stands on its own: it lasts until it is released or
+# its time runs out, and the tool that asked for it may leave as soon as it
+# has its answer - a job run later can still use it. It lasted only as long
+# as that tool, so the allocation was gone, and the scheduler told so,
+# before anything could run in it. A request may still ask for the old
+# lifetime, with PMIX_ALLOC_CHILD_SEP set to false.
+test_sched_lifetime() {
+    local dsenv prteargs uri ok_pool EL out sid fid c
+
+    banner "dsched: an allocation asked for through PRRTE outlives the tool that asked"
+    if ! RUN 'command -v dsched' >/dev/null 2>&1; then
+        skp "allocation lifetime: DynaSched is not installed -- re-run ./build.sh with DSCHED_SRC=<checkout>"
+        return 0
+    fi
+    dsenv="DSCHED_ALLOW_RUN_AS_ROOT=1 DSCHED_ALLOW_RUN_AS_ROOT_CONFIRM=1"
+    prteargs="--system-server --scheduler system --report-uri $PRTED_URI \
+              --hostfile $SEED_DIR/hosts --prtemca pmix_system_controller 1 \
+              --prtemca prte_elastic_mode 1 --prtemca ras_pmix_seed_pool 1"
+
+    cleanup_swarm
+    kill_stray 1 dsched
+    kill_stray 1 elastic
+    RUN "rm -rf $SEED_DIR $PRTED_URI; mkdir -p $SEED_DIR; \
+         printf 'node1 slots=2\nnode2 slots=2\nnode3 slots=2\n' > $SEED_DIR/hosts" \
+        >/dev/null 2>&1
+    RUN_BG "$SEED_DIR/ds.out" "env $dsenv dsched -v --report-uri $SEED_DIR/ds.uri"
+    sleep 2
+    RUN_BG "$SEED_DIR/prte.out" "prte $prteargs"
+    ok_pool=0
+    for _ in $(seq 1 20); do
+        RUN "grep -q 'node pool: 3 nodes' $SEED_DIR/ds.out" >/dev/null 2>&1 && { ok_pool=1; break; }
+        sleep 1
+    done
+    if [ "$ok_pool" != 1 ]; then
+        bad "allocation lifetime: the scheduler did not take the seeded pool"
+        cleanup_swarm; kill_stray 1 dsched
+        return 0
+    fi
+    uri=$(RUN "head -1 $PRTED_URI" 2>/dev/null | tr -d '\r\n')
+    EL="env PRTE_DVM_URI='$uri' elastic"
+
+    # S asks for one node and leaves with its answer
+    out=$(RUN "timeout 60 $EL new 1 --req-id standing --no-wait" 2>&1)
+    sid=$(echo "$out" | sed -n 's/^>>> ALLOC_ID //p' | tr -d '\r' | head -1)
+    [ -n "$sid" ] && ok "an allocation was granted, and the tool that asked for it left" \
+                  || bad "the allocation was not granted: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    sleep 3
+    if [ -n "$sid" ]; then
+        RUN "grep -q '($sid) is complete' $SEED_DIR/ds.out" >/dev/null 2>&1 \
+            && bad "the allocation ended with the tool that asked for it" \
+            || ok "the allocation is still held after its requester has gone"
+        c=$(RUN "timeout 30 prun --dvm-uri file:$PRTED_URI --alloc-id $sid -n 1 hostname" \
+                2>/dev/null | tr -d '\r' | tail -1)
+        echo "$c" | grep -q '^node[0-9]' \
+            && ok "a job run later ran in it ($c)" \
+            || bad "no job could run in the allocation once its requester had gone ('$c')"
+        out=$(RUN "timeout 60 $EL release-id $sid --req-id rs --no-wait" 2>&1)
+        echo "$out" | grep -q "PHASE 1.*SUCCESS" \
+            && ok "another tool of the same user released it by its id" \
+            || bad "the release was refused: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        c=0
+        for _ in $(seq 1 20); do
+            RUN "grep -q '($sid) is complete' $SEED_DIR/ds.out" >/dev/null 2>&1 && { c=1; break; }
+            sleep 1
+        done
+        [ "$c" = 1 ] && ok "...and the scheduler was told it was over" \
+                     || bad "the scheduler never heard that $sid was released"
+    fi
+
+    # F asks to last only as long as itself, and leaves
+    out=$(RUN "timeout 60 $EL new 1 --req-id follow --child-sep false --no-wait" 2>&1)
+    fid=$(echo "$out" | sed -n 's/^>>> ALLOC_ID //p' | tr -d '\r' | head -1)
+    [ -n "$fid" ] && ok "an allocation asked to follow its requester was granted" \
+                  || bad "the following allocation was not granted: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    if [ -n "$fid" ]; then
+        c=0
+        for _ in $(seq 1 20); do
+            RUN "grep -q '($fid) is complete' $SEED_DIR/ds.out" >/dev/null 2>&1 && { c=1; break; }
+            sleep 1
+        done
+        [ "$c" = 1 ] && ok "...and ended when its requester left (PMIX_ALLOC_CHILD_SEP false)" \
+                     || bad "the allocation $fid outlived the requester it asked to follow"
+    fi
+
+    RUN "timeout -k 5 30 pterm --dvm-uri file:$PRTED_URI" >/dev/null 2>&1
+    kill_stray 1 elastic
+    kill_stray 1 dsched
+    cleanup_swarm
+}
+
 # the id a held "roletool alloc" was given, from /tmp/rqalloc.out on the
 # head node - empty if it was not given one within 20 seconds
 rq_alloc_id() {
@@ -4870,15 +5356,19 @@ test_requesters() {
 
     banner "requesters: the time an allocation is asked for is applied"
     # With no scheduler the DVM serves PMIX_ALLOC_TIME itself, on a DVM that
-    # is not elastic too - an extend naming no nodes does not resize it. The
-    # owner may change a limit it set; one root sets is not the owner's to
-    # change. Each limit is checked by whether the allocation is still listed.
+    # is not elastic too - an extend naming no nodes does not resize it. An
+    # extension's time is added to what the limit has left. The owner may
+    # extend a limit it set; one root has extended is not the owner's to
+    # change. Each limit is checked by whether the allocation is still
+    # listed: 5 seconds, extended by 10 at once, is still there after 8; a
+    # further 2 from root ends it some 17 seconds in, well before the 40 its
+    # holder stays for.
     EXEC_TOOL_BG 1 "$rq alloc - - 40 5 > /tmp/rqalloc.out 2>&1"
     aid=$(rq_alloc_id)
     if [ -z "$aid" ]; then
         bad "a user could not ask for an allocation with a time limit: $(RUN 'cat /tmp/rqalloc.out' 2>&1 | tr '\n' ' ' | tail -c 250)"
     else
-        out=$(RUN "timeout 60 $rq alloc-extend '$aid' 600" 2>&1)
+        out=$(RUN "timeout 60 $rq alloc-extend '$aid' 10" 2>&1)
         echo "$out" | grep -q "ROLE ALLOC-EXTEND PMIX_SUCCESS" \
             && ok "the owner lengthened the limit it set" \
             || bad "the owner could not lengthen its own limit: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
@@ -4886,19 +5376,19 @@ test_requesters() {
         RUN "timeout 60 $ROLETOOL '$uri' allocids" 2>&1 | grep -q "ROLE ALLOCID $aid" \
             && ok "the allocation outlived the limit it first asked for" \
             || bad "the allocation ended at its first limit despite the extend"
-        out=$(RUN "timeout 60 $ROLETOOL '$uri' alloc-extend '$aid' 4" 2>&1)
+        out=$(RUN "timeout 60 $ROLETOOL '$uri' alloc-extend '$aid' 2" 2>&1)
         echo "$out" | grep -q "ROLE ALLOC-EXTEND PMIX_SUCCESS" \
-            || bad "root could not set the allocation's limit: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+            || bad "root could not extend the allocation's limit: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
         out=$(RUN "timeout 60 $rq alloc-extend '$aid' 600" 2>&1)
         if echo "$out" | grep -q "ROLE ALLOC-EXTEND PMIX_ERR_NO_PERMISSIONS"; then
-            ok "the owner may not change a limit root set"
+            ok "the owner may not change a limit root extended"
         else
             bad "the owner's change to root's limit was not refused: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
         fi
-        sleep 8
+        sleep 12
         RUN "timeout 60 $ROLETOOL '$uri' allocids" 2>&1 | grep -q "ROLE ALLOCID $aid" \
-            && bad "the allocation outlived the limit root set" \
-            || ok "the allocation ended at the limit root set"
+            && bad "the allocation outlived its limit as root extended it" \
+            || ok "the allocation ended at its limit as root extended it"
     fi
     RUN 'pkill -f "roletool.*alloc"; rm -f /tmp/rqalloc.out; true'
 
@@ -9917,6 +10407,38 @@ test_resize_elastic() {
         bad "could not start an elastic DVM for the part-failed grow test"
     fi
     cleanup_swarm
+
+    banner "plm: an elastic DVM whose daemon cannot start fails to start, as any DVM does"
+    # In elastic mode the DVM's own bring-up is recorded as a grow campaign,
+    # but it is not a grow: there is nothing to roll back to.  When it was
+    # treated as one, a daemon that failed to start rolled the whole bring-up
+    # back - the daemons that did start were told to leave - and the DVM
+    # carried on as the HNP alone: prterun failed its job for a node "not in
+    # the allocation", and a persistent DVM came up without a word, holding
+    # none of the nodes it was started with.  The agent fails node3 only.
+    w=$(mktemp)
+    printf '#!/bin/sh\ncase "$*" in *node3*) exit 1 ;; esac\nexec ssh "$@"\n' > "$w"
+    COPY_IN "$w" 1 /tmp/prte-failssh >/dev/null 2>&1
+    ON 1 'chmod +x /tmp/prte-failssh' >/dev/null 2>&1
+    rm -f "$w"
+    out=$(RUN 'timeout -k 5 60 prterun --prtemca prte_elastic_mode 1 --prtemca plm_ssh_agent /tmp/prte-failssh --host node1:1,node2:1,node3:1,node4:1 -n 4 hostname' 2>&1); rc=$?
+    [ "$rc" != 0 ] && [ "$rc" != 124 ] && ! echo "$out" | grep -qE '^node[1-4]$' \
+        && ok "elastic prterun failed when node3's daemon could not start (rc=$rc), running nothing" \
+        || bad "elastic prterun with a daemon that cannot start: rc=$rc: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    echo "$out" | grep -q 'not included in the current' \
+        && bad "...and blamed the allocation for a node whose daemon was told to leave" \
+        || ok "...and did not blame the allocation"
+    n=$(prted_settle 20 2 4)
+    [ "$n" = 0 ] && ok "...and left no daemon behind" || bad "$n daemons outlived the failed elastic launch"
+    cleanup_swarm
+    RUN 'nohup prte --daemonize --prtemca prte_elastic_mode 1 --prtemca plm_ssh_agent /tmp/prte-failssh --host node1:1,node2:1,node3:1,node4:1 >/tmp/prte.out 2>&1 & sleep 10' >/dev/null
+    gone=no
+    for _ in $(seq 20); do RUN 'pgrep -x prte >/dev/null' || { gone=yes; break; }; sleep 1; done
+    [ "$gone" = yes ] \
+        && ok "an elastic persistent DVM whose daemon cannot start does not come up" \
+        || bad "an elastic persistent DVM came up without node3's daemon: $(RUN 'timeout 20 prun -n 1 hostname' 2>&1 | tr '\n' ' ' | tail -c 200)"
+    RUN 'timeout -k 5 30 pterm' >/dev/null 2>&1
+    cleanup_swarm
 }
 
 ########################################################################
@@ -11882,6 +12404,47 @@ gcc -o /root/staged_marker /root/staged_marker.c' >/dev/null 2>&1
     cleanup_swarm
 
     fi   # have_nodes 5
+    banner "elastic DVM: re-grow a node the moment its shrink is reported done"
+    # The case above pauses between the shrink and the re-grow, and so cannot
+    # see this. A shrink used to be reported done - the phase-two event, and a
+    # scheduler's PMIX_SESSION_RETURNED - once every daemon had RECEIVED the
+    # shrink, while the departing daemon was still running: it lingers until
+    # its part of the broadcast's acknowledgement is through, and holds its
+    # node's PMIx session rendezvous until it exits. A grow onto the node in
+    # that window started a daemon that could not take the rendezvous and
+    # exited ("failed to report back"), and the DVM's broadcasts broke down
+    # after it. A scheduler always hits the window - it grants a returned node
+    # to whatever is waiting for it - and openpmix/prrte#2491 is this. The
+    # report now waits for the daemon to go, so a grow straight after it must
+    # start a daemon that joins: a job is run on it to show it did.
+    cleanup_swarm
+    RUN 'nohup prte --daemonize --prtemca prte_elastic_mode 1 >/tmp/prte.out 2>&1 & sleep 8' >/dev/null
+    if RUN 'pgrep -x prte >/dev/null'; then
+        RUN 'timeout 90 elastic grow node2:2,node3:2' >/dev/null 2>&1
+        out=$(RUN 'timeout 90 elastic shrink node3' 2>&1)
+        echo "$out" | grep -q PMIX_DVM_IS_READY && ok "shrink node3 was reported done" \
+                                               || bad "shrink node3 was never reported done"
+        [ "$(prted_count 3)" = 0 ] && ok "...once its daemon had gone" \
+                                   || bad "the shrink was reported done with node3's daemon still running"
+        ON 3 'rm -f /tmp/regrow.out' >/dev/null 2>&1
+        out=$(RUN "timeout 120 elastic grow node3:2 -- /bin/sh -c 'hostname > /tmp/regrow.out'" 2>&1)
+        echo "$out" | grep -q PMIX_DVM_IS_READY \
+            && ok "re-grow of node3 straight after the shrink completed" \
+            || bad "re-grow straight after the shrink failed: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        sleep 2
+        [ "$(ON 3 'cat /tmp/regrow.out 2>/dev/null' | tr -d '\r')" = node3 ] \
+            && ok "a job ran on the re-grown node" \
+            || bad "no job ran on the re-grown node"
+        RUN 'grep -q "failed to report back" /tmp/prte.out' \
+            && bad "a daemon failed to start: $(RUN 'grep -A6 "failed to report back" /tmp/prte.out' | tr '\n' ' ' | tail -c 250)" \
+            || ok "no daemon failed to start"
+        ON 3 'rm -f /tmp/regrow.out' >/dev/null 2>&1
+        RUN 'timeout -k 5 30 pterm' >/dev/null 2>&1
+    else
+        bad "could not start an elastic DVM for the immediate re-grow test"
+    fi
+    cleanup_swarm
+
     banner "elastic DVM: a job spanning a surviving daemon runs after grow/shrink/grow"
     # The daemon that was already up when the DVM grew has to learn the new
     # daemon's vpid, because odls walks EVERY proc of a job -- not just its own
@@ -12450,6 +13013,58 @@ gcc -o /root/staged_marker /root/staged_marker.c' >/dev/null 2>&1
             || bad "re-allocating the released node failed: $(echo "$out" | tr '\n' ' ' | tail -c 300)"
         [ "$(prted_count 3)" = 1 ] && ok "with a daemon of its own the second time" \
                                    || bad "no daemon on the re-allocated node"
+
+        # The allocation is the job's, not the tool's that asked for it. A
+        # launcher that detaches leaves its job running, and the job has to
+        # keep its allocation once the launcher has gone - it used to end
+        # with the launcher, handing the job's nodes back while it was still
+        # running on them. While the job runs, a plain --host job cannot
+        # have its node; once it has ended, it can.
+        out=$(RUN 'timeout 120 elastic spawnalloc node3:2 --leave --req-id detached -- sleep 30' 2>&1)
+        echo "$out" | grep -q 'LEAVING while the job runs' \
+            && ok "a spawn that obtained its own allocation can leave while its job runs" \
+            || bad "the detaching spawn did not launch: $(echo "$out" | tr '\n' ' ' | tail -c 300)"
+        sleep 4
+        ON 3 "pgrep $PSOPT -x sleep" >/dev/null 2>&1 \
+            && ok "the job runs on after the tool that spawned it has gone" \
+            || bad "the detached job is not running on node3"
+        out=$(RUN 'timeout 60 prun --host node3:1 -np 1 hostname' 2>&1)
+        echo "$out" | grep -q '^node3$' \
+            && bad "the job's allocation ended with the tool that spawned it: $(echo "$out" | tr '\n' ' ' | tail -c 200)" \
+            || ok "and keeps its allocation: a job with no allocation cannot have its node"
+        for _ in $(seq 60); do
+            ON 3 "pgrep $PSOPT -x sleep" >/dev/null 2>&1 || break
+            sleep 1
+        done
+        sleep 4
+        out=$(RUN 'timeout 60 prun --host node3:2 -np 2 hostname' 2>&1)
+        [ "$(echo "$out" | grep -c '^node3$')" = 2 ] \
+            && ok "the allocation ended with the job, and its node is free again" \
+            || bad "the allocation outlived its job: $(echo "$out" | tr '\n' ' ' | tail -c 200)"
+
+        # A reservation the DVM makes for itself ends with the tool that
+        # asked for it - unless the request says it is separate
+        # (PMIX_ALLOC_CHILD_SEP), which used to be ignored: then it stands
+        # until it is released.
+        out=$(RUN 'timeout 120 elastic new node3:2 --req-id separate --child-sep true' 2>&1)
+        sid=$(echo "$out" | sed -n 's/^>>> ALLOC_ID //p' | tr -d '\r' | head -1)
+        [ -n "$sid" ] && ok "a separate allocation was granted, and its requester left" \
+                      || bad "the separate allocation was not granted: $(echo "$out" | tr '\n' ' ' | tail -c 300)"
+        sleep 3
+        out=$(RUN 'timeout 60 prun --host node3:1 -np 1 hostname' 2>&1)
+        echo "$out" | grep -q '^node3$' \
+            && bad "the separate allocation ended with its requester" \
+            || ok "...and is still held after it has gone"
+        if [ -n "$sid" ]; then
+            out=$(RUN "timeout 60 prun --alloc-id $sid -np 1 hostname" 2>&1)
+            echo "$out" | grep -q '^node3$' \
+                && ok "a job run later ran in it" \
+                || bad "no job could run in the separate allocation: $(echo "$out" | tr '\n' ' ' | tail -c 200)"
+            out=$(RUN "timeout 60 elastic release-id $sid --req-id rsep --no-wait" 2>&1)
+            echo "$out" | grep -q "PHASE 1.*SUCCESS" \
+                && ok "another tool released it by its id" \
+                || bad "the release was refused: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        fi
         RUN 'timeout -k 5 30 pterm' >/dev/null 2>&1
     else
         bad "could not start an elastic DVM for the PMIX_SPAWN_ALLOC test"
@@ -12501,6 +13116,12 @@ gcc -o /root/staged_marker /root/staged_marker.c' >/dev/null 2>&1
     phase test_prted
 
     phase test_session
+
+    phase test_seed_pool
+
+    phase test_sched_requests
+
+    phase test_sched_lifetime
 
     phase test_requesters
 

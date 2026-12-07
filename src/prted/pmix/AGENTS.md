@@ -891,7 +891,7 @@ Every node in the pool came either with the DVM's own allocation (or with
 nodes added to the general pool), which anyone may use, or with a
 reservation granted to a user, which no one else may. So a query tells its
 caller about a reservation, and about the nodes in it, only if
-`prte_pmix_server_session_permitted()` lets the caller operate on it -
+`prte_pmix_server_session_usable()` lets the caller use it -
 whether or not the query names it. `session_visible()` is that rule, and
 `visible_alloc_nodes()` applies it for the arms that report nodes:
 
@@ -1259,6 +1259,12 @@ are used.** A connect's fence carries every `PMIX_PROC_INFO_ARRAY` and
 (`PMIX_COLLECT_DATA`, which is the caller's own directive) every
 participating daemon hands each entry to `PMIx_server_register_nspace()` as
 an update to the namespace its first element names (`connect_release()`).
+The update is marked with `PMIX_NSPACE_UPDATE` when PMIx has
+`PMIX_CAP_NSPACE_UPDATE` (`PRTE_PMIX_NSPACE_UPDATE`), and with a negative
+`nlocalprocs` when it does not. Either way the count is negative: with the
+attribute a count of zero or more is this node's new number of the job's
+processes, and a connect moves none, so `0` would take the job's
+unregistered ranks out of the count.
 Those entries are not all PMIx's: a client's connect directives reach the
 host in the same array, under whatever key the client chose. Both ends
 therefore go through `connect_endpt_check()`: a data array of info, at
@@ -1603,10 +1609,13 @@ The parts that matter when editing this file:
   Group membership is `prte_pmix_server_in_group()`, which looks the
   user's groups up afresh - including our own user's, for which no record
   is kept.
-- **A session created here is DETACHED by default**, unlike a reservation. A
-  reservation dies with the tool that took it; a session is named and
-  addressable and must outlive the request that created it, or its own jobs
-  would be reclaimed the moment the requesting tool exited.
+- **A session created here is DETACHED by default**, unlike a reservation
+  the DVM makes for itself without a scheduler, which dies with the tool
+  that took it. A session is named and addressable and must outlive the
+  request that created it, or its own jobs would be reclaimed the moment
+  the requesting tool exited. That holds when it was made for a request
+  PRRTE passed on, too (`prte_ras_base_adopt_session()`): it follows its
+  owner only if the request asked for that.
 - **Reclaiming a session is `reclaim_session()`, and it is not a terminate.**
   It runs when the last job of an auto-completing or terminating session
   retires (`prte_pmix_server_session_job_terminated()`, called from
@@ -1777,12 +1786,14 @@ no thread-shift, and no pointer from one side into the other.
   (`prte_pmix_server_session_permitted`): the scheduler (which identified
   itself when it connected - matched against the requester PMIx names,
   `req->tproc`, never a `PMIX_REQUESTOR` in the request's info), root, our
-  own user, the session's owner, or a member of the owner's group when that
-  group was named for it (`PRTE_SESSION_FLAG_GROUP_ACCESS`; a group filled
-  in from the requester's own grants nothing - see `src/runtime/AGENTS.md`)
-  (`session->owner_uid`/`owner_gid` - see "Session control" below for
-  where they come from). Placing a job on a session's nodes is answered by the same rule,
-  for the job's owner (`prte_pmix_server_session_permitted_uid`).
+  own user, or the session's owner (`session->owner_uid` - see "Session
+  control" below for where it comes from). The owner's group may not: its
+  members may *use* the session when the group was named for it
+  (`PRTE_SESSION_FLAG_GROUP_ACCESS`; a group filled in from the requester's
+  own grants nothing - see `src/runtime/AGENTS.md`), but what it holds is
+  the owner's to give back or change. Placing a job on a session's nodes,
+  and seeing it in a query, are using it: `prte_pmix_server_session_usable`
+  and, for the job's owner, `prte_pmix_server_session_usable_uid`.
 - **Creating a session** (`PMIX_SESSION_INSTANTIATE`) is a different kind of
   request: there is no session yet to be the owner of, and the new one takes
   nodes - out of the pool, or new ones the DVM grows onto - so it changes
@@ -1797,8 +1808,16 @@ no thread-shift, and no pointer from one side into the other.
   who may signal or kill its daemons. With a scheduler attached, anyone
   else's request goes up to the scheduler and never reaches this check; the
   scheduler's answer comes back down as its own request.
-- **Extending a session** (`PMIX_SESSION_EXTEND`) is held to the same rule
-  as creating one, and that includes the session's owner. The two APIs do
+- **Extending or reducing a session** (`PMIX_SESSION_EXTEND`,
+  `PMIX_SESSION_REDUCE`) is held to the same rule as creating one, and that
+  includes the session's owner. Extend adds nodes or time, or sets the
+  limit (`PMIX_ALLOC_TIME_LIMIT`); reduce releases the nodes its
+  `PMIX_SESSION_RESOURCES` names - shrunk out of the DVM and reported
+  `PMIX_SESSION_RETURNED`, through `prte_ras_base_release_session_nodes()` -
+  takes time off, or sets the limit. Time is changed by
+  `prte_pmix_server_session_change_limit()`: added to or taken from what the
+  limit has left, or set from now, and a limit taken or set to nothing ends
+  the session on a fresh event. The two APIs do
   different jobs: `PMIx_Allocation_request` is how a user *asks* for
   resources - including more nodes or time for its own session - and the
   scheduler decides; `PMIx_Session_control` instantiate and extend are how
@@ -2083,6 +2102,13 @@ codes that has to survive grow, shrink and daemon loss.
   the user in its registration (`prte_pmix_server_register_nspace`, and
   the restart path in odls). It used to compare against our own euid, which
   was the same thing only while every process ran as the daemon.
+- **PMIx is told how large our module is.** `pmix_server_init()` calls
+  `PMIx_server_init2()` with `sizeof(pmix_server)`, and `configure`
+  requires `PMIX_CAP_SERVER_MODULE_SIZE`. The library takes that many
+  bytes of the module and treats every member past them as NULL, so a
+  PMIx built from newer headers than ours never reads beyond the end of
+  the structure we compiled. Add an upcall by adding it to the
+  initializer at the top of `pmix_server.c`; the size follows.
 - **Verbose output is free.** Everything here is behind
   `pmix_output_verbose(N, prte_pmix_server_globals.output, ...)`; add
   traces liberally at level 2.

@@ -297,6 +297,7 @@ typedef struct{
     char *alloc_refid;  // PMIX_ALLOC_ID
     char *alloc_module; // name of RAS module that created this allocation
     struct timeval timeout;  // time limit on session
+    time_t expires;          // when that limit runs out, or 0 if none is in force
     /* Armed event that terminates the session when its time limit expires.
      * Set when a session control directive asked for one (PMIX_ALLOC_TIME or
      * PMIX_TIMEOUT on PMIX_SESSION_INSTANTIATE or _EXTEND), or - with no
@@ -315,7 +316,8 @@ typedef struct{
     pmix_pointer_array_t *nodes;
     pmix_pointer_array_t *jobs;
     /* The single namespace the reservation was created for (PMIX_ALLOC_TARGET,
-     * else the requester). Empty for the default session. Says where the
+     * else the job being spawned for the allocation a spawn carries, else the
+     * requester). Empty for the default session. Says where the
      * session's notifications go and whose subtree drains it; who may use
      * or change it is owner_uid's question, not this one's. */
     pmix_nspace_t owner;
@@ -338,13 +340,14 @@ typedef struct{
     char *requested_cmd;
     /* The user the reservation was granted to, taken from the requesting
      * tool's connection. The USER owns the reservation: spawning onto it and
-     * operating on it are decided by uid
-     * (prte_pmix_server_session_permitted_uid), since a tool namespace lasts
+     * managing it are decided by uid (prte_pmix_server_session_usable_uid,
+     * prte_pmix_server_session_permitted_uid), since a tool namespace lasts
      * only as long as the command that made it. PRTE_INVALID_UID when the
      * requester presented no identity, which leaves it to root and our own
      * user. */
     uid_t owner_uid;
-    /* that user's group - its members may operate on the session too.
+    /* that user's group - its members may use the session too, when it was
+     * named for it (PRTE_SESSION_FLAG_GROUP_ACCESS), but not manage it.
      * PRTE_INVALID_GID when none is known */
     gid_t owner_gid;
     /* Disposition recorded at creation, governing teardown when the owning

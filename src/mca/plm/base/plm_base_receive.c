@@ -158,9 +158,9 @@ int prte_plm_base_pack_state_update(pmix_data_buffer_t *alert, prte_job_t *jobda
 
 /* May a job owned by uid, asked for by requester, be placed on session's
  * nodes? The default session is for everyone and the scheduler may use any;
- * otherwise it is for whoever may operate on the session - root, our own
- * user, its owner and the members of the owner's group
- * (prte_pmix_server_session_permitted_uid). The job's owner is the user
+ * otherwise it is for whoever may use the session - root, our own user, its
+ * owner and, where the group was named for it, the members of the owner's
+ * group (prte_pmix_server_session_usable_uid). The job's owner is the user
  * recorded for the requester's job, so this is a question about who asked,
  * never about which namespace did. */
 static bool session_usable(prte_session_t *session, const pmix_proc_t *requestor, uid_t uid)
@@ -175,7 +175,7 @@ static bool session_usable(prte_session_t *session, const pmix_proc_t *requestor
         PMIX_CHECK_NSPACE(prte_pmix_server_globals.scheduler.nspace, requestor->nspace)) {
         return true;
     }
-    return prte_pmix_server_session_permitted_uid(session, uid);
+    return prte_pmix_server_session_usable_uid(session, uid);
 }
 
 /* Resolve the PRTE_JOB_SPAWN_TARGET list (a comma-delimited list of
@@ -242,13 +242,9 @@ static int resolve_spawn_targets(prte_job_t *jdata, pmix_proc_t *requestor,
                 }
             }
         }
-        /* The spawned job becomes an owner of the reservation it targets, so
-         * it may in turn spawn further jobs onto those nodes - but NOT here:
-         * the job has no namespace yet (the HNP assigns it in
-         * prte_plm_base_setup_job, which is also where the grant is now
-         * made). Recording it at this point wrote an EMPTY namespace into the
-         * owner set, and an empty namespace matches every other one, so the
-         * first job spawned into a reservation opened it to everybody. */
+        /* Nothing is recorded for the job on the reservation itself: who may
+         * spawn onto it - this job's own spawns included - is decided by
+         * user (session_usable), not by a list of namespaces. */
         start = p + 1;
     }
 
@@ -303,8 +299,8 @@ void prte_plm_base_spawn_alloc_granted(prte_job_t *jdata, const char *alloc_id)
          * it: this is what a later failure hands back, and a failure while
          * pointing the job at the allocation is exactly a failure that has to
          * hand it back.  Removed again once the job is running - from that
-         * point the allocation belongs to the job, and its disposition is the
-         * ordinary one for a reservation. */
+         * point the allocation ends with the job, which owns it, by the
+         * ordinary disposition for a reservation. */
         prte_set_attribute(&jdata->attributes, PRTE_JOB_SPAWN_ALLOC_ID,
                            PRTE_ATTR_LOCAL, (void *) alloc_id, PMIX_STRING);
 

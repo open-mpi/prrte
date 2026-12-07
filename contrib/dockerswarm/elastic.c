@@ -31,6 +31,10 @@
  *                   names the request to cancel this way too
  *   --hostfile <f>  hostfile to send as PMIX_HOSTFILE (activate only; may be
  *                   given with or instead of the host spec, which is then "")
+ *   --leave         once the spawned job is running, leave at once rather
+ *                   than waiting for it to end (spawnalloc only): what a
+ *                   launcher that detaches does. The allocation the spawn
+ *                   obtained is the job's, so it must outlive this tool
  *   --alloc-dir <d> directive for the spawn-carried request (spawnalloc only):
  *                   new (default), extend, release, reaquire, or "none" to
  *                   leave the directive out and see the request refused
@@ -41,6 +45,30 @@
  *                   phase one as soon as Slurm has QUEUED the job, so the
  *                   wait includes however long it stays queued - which is
  *                   why contrib/slurmswarm sets the variable
+ *   --alloc-id <id> the allocation an extend extends (extend only), beside
+ *                   what it asks for. A scheduler reads an extend naming no
+ *                   allocation as one of the requester's own session
+ *   --time <spec>   PMIX_ALLOC_TIME: how long the allocation may run, as
+ *                   [[[[months:]days:]hours:]minutes:]seconds (new and
+ *                   extend). For extend, "-" as the nodes asks for no more
+ *                   of them - more time alone
+ *   --time-limit <spec>
+ *                   PMIX_ALLOC_TIME_LIMIT: the limit an existing allocation
+ *                   is to have from now on (extend and release-id), where
+ *                   the PMIx defines it. With release-id, --time gives time
+ *                   back instead, taken off the limit
+ *   --nodes <list>  release only these nodes of the allocation (release-id
+ *                   only): PMIX_ALLOC_NODE_LIST beside the PMIX_ALLOC_ID
+ *   --hold <n>      stay connected n seconds once done before finalizing.
+ *                   Without a scheduler an allocation lives as long as the
+ *                   namespace it was made for, which is this tool's, so a
+ *                   grant to be released in part later has to be held open
+ *                   by its requester, unless --child-sep true says
+ *                   otherwise. One a scheduler grants stands on its own
+ *                   unless --child-sep false is given
+ *   --child-sep <true|false>
+ *                   PMIX_ALLOC_CHILD_SEP (new only): whether the allocation
+ *                   outlives this tool
  *   --cancel-after-grant
  *                   once phase two reports the grow done, cancel the request
  *                   by its own req-id from this same job. There is nothing
@@ -99,6 +127,10 @@
  * dance above with the caller taken out of the middle, so the two are worth
  * comparing: this one has no window in which the resources are held by
  * nobody's job.
+ *
+ * ELASTIC_TOOL_NSPACE in the environment names the tool, with rank 0, for a
+ * server that accepts only tools that name themselves - a scheduler, asked
+ * directly rather than through the DVM.
  *
  * Build: gcc -o elastic elastic.c -lpmix
  */
@@ -321,7 +353,7 @@ static int spawn_into_reservation(char **cmd) {
  * Returns 0 on success.
  */
 static int spawn_with_alloc(const char *nodes, const char *req_id,
-                            const char *dirname, char **cmd) {
+                            const char *dirname, bool leave, char **cmd) {
     pmix_app_t app;
     pmix_info_t jinfo[2], *areq;
     pmix_data_array_t darray;
@@ -397,6 +429,11 @@ static int spawn_with_alloc(const char *nodes, const char *req_id,
         return 1;
     }
     fprintf(stderr, ">>> SPAWNED %s on its own allocation\n", nspace);
+    if (leave) {
+        /* detach: the job carries on without us, and so must its allocation */
+        fprintf(stderr, ">>> LEAVING while the job runs\n");
+        return 0;
+    }
 
     /* bounded wait for the job to finish so a caller can inspect its work */
     {
@@ -434,7 +471,13 @@ static void usage(const char *me) {
             "Every op but the cancels waits for the phase-two completion event,\n"
             "for --wait-secs <n> (default 60); --no-wait is what a DVM outside\n"
             "elastic mode needs. --cancel-after-grant then cancels the request\n"
-            "by its own req-id.\n", me);
+            "by its own req-id. --nodes <list> makes release-id release only\n"
+            "those nodes; --hold <n> stays connected n seconds once done.\n"
+            "--alloc-id <id> names the allocation an extend extends, and\n"
+            "--time <spec> how long a new or extended allocation may run;\n"
+            "\"-\" as an extend's nodes asks for none. --leave makes spawnalloc\n"
+            "leave as soon as its job is running. --child-sep <true|false> says\n"
+            "whether a new allocation outlives this tool.\n", me);
 }
 
 int main(int argc, char **argv) {
@@ -456,6 +499,13 @@ int main(int argc, char **argv) {
     long wait_secs = 60;
     bool send_req_id = true;
     bool cancel_after_grant = false;
+    const char *rel_nodes = NULL;
+    const char *ext_alloc_id = NULL;
+    const char *alloc_time = NULL;
+    int child_sep = -1;         /* new: PMIX_ALLOC_CHILD_SEP, if given */
+    const char *time_limit = NULL;
+    long hold_secs = 0;
+    bool leave = false;         /* spawnalloc: do not wait for the job */
     const char *wait_env = getenv("ELASTIC_WAIT_SECS");
     int rcexit = 0, i;
 
@@ -486,6 +536,18 @@ int main(int argc, char **argv) {
             req_id = argv[++i];
         } else if (0 == strcmp(argv[i], "--hostfile") && i + 1 < argc) {
             hostfile = argv[++i];
+        } else if (0 == strcmp(argv[i], "--child-sep") && i + 1 < argc) {
+            ++i;
+            if (0 == strcmp(argv[i], "true")) {
+                child_sep = 1;
+            } else if (0 == strcmp(argv[i], "false")) {
+                child_sep = 0;
+            } else {
+                fprintf(stderr, "--child-sep takes true or false\n");
+                return 1;
+            }
+        } else if (0 == strcmp(argv[i], "--leave")) {
+            leave = true;
         } else if (0 == strcmp(argv[i], "--alloc-dir") && i + 1 < argc) {
             alloc_dir = argv[++i];
         } else if (0 == strcmp(argv[i], "--wait")) {
@@ -494,6 +556,21 @@ int main(int argc, char **argv) {
             wait_opt = 0;
         } else if (0 == strcmp(argv[i], "--cancel-after-grant")) {
             cancel_after_grant = true;
+        } else if (0 == strcmp(argv[i], "--nodes") && i + 1 < argc) {
+            rel_nodes = argv[++i];
+        } else if (0 == strcmp(argv[i], "--alloc-id") && i + 1 < argc) {
+            ext_alloc_id = argv[++i];
+        } else if (0 == strcmp(argv[i], "--time") && i + 1 < argc) {
+            alloc_time = argv[++i];
+        } else if (0 == strcmp(argv[i], "--time-limit") && i + 1 < argc) {
+            time_limit = argv[++i];
+        } else if (0 == strcmp(argv[i], "--hold") && i + 1 < argc) {
+            char *end;
+            hold_secs = strtol(argv[++i], &end, 10);
+            if ('\0' != *end || 0 > hold_secs) {
+                fprintf(stderr, "--hold takes a number of seconds\n");
+                return 1;
+            }
         } else if (0 == strcmp(argv[i], "--wait-secs") && i + 1 < argc) {
             char *end;
             wait_secs = strtol(argv[++i], &end, 10);
@@ -559,6 +636,37 @@ int main(int argc, char **argv) {
     if (0 <= wait_opt) {
         wait_phase2 = (1 == wait_opt);
     }
+    if (0 <= child_sep && 0 != strcmp(op, "new")) {
+        fprintf(stderr, "--child-sep goes only with new\n");
+        return 1;
+    }
+    if (leave && 0 != strcmp(op, "spawnalloc")) {
+        fprintf(stderr, "--leave goes only with spawnalloc\n");
+        return 1;
+    }
+    if (NULL != rel_nodes && 0 != strcmp(op, "release-id")) {
+        fprintf(stderr, "--nodes goes only with release-id\n");
+        return 1;
+    }
+    if (NULL != ext_alloc_id && 0 != strcmp(op, "extend")) {
+        fprintf(stderr, "--alloc-id goes only with extend\n");
+        return 1;
+    }
+    if (NULL != alloc_time && 0 != strcmp(op, "extend") && 0 != strcmp(op, "new") &&
+        0 != strcmp(op, "release-id")) {
+        fprintf(stderr, "--time goes only with new, extend and release-id\n");
+        return 1;
+    }
+    if (NULL != time_limit && 0 != strcmp(op, "extend") && 0 != strcmp(op, "release-id")) {
+        fprintf(stderr, "--time-limit goes only with extend and release-id\n");
+        return 1;
+    }
+#if !defined(PMIX_ALLOC_TIME_LIMIT)
+    if (NULL != time_limit) {
+        fprintf(stderr, "--time-limit: this PMIx has no PMIX_ALLOC_TIME_LIMIT\n");
+        return 1;
+    }
+#endif
 
     /* Name the server explicitly when told to.  Rendezvous discovery finds
      * every tool's handle as well as the DVM's, so a case that leaves a prun
@@ -568,13 +676,21 @@ int main(int argc, char **argv) {
      * discovery works exactly as before. */
     {
         char *duri = getenv("PRTE_DVM_URI");
-        pmix_info_t tinfo;
+        char *tns = getenv("ELASTIC_TOOL_NSPACE");
+        pmix_rank_t trank = 0;
+        pmix_info_t tinfo[3];
+        size_t ntinfo = 0, t;
+
         if (NULL != duri) {
-            PMIX_INFO_LOAD(&tinfo, PMIX_SERVER_URI, duri, PMIX_STRING);
-            rc = PMIx_tool_init(&myproc, &tinfo, 1);
-            PMIX_INFO_DESTRUCT(&tinfo);
-        } else {
-            rc = PMIx_tool_init(&myproc, NULL, 0);
+            PMIX_INFO_LOAD(&tinfo[ntinfo++], PMIX_SERVER_URI, duri, PMIX_STRING);
+        }
+        if (NULL != tns) {
+            PMIX_INFO_LOAD(&tinfo[ntinfo++], PMIX_TOOL_NSPACE, tns, PMIX_STRING);
+            PMIX_INFO_LOAD(&tinfo[ntinfo++], PMIX_TOOL_RANK, &trank, PMIX_PROC_RANK);
+        }
+        rc = PMIx_tool_init(&myproc, (0 < ntinfo) ? tinfo : NULL, ntinfo);
+        for (t = 0; t < ntinfo; t++) {
+            PMIX_INFO_DESTRUCT(&tinfo[t]);
         }
     }
     if (PMIX_SUCCESS != rc) {
@@ -599,7 +715,7 @@ int main(int argc, char **argv) {
 
     /* the spawn-carried form never issues a request of its own */
     if (0 == strcmp(op, "spawnalloc")) {
-        rcexit = spawn_with_alloc(arg, req_id, alloc_dir, spawn_cmd);
+        rcexit = spawn_with_alloc(arg, req_id, alloc_dir, leave, spawn_cmd);
         goto done;
     }
 
@@ -624,14 +740,43 @@ int main(int argc, char **argv) {
         PMIX_INFO_CREATE(info, ninfo);
         PMIX_INFO_LOAD(&info[0], PMIX_ALLOC_ID, arg, PMIX_STRING);
     } else {
+        /* the selector - unless an extend asks for no nodes ("-") - what
+         * else was given, and the request id last */
+        bool none = (0 == strcmp(op, "extend") && 0 == strcmp(arg, "-"));
+        size_t k = 0;
+
+        ninfo = (none ? 0 : 1) + (NULL != rel_nodes ? 1 : 0) + (NULL != ext_alloc_id ? 1 : 0) +
+                (NULL != alloc_time ? 1 : 0) + (NULL != time_limit ? 1 : 0) +
+                (0 <= child_sep ? 1 : 0) + 1;
         PMIX_INFO_CREATE(info, ninfo);
         if (0 == strcmp(op, "release-id")) {
-            PMIX_INFO_LOAD(&info[0], PMIX_ALLOC_ID, arg, PMIX_STRING);
+            PMIX_INFO_LOAD(&info[k++], PMIX_ALLOC_ID, arg, PMIX_STRING);
+            if (NULL != rel_nodes) {
+                PMIX_INFO_LOAD(&info[k++], PMIX_ALLOC_NODE_LIST, rel_nodes, PMIX_STRING);
+            }
+        } else if (none) {
+            /* nothing but what the options say */
         } else if (by_count) {
-            PMIX_INFO_LOAD(&info[0], PMIX_ALLOC_NUM_NODES, &num_nodes, PMIX_UINT64);
+            PMIX_INFO_LOAD(&info[k++], PMIX_ALLOC_NUM_NODES, &num_nodes, PMIX_UINT64);
         } else {
-            PMIX_INFO_LOAD(&info[0], PMIX_ALLOC_NODE_LIST, arg, PMIX_STRING);
+            PMIX_INFO_LOAD(&info[k++], PMIX_ALLOC_NODE_LIST, arg, PMIX_STRING);
         }
+        if (NULL != ext_alloc_id) {
+            PMIX_INFO_LOAD(&info[k++], PMIX_ALLOC_ID, ext_alloc_id, PMIX_STRING);
+        }
+        if (NULL != alloc_time) {
+            PMIX_INFO_LOAD(&info[k++], PMIX_ALLOC_TIME, alloc_time, PMIX_STRING);
+        }
+        if (0 <= child_sep) {
+            bool sep = (1 == child_sep);
+
+            PMIX_INFO_LOAD(&info[k++], PMIX_ALLOC_CHILD_SEP, &sep, PMIX_BOOL);
+        }
+#if defined(PMIX_ALLOC_TIME_LIMIT)
+        if (NULL != time_limit) {
+            PMIX_INFO_LOAD(&info[k++], PMIX_ALLOC_TIME_LIMIT, time_limit, PMIX_STRING);
+        }
+#endif
     }
     if (send_req_id) {
         PMIX_INFO_LOAD(&info[ninfo - 1], PMIX_ALLOC_REQ_ID, req_id, PMIX_STRING);
@@ -706,6 +851,11 @@ int main(int argc, char **argv) {
             fprintf(stderr, ">>> skipping spawn: the grow did not complete\n");
             rcexit = 1;
         }
+    }
+
+    if (0 < hold_secs) {
+        fprintf(stderr, ">>> HOLDING for %lds\n", hold_secs);
+        sleep((unsigned int) hold_secs);
     }
 
 done:

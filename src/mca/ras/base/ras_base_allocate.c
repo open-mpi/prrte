@@ -611,6 +611,33 @@ typedef struct {
 } deferred_release_t;
 static PMIX_CLASS_INSTANCE(deferred_release_t, pmix_list_item_t, NULL, NULL);
 
+/* A shrink held until the DVM stops growing - see ras_base_send_dvm_shrink() */
+typedef struct {
+    pmix_list_item_t super;
+    prte_shrink_campaign_t *camp;   /* NULL outside elastic mode */
+    pmix_rank_t *ranks;
+    int32_t nranks;
+    bool report_xcast_failure;
+} deferred_shrink_t;
+static void dscon(deferred_shrink_t *p)
+{
+    p->camp = NULL;
+    p->ranks = NULL;
+    p->nranks = 0;
+    p->report_xcast_failure = false;
+}
+static void dsdes(deferred_shrink_t *p)
+{
+    free(p->ranks);
+}
+static PMIX_CLASS_INSTANCE(deferred_shrink_t, pmix_list_item_t, dscon, dsdes);
+
+static int ras_base_send_dvm_shrink(prte_shrink_campaign_t *camp,
+                                    pmix_rank_t *ranks, int32_t nranks,
+                                    bool report_xcast_failure);
+static void ras_base_abort_dvm_shrink(prte_shrink_campaign_t *camp,
+                                      bool notify, pmix_status_t status);
+
 /* Is any daemon still joining the DVM?
  *
  * A shrink cannot be started while one is.  The shrink is broadcast to the
@@ -696,6 +723,29 @@ void prte_ras_base_replay_deferred_releases(void)
         return;
     }
 
+    /* Shrinks first: they were decided before any release still parked, and
+     * a release replayed now re-selects against the DVM they leave. Each is
+     * taken off a list of its own before it is sent, because sending
+     * re-checks for a grow and holds the shrink again if one has started
+     * since - it must not land back on the list being drained. */
+    {
+        pmix_list_t held;
+        deferred_shrink_t *ds;
+        int ret;
+
+        PMIX_CONSTRUCT(&held, pmix_list_t);
+        pmix_list_join(&held, pmix_list_get_end(&held), &prte_ras_base.deferred_shrinks);
+        while (NULL != (ds = (deferred_shrink_t *) pmix_list_remove_first(&held))) {
+            ret = ras_base_send_dvm_shrink(ds->camp, ds->ranks, ds->nranks,
+                                           ds->report_xcast_failure);
+            if (PRTE_SUCCESS != ret) {
+                PRTE_ERROR_LOG(ret);
+            }
+            PMIX_RELEASE(ds);
+        }
+        PMIX_DESTRUCT(&held);
+    }
+
     while (NULL != (dr = (deferred_release_t *)
                              pmix_list_remove_first(&prte_ras_base.deferred_releases))) {
         prte_pmix_server_req_t *req = dr->req;
@@ -710,6 +760,17 @@ void prte_ras_base_replay_deferred_releases(void)
 void prte_ras_base_flush_deferred_releases(pmix_status_t status)
 {
     deferred_release_t *dr;
+    deferred_shrink_t *ds;
+
+    /* A shrink held behind the grow is never going to be sent: give its
+     * campaign up, telling whoever asked for it */
+    while (NULL != (ds = (deferred_shrink_t *)
+                             pmix_list_remove_first(&prte_ras_base.deferred_shrinks))) {
+        if (NULL != ds->camp) {
+            ras_base_abort_dvm_shrink(ds->camp, true, status);
+        }
+        PMIX_RELEASE(ds);
+    }
 
     /* The DVM is going away with requests still parked.  Answer each one - a
      * requester released nothing and must not be left waiting on an event that
@@ -1630,6 +1691,113 @@ static void ras_base_leave_session(pmix_list_t *returned, prte_node_t *node)
     pmix_list_append(returned, &rt->super);
 }
 
+/* A completed shrink campaign waiting for its departing daemons to go before
+ * it reports. The broadcast completing means every daemon has received the
+ * shrink, not that the targets have left: each lingers until its part of the
+ * broadcast's acknowledgement is through (prted_comm.c), and until it exits
+ * it still holds its node - its PMIx session rendezvous among other things,
+ * so a daemon started there in the meantime cannot start. So the campaign's
+ * completion event, and the nodes it returns to a scheduler, wait until the
+ * targets are seen to go (prte_ras_base_daemon_departed), or for
+ * prte_ras_base.departure_timeout seconds if that is never seen. */
+typedef struct {
+    pmix_list_item_t super;
+    prte_shrink_campaign_t *camp;   // owned: released once reported
+    pmix_list_t returned;           // ras_base_returned_t to report
+    pmix_rank_t *waiting;           // the targets not yet seen to go
+    int nwaiting;
+    prte_event_t timer;
+    bool armed;
+} ras_base_departure_t;
+
+static void dpcon(ras_base_departure_t *p)
+{
+    p->camp = NULL;
+    PMIX_CONSTRUCT(&p->returned, pmix_list_t);
+    p->waiting = NULL;
+    p->nwaiting = 0;
+    /* set when the wait begins; armed says whether it has */
+    memset(&p->timer, 0, sizeof(p->timer));
+    p->armed = false;
+}
+static void dpdes(ras_base_departure_t *p)
+{
+    if (p->armed) {
+        prte_event_evtimer_del(&p->timer);
+    }
+    if (NULL != p->camp) {
+        PMIX_RELEASE(p->camp);
+    }
+    PMIX_LIST_DESTRUCT(&p->returned);
+    free(p->waiting);
+}
+static PMIX_CLASS_INSTANCE(ras_base_departure_t, pmix_list_item_t, dpcon, dpdes);
+
+/* Report what a shrink campaign returns, now its targets have gone: the RAS
+ * modules' release hook, a whole session's completion, the sessions it took
+ * nodes from, and the requester's phase-two completion event */
+static void ras_base_report_departed(ras_base_departure_t *dp)
+{
+    prte_shrink_campaign_t *camp = dp->camp;
+    ras_base_returned_t *rt;
+
+    pmix_list_remove_item(&prte_ras_base.departures, &dp->super);
+    prte_ras_base_shrink_complete(camp);
+    ras_base_report_returned(camp);
+    PMIX_LIST_FOREACH(rt, &dp->returned, ras_base_returned_t) {
+        prte_pmix_server_session_returned(rt->session, rt->nodes);
+    }
+    if (camp->have_requester) {
+        prte_plm_base_dvm_mod_notify(&camp->requester, camp->alloc_id,
+                                     camp->req_id, true, PMIX_SUCCESS);
+    }
+    PMIX_RELEASE(dp);
+}
+
+static void ras_base_departure_timeout(int sd, short args, void *cbdata)
+{
+    ras_base_departure_t *dp = (ras_base_departure_t *) cbdata;
+    PRTE_HIDE_UNUSED_PARAMS(sd, args);
+
+    dp->armed = false;
+    pmix_output_verbose(2, prte_ras_base_framework.framework_output,
+                        "%s ras:base: %d of a shrink's daemons not seen to depart in %d seconds"
+                        " - reporting the shrink done",
+                        PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), dp->nwaiting,
+                        prte_ras_base.departure_timeout);
+    ras_base_report_departed(dp);
+}
+
+void prte_ras_base_daemon_departed(pmix_rank_t rank)
+{
+    ras_base_departure_t *dp, *next;
+    int k;
+
+    PMIX_LIST_FOREACH_SAFE(dp, next, &prte_ras_base.departures, ras_base_departure_t) {
+        for (k = 0; k < dp->nwaiting; k++) {
+            if (rank == dp->waiting[k]) {
+                dp->waiting[k] = dp->waiting[--dp->nwaiting];
+                break;
+            }
+        }
+        if (0 == dp->nwaiting) {
+            pmix_output_verbose(2, prte_ras_base_framework.framework_output,
+                                "%s ras:base: a shrink's daemons have all departed",
+                                PRTE_NAME_PRINT(PRTE_PROC_MY_NAME));
+            ras_base_report_departed(dp);
+        }
+    }
+}
+
+void prte_ras_base_drop_departures(void)
+{
+    ras_base_departure_t *dp;
+
+    while (NULL != (dp = (ras_base_departure_t *) pmix_list_remove_first(&prte_ras_base.departures))) {
+        PMIX_RELEASE(dp);
+    }
+}
+
 /* Thread-shift target: collectively complete a DVM shrink campaign.  Runs once
  * per campaign on the DVM master, on a fresh event (posted from the grpcomm
  * xcast-completion callback below) so it never executes nested inside the xcast
@@ -1642,6 +1810,8 @@ static void ras_base_leave_session(pmix_list_t *returned, prte_node_t *node)
 static void shrink_campaign_complete(int sd, short args, void *cbdata)
 {
     prte_shrink_campaign_t *camp = (prte_shrink_campaign_t *) cbdata;
+    ras_base_departure_t *dp;
+    struct timeval tv = {0, 0};
     prte_job_t *daemons;
     prte_proc_t *dproc;
     prte_node_t *node;
@@ -1654,6 +1824,10 @@ static void shrink_campaign_complete(int sd, short args, void *cbdata)
     PRTE_HIDE_UNUSED_PARAMS(sd, args);
 
     PMIX_CONSTRUCT(&returned, pmix_list_t);
+
+    dp = PMIX_NEW(ras_base_departure_t);
+    dp->waiting = (pmix_rank_t *) malloc((0 < camp->ntargets ? camp->ntargets : 1) *
+                                         sizeof(pmix_rank_t));
 
     daemons = prte_get_job_data_object(PRTE_PROC_MY_NAME->nspace);
 
@@ -1692,6 +1866,10 @@ static void shrink_campaign_complete(int sd, short args, void *cbdata)
                 if (0 < prte_process_info.num_daemons) {
                     --prte_process_info.num_daemons;
                 }
+                /* still running: the report waits for it to go */
+                if (NULL != dp->waiting) {
+                    dp->waiting[dp->nwaiting++] = dproc->name.rank;
+                }
             }
             if (NULL != node) {
                 if (NULL != node->session && node->session != prte_default_session) {
@@ -1715,21 +1893,28 @@ static void shrink_campaign_complete(int sd, short args, void *cbdata)
      * their release hook, tell the requester the DVM now reflects the new size,
      * and release any jobs held behind the fence once it reaches zero. */
     prte_dvm_launch_fence -= camp->pending;
-    prte_ras_base_shrink_complete(camp);
-    ras_base_report_returned(camp);
-    PMIX_LIST_FOREACH(rt, &returned, ras_base_returned_t) {
-        prte_pmix_server_session_returned(rt->session, rt->nodes);
-    }
-    PMIX_LIST_DESTRUCT(&returned);
-    if (camp->have_requester) {
-        prte_plm_base_dvm_mod_notify(&camp->requester, camp->alloc_id,
-                                     camp->req_id, true, PMIX_SUCCESS);
-    }
     pmix_list_remove_item(&prte_shrink_campaigns, &camp->super);
     if (0 == prte_dvm_launch_fence) {
         prte_plm_base_fence_release();
     }
-    PMIX_RELEASE(camp);
+
+    /* What the campaign reports waits for its targets to go. The campaign
+     * passes to the departure record, with the list's reference on it, and so
+     * do the sessions it took nodes from. */
+    dp->camp = camp;
+    while (NULL != (rt = (ras_base_returned_t *) pmix_list_remove_first(&returned))) {
+        pmix_list_append(&dp->returned, &rt->super);
+    }
+    PMIX_LIST_DESTRUCT(&returned);
+    pmix_list_append(&prte_ras_base.departures, &dp->super);
+    if (0 == dp->nwaiting) {
+        ras_base_report_departed(dp);
+        return;
+    }
+    tv.tv_sec = (0 < prte_ras_base.departure_timeout) ? prte_ras_base.departure_timeout : 0;
+    prte_event_evtimer_set(prte_event_base, &dp->timer, ras_base_departure_timeout, dp);
+    prte_event_evtimer_add(&dp->timer, &tv);
+    dp->armed = true;
 }
 
 /* grpcomm xcast-completion callback: fires on the master, inside the xcast call
@@ -1797,7 +1982,8 @@ static prte_session_t *create_reservation(const char *nspace, uint8_t inherit,
         s->owner_job = ownerjob;
     }
     /* The user owns the reservation: who may use or change it is decided by
-     * uid (prte_pmix_server_session_permitted_uid), since a tool's namespace
+     * uid (prte_pmix_server_session_usable_uid,
+     * prte_pmix_server_session_permitted_uid), since a tool's namespace
      * lives only as long as the command that made it */
     s->owner_uid = owner_uid;
     s->owner_gid = owner_gid;
@@ -1811,6 +1997,44 @@ static prte_session_t *create_reservation(const char *nspace, uint8_t inherit,
         return NULL;
     }
     return s;
+}
+
+/* Give a reservation just made for the allocation a spawn carries
+ * (PMIX_SPAWN_ALLOC) to the job being spawned.
+ *
+ * The request is made in the name of whoever asked for the spawn, because
+ * that is who is asking - but the allocation is for the job, and a
+ * reservation lives as long as the namespace that owns it
+ * (prte_ras_base_check_reservations_on_term). Left with the requester, it
+ * ends when the requester does: a tool that spawns and leaves while its job
+ * runs takes the job's nodes with it, and a parent that outlives its child
+ * keeps the child's nodes held after the child is done. Owned by the job,
+ * it ends with the job, whoever asked for it and whenever they leave.
+ *
+ * The job is named when the DVM first receives it (prte_plm_base_receive),
+ * before its allocation is asked for, so it can own the reservation from
+ * the moment there is one. It is not yet in prte_job_data, so it is
+ * retained here rather than looked up. A job with no name, which should not
+ * happen, leaves the reservation with the requester as before: an empty
+ * namespace would match every other one.
+ *
+ * Only a reservation made for this request: an EXTEND of an existing one,
+ * or one the request named an owner for (PMIX_ALLOC_TARGET), is not the
+ * job's to take. */
+static void ras_base_give_to_spawned_job(prte_session_t *s, prte_pmix_server_req_t *req)
+{
+    if (!req->spawn_alloc || NULL == req->jdata ||
+        PMIX_NSPACE_INVALID(req->jdata->nspace)) {
+        return;
+    }
+    PMIX_LOAD_NSPACE(s->owner, req->jdata->nspace);
+    if (s->owner_job != req->jdata) {
+        if (NULL != s->owner_job) {
+            PMIX_RELEASE(s->owner_job);
+        }
+        PMIX_RETAIN(req->jdata);
+        s->owner_job = req->jdata;
+    }
 }
 
 /* Register the named nodes with the destination reservation: set each node's
@@ -1975,6 +2199,7 @@ void prte_ras_base_teardown_reservation(prte_session_t *session,
     }
     session->timeout.tv_sec = 0;
     session->timeout.tv_usec = 0;
+    session->expires = 0;
 
     /* Deregister so the reservation can no longer be looked up or targeted,
      * and give up the reference the registry held.  Deregistering also puts
@@ -2288,22 +2513,44 @@ static bool ras_base_get_string(const pmix_info_t *info, char **value)
 
 /* The time limit a request asks for (PMIX_ALLOC_TIME), in seconds, or -1 if
  * it names none. */
-static pmix_status_t ras_base_get_limit(prte_pmix_server_req_t *req, long *limit)
+/* The time a request asks for: PMIX_ALLOC_TIME, a duration that is a new
+ * allocation's limit, is added to an existing one's limit by EXTEND and
+ * taken off it by RELEASE - or PMIX_ALLOC_TIME_LIMIT, the limit an existing
+ * allocation is to have from now on (*set). Not both, and a new allocation
+ * has no limit yet to set. *limit is -1 if the request names no time. */
+static pmix_status_t ras_base_get_limit(prte_pmix_server_req_t *req, long *limit, bool *set)
 {
     char *str;
+    long secs;
+    bool given = false;
 
     *limit = -1;
+    *set = false;
     for (size_t n = 0; n < req->ninfo; n++) {
-        if (!PMIx_Check_key(req->info[n].key, PMIX_ALLOC_TIME)) {
+        bool is_set = false;
+
+        if (PMIx_Check_key(req->info[n].key, PMIX_ALLOC_TIME)) {
+            is_set = false;
+#if defined(PMIX_ALLOC_TIME_LIMIT)
+        } else if (PMIx_Check_key(req->info[n].key, PMIX_ALLOC_TIME_LIMIT)) {
+            is_set = true;
+#endif
+        } else {
             continue;
         }
         if (!ras_base_get_string(&req->info[n], &str)) {
             return PMIX_ERR_BAD_PARAM;
         }
-        *limit = prte_pmix_server_parse_session_time(str);
-        if (0 > *limit) {
+        secs = prte_pmix_server_parse_session_time(str);
+        if (0 > secs || (given && is_set != *set)) {
             return PMIX_ERR_BAD_PARAM;
         }
+        given = true;
+        *limit = secs;
+        *set = is_set;
+    }
+    if (*set && PMIX_ALLOC_NEW == req->allocdir) {
+        return PMIX_ERR_BAD_PARAM;
     }
     return PMIX_SUCCESS;
 }
@@ -2317,6 +2564,10 @@ typedef struct {
     bool have_share;
     uint8_t inherit;
     bool have_inherit;
+    bool sep;               /* PMIX_SESSION_SEP: false asks to follow the requester */
+    bool have_sep;
+    bool child_sep;         /* PMIX_ALLOC_CHILD_SEP: whether it outlives the requester */
+    bool have_child_sep;
     char *alloc_id;         /* PMIX_ALLOC_ID (scheduler-assigned) */
     char *req_id;           /* PMIX_ALLOC_REQ_ID (user-provided) */
 } ras_base_routing_t;
@@ -2331,6 +2582,10 @@ static pmix_status_t ras_base_scan_routing(prte_pmix_server_req_t *req,
     r->have_share = false;
     r->inherit = PRTE_INHERIT_DEFAULT_VALUE;
     r->have_inherit = false;
+    r->sep = true;
+    r->have_sep = false;
+    r->child_sep = true;
+    r->have_child_sep = false;
     r->alloc_id = NULL;
     r->req_id = NULL;
 
@@ -2367,6 +2622,25 @@ static pmix_status_t ras_base_scan_routing(prte_pmix_server_req_t *req,
             continue;
         }
 #endif
+        if (PMIx_Check_key(req->info[n].key, PMIX_ALLOC_CHILD_SEP)) {
+            /* the allocation API's own word for the same question */
+            if (PMIX_BOOL != req->info[n].value.type) {
+                return PMIX_ERR_BAD_PARAM;
+            }
+            r->child_sep = PMIX_INFO_TRUE(&req->info[n]);
+            r->have_child_sep = true;
+            continue;
+        }
+        if (PMIx_Check_key(req->info[n].key, PMIX_SESSION_SEP)) {
+            /* a value that is not a boolean cannot say which lifetime is
+             * wanted, and guessing would decide when the nodes are lost */
+            if (PMIX_BOOL != req->info[n].value.type) {
+                return PMIX_ERR_BAD_PARAM;
+            }
+            r->sep = PMIX_INFO_TRUE(&req->info[n]);
+            r->have_sep = true;
+            continue;
+        }
         if (PMIx_Check_key(req->info[n].key, PMIX_ALLOC_ID)) {
             if (!ras_base_get_string(&req->info[n], &r->alloc_id)) {
                 return PMIX_ERR_BAD_PARAM;
@@ -2501,6 +2775,17 @@ static pmix_status_t ras_base_prepare_grow(prte_pmix_server_req_t *req,
                                   alloc_id, req_id, owner_uid, owner_gid, req->alloc_gid_named);
         if (NULL == dest) {
             return PMIX_ERR_OUT_OF_RESOURCE;
+        }
+        if (NULL == target) {
+            ras_base_give_to_spawned_job(dest, req);
+        }
+        /* A reservation the DVM makes for itself lasts as long as the
+         * namespace it was made for - unless the request said outright that
+         * it is separate (PMIX_ALLOC_CHILD_SEP), when it stands until it is
+         * released, its time runs out or the DVM ends. The allocation a
+         * spawn carries is the job's, and follows the job whatever it says. */
+        if (r.have_child_sep && r.child_sep && !req->spawn_alloc) {
+            dest->flags |= PRTE_SESSION_FLAG_DETACHED;
         }
         *created = true;
     }
@@ -2653,6 +2938,7 @@ static void ras_base_complete_grow_request(prte_pmix_server_req_t *req)
     uint32_t auid = 0, agid = 0;
     bool have_uid, have_gid;
     long limit = -1;
+    bool setlimit = false;
 
     /* an add-host/add-hostfile request (from the --add-host and
      * --add-hostfile cmd line options) grows the DVM's general pool.
@@ -2683,7 +2969,7 @@ static void ras_base_complete_grow_request(prte_pmix_server_req_t *req)
         return;
     }
 
-    rc = ras_base_get_limit(req, &limit);
+    rc = ras_base_get_limit(req, &limit, &setlimit);
     if (PMIX_SUCCESS != rc) {
         req->pstatus = rc;
         return;
@@ -2727,9 +3013,17 @@ static void ras_base_complete_grow_request(prte_pmix_server_req_t *req)
      * the owner may not then change. Under a scheduler the scheduler decided
      * the time, and tells us so with session control. */
     if (0 <= limit && !prte_ras_base.scheduler_owned) {
-        prte_pmix_server_session_set_limit(dest, limit,
-                                           prte_pmix_server_dvm_permitted(&req->tproc, req->info,
-                                                                          req->ninfo));
+        bool held = prte_pmix_server_dvm_permitted(&req->tproc, req->info, req->ninfo);
+
+        /* a new allocation's time is its limit; an extension's is more,
+         * unless it gives the limit itself */
+        if (setlimit) {
+            prte_pmix_server_session_change_limit(dest, PRTE_SESSION_LIMIT_SET, limit, held);
+        } else if (PMIX_ALLOC_EXTEND == req->allocdir) {
+            prte_pmix_server_session_extend_limit(dest, limit, held);
+        } else {
+            prte_pmix_server_session_set_limit(dest, limit, held);
+        }
     }
     ras_base_set_alloc_response(req, dest);
     return;
@@ -2762,7 +3056,7 @@ pmix_status_t prte_ras_base_adopt_session(prte_pmix_server_req_t *req, const cha
     prte_session_t *s;
     prte_job_t *reqjob, *ownerjob;
     uint32_t auid = 0, agid = 0;
-    bool have_uid, have_gid, is_tool;
+    bool have_uid, have_gid, is_tool, follow;
     char answered[64];
     pmix_status_t rc;
 
@@ -2813,12 +3107,35 @@ pmix_status_t prte_ras_base_adopt_session(prte_pmix_server_req_t *req, const cha
     }
 
     /* Everything the directive could not know: it is the requester's
-     * reservation, owned by the namespace it named (or its own), living as
-     * long as that namespace by the disposition it asked for - not the
-     * free-standing session a directive alone makes. */
+     * reservation, owned by the namespace it named (or its own), with the
+     * disposition it asked for. */
     PMIX_LOAD_NSPACE(s->owner, (NULL != r.target) ? r.target : req->tproc.nspace);
     s->inheritance = r.inherit;
-    s->flags &= ~(PRTE_SESSION_FLAG_DETACHED | PRTE_SESSION_FLAG_AUTO_COMPLETE);
+    /* How long it lives.  The session the directive made is detached: it
+     * stands until it is released, its time runs out or the scheduler ends
+     * it, which is what an allocation asked for through the DVM is - the
+     * tool that asked for it may be gone the moment it has its answer, and
+     * the allocation is for whatever runs in it next.  It follows its owner
+     * instead only when that was asked for: by PMIX_ALLOC_CHILD_SEP or
+     * PMIX_SESSION_SEP given as false, or by naming a disposition for when
+     * the owner ends (PMIX_ALLOC_INHERITANCE) and nothing to the contrary -
+     * a requester that says outright that the allocation is separate gets
+     * that.  The allocation a spawn carries is the job's
+     * (ras_base_give_to_spawned_job) and always follows it.  A session made
+     * to run apps keeps ending when they do
+     * (PRTE_SESSION_FLAG_AUTO_COMPLETE). */
+    if (req->spawn_alloc) {
+        follow = true;
+    } else if (r.have_child_sep) {
+        follow = !r.child_sep;
+    } else if (r.have_sep) {
+        follow = !r.sep;
+    } else {
+        follow = r.have_inherit;
+    }
+    if (follow) {
+        s->flags &= ~PRTE_SESSION_FLAG_DETACHED;
+    }
     if (req->alloc_gid_named) {
         PRTE_FLAG_SET(s, PRTE_SESSION_FLAG_GROUP_ACCESS);
     } else {
@@ -2830,6 +3147,10 @@ pmix_status_t prte_ras_base_adopt_session(prte_pmix_server_req_t *req, const cha
             PMIX_RETAIN(ownerjob);
             s->owner_job = ownerjob;
         }
+    }
+    /* ...unless it is the allocation a spawn carries, which is the job's */
+    if (NULL == r.target) {
+        ras_base_give_to_spawned_job(s, req);
     }
     PMIX_XFER_PROCID(&s->requestor, &req->tproc);
     prte_session_set_requested_by(s, &req->tproc);
@@ -3043,6 +3364,45 @@ static int ras_base_send_dvm_shrink(prte_shrink_campaign_t *camp,
         return PRTE_SUCCESS;
     }
 
+    /* Not while the DVM is growing.  The broadcast cannot reach a daemon that
+     * has not reported home yet (prte_ras_base_dvm_is_growing()), and the
+     * daemon this shrink names may be that very one: a scheduler can direct
+     * the release of a node it has only just granted, while the daemon the
+     * grant called up is still starting.  Sent now, the shrink never reaches
+     * it - the daemon joins the DVM afterwards and stays, and the campaign
+     * reports the shrink done when it is not.  A release asked of us waits for
+     * the grow before it does anything (prte_ras_base_modify()); a shrink
+     * waits here, whatever decided it - a release, a scheduler's reduction,
+     * a session that ended - and goes out when the grow drains. */
+    if (prte_ras_base_dvm_is_growing()) {
+        deferred_shrink_t *ds = PMIX_NEW(deferred_shrink_t);
+
+        if (NULL == ds) {
+            if (NULL != camp) {
+                ras_base_abort_dvm_shrink(camp, true, PMIX_ERR_NOMEM);
+            }
+            return PRTE_ERR_OUT_OF_RESOURCE;
+        }
+        ds->ranks = (pmix_rank_t *) malloc(nranks * sizeof(pmix_rank_t));
+        if (NULL == ds->ranks) {
+            PMIX_RELEASE(ds);
+            if (NULL != camp) {
+                ras_base_abort_dvm_shrink(camp, true, PMIX_ERR_NOMEM);
+            }
+            return PRTE_ERR_OUT_OF_RESOURCE;
+        }
+        memcpy(ds->ranks, ranks, nranks * sizeof(pmix_rank_t));
+        ds->nranks = nranks;
+        ds->camp = camp;
+        ds->report_xcast_failure = report_xcast_failure;
+        pmix_list_append(&prte_ras_base.deferred_shrinks, &ds->super);
+        PMIX_OUTPUT_VERBOSE((2, prte_ras_base_framework.framework_output,
+                             "%s ras:base: holding a shrink of %d daemon(s) until the DVM "
+                             "stops growing",
+                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), (int) nranks));
+        return PRTE_SUCCESS;
+    }
+
     /* create the request */
     PMIX_DATA_BUFFER_CONSTRUCT(&msg);
     /* pack the command */
@@ -3214,6 +3574,55 @@ static bool ras_base_teardown_by_alloc_id(prte_pmix_server_req_t *req)
     return true;
 }
 
+/* A release of time: PMIX_ALLOC_TIME taken off the limit of the allocation
+ * the release names, or PMIX_ALLOC_TIME_LIMIT set as its limit. Time belongs
+ * to an allocation, so one must be named. With no scheduler the DVM serves it,
+ * and a limit those who decide the DVM's sessions set is theirs to change, as
+ * for an extension; under a scheduler, the scheduler decided it and applies
+ * it by session control (PMIX_SESSION_REDUCE). *alone is set when the release
+ * names no nodes, and so is of time alone - not of the whole allocation. */
+static pmix_status_t ras_base_release_time(prte_pmix_server_req_t *req, long limit, bool set,
+                                           bool *alone)
+{
+    char *alloc_id = NULL;
+    prte_session_t *session;
+    bool held;
+
+    *alone = true;
+    for (size_t n = 0; n < req->ninfo; n++) {
+        if (PMIx_Check_key(req->info[n].key, PMIX_ALLOC_ID)) {
+            if (!ras_base_get_string(&req->info[n], &alloc_id)) {
+                return PMIX_ERR_BAD_PARAM;
+            }
+        } else if (PMIx_Check_key(req->info[n].key, PMIX_ALLOC_NODE_LIST)) {
+            *alone = false;
+        }
+    }
+    if (NULL == alloc_id) {
+        return PMIX_ERR_BAD_PARAM;
+    }
+    session = prte_get_session_object_from_id(alloc_id);
+    if (NULL == session || prte_default_session == session) {
+        return PMIX_ERR_NOT_FOUND;
+    }
+    if (!prte_pmix_server_session_permitted(session, &req->tproc, req->info, req->ninfo)) {
+        return PMIX_ERR_NO_PERMISSIONS;
+    }
+    if (prte_ras_base.scheduler_owned) {
+        return PMIX_SUCCESS;
+    }
+    held = prte_pmix_server_dvm_permitted(&req->tproc, req->info, req->ninfo);
+    if (PRTE_FLAG_TEST(session, PRTE_SESSION_FLAG_LIMIT_HELD) && !held) {
+        prte_show_help_proc(&req->tproc, "help-ras-base.txt", "ras-base:limit-not-permitted", true,
+                            alloc_id);
+        return PMIX_ERR_NO_PERMISSIONS;
+    }
+    prte_pmix_server_session_change_limit(session,
+                                          set ? PRTE_SESSION_LIMIT_SET : PRTE_SESSION_LIMIT_TAKE,
+                                          limit, held);
+    return PMIX_SUCCESS;
+}
+
 static void ras_base_complete_release_request(prte_pmix_server_req_t *req)
 {
     char *ndstring = NULL;
@@ -3223,7 +3632,22 @@ static void ras_base_complete_release_request(prte_pmix_server_req_t *req)
     pmix_list_t returned;
     ras_base_returned_t *rt;
     pmix_status_t rc;
+    long limit;
+    bool setlimit, alone;
     int ret;
+
+    rc = ras_base_get_limit(req, &limit, &setlimit);
+    if (PMIX_SUCCESS != rc) {
+        req->pstatus = rc;
+        return;
+    }
+    if (0 <= limit) {
+        rc = ras_base_release_time(req, limit, setlimit, &alone);
+        if (PMIX_SUCCESS != rc || alone) {
+            req->pstatus = rc;
+            return;
+        }
+    }
 
     if (ras_base_teardown_by_alloc_id(req)) {
         return;
@@ -3275,6 +3699,43 @@ static void ras_base_complete_release_request(prte_pmix_server_req_t *req)
     if (PRTE_SUCCESS != ret) {
         req->pstatus = prte_pmix_convert_rc(ret);
     }
+}
+
+int prte_ras_base_release_session_nodes(prte_session_t *session, char **names,
+                                        const pmix_proc_t *requester)
+{
+    prte_node_t *node;
+    pmix_rank_t *ranks = NULL;
+    int32_t nranks = 0;
+    pmix_list_t returned;
+    ras_base_returned_t *rt;
+    int k, ret;
+
+    /* every node named must be the session's - check them all first */
+    for (k = 0; NULL != names[k]; k++) {
+        node = ras_base_match_given(names[k]);
+        if (NULL == node || node->session != session) {
+            return PRTE_ERR_BAD_PARAM;
+        }
+    }
+    PMIX_CONSTRUCT(&returned, pmix_list_t);
+    ret = ras_base_find_shrink_targets(names, &ranks, &nranks, &returned);
+    /* the nodes that left without a shrink are back now */
+    PMIX_LIST_FOREACH(rt, &returned, ras_base_returned_t) {
+        prte_pmix_server_session_returned(rt->session, rt->nodes);
+    }
+    PMIX_LIST_DESTRUCT(&returned);
+    if (PRTE_SUCCESS != ret) {
+        free(ranks);
+        return ret;
+    }
+    if (0 < nranks && !ras_base_resize_allowed("SESSION REDUCE", NULL, requester)) {
+        free(ranks);
+        return PRTE_ERR_NOT_SUPPORTED;
+    }
+    ret = ras_base_start_dvm_shrink(NULL, ranks, nranks, NULL, false);
+    free(ranks);
+    return ret;
 }
 
 void prte_ras_base_complete_request(prte_pmix_server_req_t *req)
@@ -3591,7 +4052,9 @@ int prte_ras_base_spawn_alloc(prte_job_t *jdata, bool *posted)
     req->info = info;
     req->ninfo = ninfo;
     req->copy = true;
-    /* ask in the name of whoever asked for the spawn */
+    /* ask in the name of whoever asked for the spawn - but for the job: a
+     * reservation made for it is the job's (ras_base_give_to_spawned_job) */
+    req->spawn_alloc = true;
     if (prte_get_attribute(&jdata->attributes, PRTE_JOB_LAUNCH_PROXY,
                            (void **) &proxy, PMIX_PROC) &&
         NULL != proxy) {
