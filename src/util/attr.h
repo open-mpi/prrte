@@ -9,6 +9,7 @@
  *                         reserved.
  * Copyright (c) 2026      Barcelona Supercomputing Center (BSC-CNS).
  *                         All rights reserved.
+ * Copyright (c) 2026      SiPearl.  All rights reserved.
  * $COPYRIGHT$
  *
  * Additional copyrights may follow
@@ -100,6 +101,10 @@ typedef uint8_t prte_app_context_flags_t;
  * nodes the allocation already contains, and merely asks that a daemon be
  * started on them. */
 #define PRTE_APP_ACTIVATE_HOSTS     42 /* char* hosts to bring into the DVM */
+/* this app's "--membind": the prte_hwloc_base_memattr_t to bind its procs'
+ * memory by. Takes precedence over the job's PRTE_JOB_MEMBIND. */
+#define PRTE_APP_MEMBIND            43 /* uint16_t memory binding attribute */
+#define PRTE_APP_MAP_NIC            44 /* uint16_t: NICs from its GPU's root complex given to each proc */
 
 #define PRTE_APP_MAX_KEY 100
 
@@ -119,7 +124,7 @@ typedef uint8_t prte_node_flags_t;
 /*** NODE ATTRIBUTE KEYS - never sent anywhere ***/
 #define PRTE_NODE_START_KEY PRTE_APP_MAX_KEY
 
-#define PRTE_NODE_USERNAME      (PRTE_NODE_START_KEY + 1)
+// PRTE_NODE_START_KEY + 1 RETIRED (was PRTE_NODE_USERNAME - the DVM reaches every node as its own user) - do not reuse
 // PRTE_NODE_START_KEY + 2 RETIRED (was PRTE_NODE_LAUNCH_ID) - do not reuse
 #define PRTE_NODE_HOSTID        (PRTE_NODE_START_KEY + 3) // pmix_rank_t - if this "node" is a coprocessor being hosted on a different node, then
                                                           // we need to know the id of our "host" to help any procs on us to determine locality
@@ -127,6 +132,9 @@ typedef uint8_t prte_node_flags_t;
 #define PRTE_NODE_PORT          (PRTE_NODE_START_KEY + 6) // int32 - Alternate port to be passed to plm
 #define PRTE_NODE_ADD_SLOTS     (PRTE_NODE_START_KEY + 7) // bool - slots are being added to existing node
 #define PRTE_NODE_ALLOC_ID      (PRTE_NODE_START_KEY + 8) // uint32_t - allocation ID of the session to which this node belongs
+#define PRTE_NODE_REPORTED_CPUS (PRTE_NODE_START_KEY + 9) // string - the cpus (hwloc list of PU OS indices) this node's daemon
+                                                          // may use, as it reported them under --uniform-nodes in place of a
+                                                          // topology; checked against the topology the node inherits
 
 #define PRTE_NODE_MAX_KEY (PRTE_NODE_START_KEY + 100)
 
@@ -327,6 +335,16 @@ typedef uint16_t prte_job_flags_t;
                                                                        // when it registers the job with PMIx - PMIx decides who may access
                                                                        // a job's data by it
 #define PRTE_JOB_OWNER_GID                  (PRTE_JOB_START_KEY + 137) // uint32_t - that user's group, as recorded on the HNP (jdata->gid)
+#define PRTE_JOB_MEMBIND                    (PRTE_JOB_START_KEY + 138) // uint16_t - the job's "--membind": the prte_hwloc_base_memattr_t
+                                                                       // to bind its procs' memory by, unless an app gives its own
+                                                                       // (PRTE_APP_MEMBIND). Takes precedence over the
+                                                                       // hwloc_default_membind MCA parameter
+#define PRTE_JOB_NO_PARENT_PROC             (PRTE_JOB_START_KEY + 139) // bool - a tool asked for this job for itself, so it has no
+                                                                       // parent process - even when the tool holds an application
+                                                                       // process's identity, as a prun in a job script does. Not
+                                                                       // linked into its requester's spawn tree, connected to it,
+                                                                       // or told it has a PMIX_PARENT_ID
+#define PRTE_JOB_MAP_NIC                    (PRTE_JOB_START_KEY + 140) // uint16_t - NICs from its GPU's root complex given to each proc
 
 #define PRTE_JOB_MAX_KEY (PRTE_JOB_START_KEY + 200)
 
@@ -404,6 +422,16 @@ typedef uint16_t prte_session_flags_t;
                                                // instantiated with, so it is reclaimed when the
                                                // last of them retires rather than persisting
                                                // until an explicit terminate
+#define PRTE_SESSION_FLAG_GROUP_ACCESS  0x0100 // the members of owner_gid may use and change the
+                                               // session: its group was named for it, not filled
+                                               // in from the requester's own
+#define PRTE_SESSION_FLAG_LIMIT_HELD    0x0080 // the session's time limit was set by the scheduler
+                                               // or by a user who may change the DVM, so only they
+                                               // may change it (prte_pmix_server_session_set_limit)
+#define PRTE_SESSION_FLAG_PENDING       0x0200 // the scheduler has queued the request for this
+                                               // allocation but not granted it: the session holds
+                                               // no nodes, and only the lookups that say so find
+                                               // it (see prte_get_pending_session)
 
 
 /*** FLAG OPS ***/

@@ -2,6 +2,7 @@
 /*
  * Copyright (c) 2026      Barcelona Supercomputing Center (BSC-CNS).
  *                         All rights reserved.
+ * Copyright (c) 2026      Nanook Consulting  All rights reserved.
  * $COPYRIGHT$
  *
  * Additional copyrights may follow
@@ -18,6 +19,7 @@
 #include <limits.h>
 #include <signal.h>
 #include <string.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <fcntl.h>
@@ -34,7 +36,10 @@
 
 #include "ras_slurm.h"
 #include "src/mca/common/slurm/common_slurm.h"
+#include "src/mca/plm/base/plm_private.h"
 #include "src/mca/ras/base/base.h"
+#include "src/prted/pmix/pmix_server_internal.h"
+#include "src/util/proc_info.h"
 
 /* Slurm states a job's time limit in minutes */
 #define PRTE_SLURM_SECS_PER_MINUTE 60
@@ -73,8 +78,14 @@ typedef struct {
     /* What the grant check read from the expander's record, for the trim */
     time_t start_time;
     time_t end_time;
+    /* when salloc exited, which it does as the job leaves PENDING: the grant */
+    struct timeval reaped;
     /* Answered; the answer is posted but not yet delivered */
     bool completing;
+    /* Phase one was answered when Slurm queued the job (answer_when_queued),
+     * so the outcome goes to the requester as the phase-two event and the
+     * request is not answered again */
+    bool answered;
 } prte_slurm_wait_tracker_t;
 
 /* Everything the reap callback needs, plus the index of the extend this child
@@ -106,6 +117,7 @@ static void swt_des(prte_slurm_wait_tracker_t *p);
 static void ssc_con(prte_slurm_salloc_child_t *p);
 static void ssc_des(prte_slurm_salloc_child_t *p);
 static void salloc_wait_cb(int fd, short args, void *cbdata);
+static void answer_when_queued(prte_slurm_wait_tracker_t *trk, const char *job_id);
 static int prte_ras_slurm_make_salloc_arg(pmix_hash_table_t *fields, const char *field_name, const char *field_format, bool obj_num, char ***argv);
 static int prte_ras_slurm_make_count_envar_arg(const char *envar, const char *field_format, char ***argv);
 static int prte_ras_slurm_exec_salloc(char * const *argv, char *job_id);
@@ -239,7 +251,9 @@ static void swt_con(prte_slurm_wait_tracker_t *p)
     p->tracker_index = -1;
     p->start_time = 0;
     p->end_time = 0;
+    memset(&p->reaped, 0, sizeof(p->reaped));
     p->completing = false;
+    p->answered = false;
 }
 
 /*
@@ -748,9 +762,13 @@ static void salloc_wait_cb(int fd, short args, void *cbdata)
     prte_slurm_salloc_child_t *child;
     prte_slurm_wait_tracker_t *trk;
     char tail[PRTE_SLURM_ALLOC_TAIL_MAX + 1];
+    struct timeval reaped;
     size_t n = 0;
     int status;
     PRTE_HIDE_UNUSED_PARAMS(fd, args);
+
+    /* first, so nothing below delays the grant time */
+    gettimeofday(&reaped, NULL);
 
     /* Past finalize, cbdata names a child this component has already killed,
      * reaped and freed. Reaching here would mean the event base was dispatched
@@ -817,6 +835,7 @@ static void salloc_wait_cb(int fd, short args, void *cbdata)
 
     /* No tracker: the extend was already answered, or never got one */
     if (NULL != trk) {
+        trk->reaped = reaped;
         slurm_grant_check_cb(-1, 0, trk);
     }
 }
@@ -1887,6 +1906,10 @@ static void prte_ras_slurm_extend_wait_complete(int fd, short args, void *cbdata
         prte_session_t *session = prte_get_session_object_from_id(job_id);
         if (NULL != session) {
             PMIX_XFER_PROCID(&session->requestor, &req->tproc);
+            prte_session_set_requested_by(session, &req->tproc);
+            /* the grant time, taken at the reap: Slurm has been queried since */
+            session->granted = trk->reaped;
+            session->submitted = req->submitted;
             requester_recorded = true;
         }
     }
@@ -1911,7 +1934,7 @@ static void prte_ras_slurm_extend_wait_complete(int fd, short args, void *cbdata
     prte_num_allocated_nodes += added_node_count + reused_node_count;
     resources_added = true;
 
-    int pending_err = prte_ras_slurm_remove_pending_req(request_id);
+    int pending_err = prte_ras_slurm_remove_pending_req(trk->req->tproc.nspace, request_id);
     if(PRTE_SUCCESS != pending_err) {
         pmix_output(0, "ras:slurm:modify: failed to remove completed request %s "
                        "from the pending cancellation list: %s",
@@ -1924,9 +1947,9 @@ static void prte_ras_slurm_extend_wait_complete(int fd, short args, void *cbdata
         /* Gone already, whether we asked or Slurm did. Drop the record rather
          * than cancel it, or the job id outlives the job and is scancelled
          * again later. */
-        prte_ras_slurm_remove_pending_req(request_id);
+        prte_ras_slurm_remove_pending_req(trk->req->tproc.nspace, request_id);
     } else if(PRTE_SUCCESS != err && !resources_added) {
-        prte_ras_slurm_cancel_pending_req(request_id);
+        prte_ras_slurm_cancel_pending_req(trk->req->tproc.nspace, request_id);
     }
 
     if(have_added_nodes) {
@@ -1945,21 +1968,52 @@ static void prte_ras_slurm_extend_wait_complete(int fd, short args, void *cbdata
 
     req->pstatus = prte_pmix_convert_rc(err);
 
+    /* Phase one was answered when Slurm queued the job, so the request is
+     * not answered again - and req->info is the answer it was given, which
+     * PMIx may still be reading. What is owed now is the outcome, as the
+     * phase-two event; the grow campaign sends it for a grant it can trace
+     * to its requester. The release callback of that answer gives back the
+     * request's slot in local_reqs and its reference; the tracker holds its
+     * own. */
+    if (trk->answered) {
+        const char *user_req_id = trk->user_request_id_provided ? request_id : NULL;
+
+        if (PMIX_SUCCESS == req->pstatus) {
+            prte_ras_base_activate_dvm_grow();
+            if (!requester_recorded) {
+                prte_plm_base_dvm_mod_notify(&req->tproc, job_id, user_req_id,
+                                             true, PMIX_SUCCESS);
+            }
+        } else {
+            prte_plm_base_dvm_mod_notify(&req->tproc, job_id, user_req_id,
+                                         false, req->pstatus);
+        }
+        PMIX_RELEASE(trk);
+        return;
+    }
+
     /* Report back: job ID and resource manager used */
     if (PMIX_SUCCESS == req->pstatus) {
         pmix_info_t *result_info = NULL;
 
-        PMIX_INFO_CREATE(result_info, 2);
+        PMIX_INFO_CREATE(result_info, 4);
         if (NULL == result_info) {
             req->pstatus = PMIX_ERR_NOMEM;
         } else {
+            /* whom Slurm granted it for: the user salloc ran as - see the
+             * note on prte_ras_slurm_serve_extend_req */
+            uint32_t owner_uid = (uint32_t) prte_process_info.euid;
+            uint32_t owner_gid = (uint32_t) prte_process_info.egid;
+
             if (req->copy && NULL != req->info) {
                 PMIX_INFO_FREE(req->info, req->ninfo);
             }
             PMIX_INFO_LOAD(&result_info[0], PMIX_ALLOC_ID, job_id, PMIX_STRING);
             PMIX_INFO_LOAD(&result_info[1], PMIX_RM_NAME, "slurm", PMIX_STRING);
+            PMIX_INFO_LOAD(&result_info[2], PMIX_ALLOC_UID, &owner_uid, PMIX_UINT32);
+            PMIX_INFO_LOAD(&result_info[3], PMIX_ALLOC_GID, &owner_gid, PMIX_UINT32);
             req->info = result_info;
-            req->ninfo = 2;
+            req->ninfo = 4;
             req->copy = true;
         }
     }
@@ -2049,6 +2103,62 @@ static void slurm_grant_check_cb(int fd, short args, void *cbdata)
 }
 
 /**
+ * @brief Answer phase one of a client's extend once Slurm has queued it.
+ *
+ * The id an extend is granted under is the Slurm job id, and salloc names
+ * the job as soon as slurmctld has it, pending or not - so the requester can
+ * be given it now, as PMIX_OPERATION_IN_PROGRESS, rather than when the job
+ * is granted. That is what lets the requester, or a process it passes the id
+ * to, cancel the request while Slurm has it queued; the pending session
+ * (prte_ras_slurm_register_pending_session) is what lets anyone else find
+ * it. The grant, or its failure, then arrives as the phase-two event,
+ * exactly as the daemons do after a grant today.
+ *
+ * Only for a request from a PMIx client (answer_when_queued): a spawn's
+ * allocation (PMIX_SPAWN_ALLOC) reads phase one as the grant and would
+ * launch onto nodes it does not have yet. And only where the phase-two
+ * events exist - without them phase one is the only answer there is, and
+ * stays at the grant. Where it cannot be built here, it is left to the
+ * grant too.
+ */
+static void answer_when_queued(prte_slurm_wait_tracker_t *trk, const char *job_id)
+{
+#if PRTE_HAVE_DVM_MOD_EVENTS
+    prte_pmix_server_req_t *req = trk->req;
+    pmix_info_t *result_info;
+    uint32_t owner_uid, owner_gid;
+
+    if (!req->answer_when_queued || NULL == req->infocbfunc) {
+        return;
+    }
+    PMIX_INFO_CREATE(result_info, 4);
+    if (NULL == result_info) {
+        return;
+    }
+    /* whom Slurm queued it for, as the grant would say - the user salloc ran
+     * as: see the note on prte_ras_slurm_serve_extend_req */
+    owner_uid = (uint32_t) prte_process_info.euid;
+    owner_gid = (uint32_t) prte_process_info.egid;
+    PMIX_INFO_LOAD(&result_info[0], PMIX_ALLOC_ID, job_id, PMIX_STRING);
+    PMIX_INFO_LOAD(&result_info[1], PMIX_RM_NAME, "slurm", PMIX_STRING);
+    PMIX_INFO_LOAD(&result_info[2], PMIX_ALLOC_UID, &owner_uid, PMIX_UINT32);
+    PMIX_INFO_LOAD(&result_info[3], PMIX_ALLOC_GID, &owner_gid, PMIX_UINT32);
+    if (req->copy && NULL != req->info) {
+        PMIX_INFO_FREE(req->info, req->ninfo);
+    }
+    req->info = result_info;
+    req->ninfo = 4;
+    req->copy = true;
+
+    trk->answered = true;
+    req->infocbfunc(PMIX_OPERATION_IN_PROGRESS, req->info, req->ninfo,
+                    req->cbdata, prte_pmix_server_req_release, req);
+#else
+    PRTE_HIDE_UNUSED_PARAMS(trk, job_id);
+#endif
+}
+
+/**
  * @brief Answer an extend whose Slurm job has just been cancelled.
  *
  * Call after cancelling the job and removing its pending record; the completion
@@ -2059,7 +2169,7 @@ static void slurm_grant_check_cb(int fd, short args, void *cbdata)
  *
  * @param[in] request_id PMIx request identifier of the extend to answer.
  */
-void prte_ras_slurm_extend_abort_request(const char *request_id)
+void prte_ras_slurm_extend_abort_request(const char *nspace, const char *request_id)
 {
     struct timeval immediate = {0, 0};
 
@@ -2071,7 +2181,8 @@ void prte_ras_slurm_extend_abort_request(const char *request_id)
         prte_slurm_wait_tracker_t *trk =
             (prte_slurm_wait_tracker_t *) pmix_pointer_array_get_item(&prte_slurm_wait_trackers, i);
 
-        if (NULL == trk || NULL == trk->request_id
+        if (NULL == trk || NULL == trk->request_id || NULL == trk->req
+            || !PMIX_CHECK_NSPACE(trk->req->tproc.nspace, nspace)
             || 0 != strcmp(trk->request_id, request_id)) {
             continue;
         }
@@ -2100,6 +2211,30 @@ void prte_ras_slurm_extend_abort_request(const char *request_id)
  * requires specifying PMIX_ALLOC_NUM_NODES as a PMIX_UINT64.
  *
  * @param[in] req PMIx server request describing the resource extension.
+ *
+ * Whom the allocation is for. Every request this is handed carries
+ * PMIX_ALLOC_UID and PMIX_ALLOC_GID, the user and group the allocation is
+ * for: checked against the requester, or filled in with its own, by
+ * prte_ras_base_alloc_owner before any module is called.
+ *
+ * What this module does today: salloc runs as the DVM's own user, so the
+ * job Slurm creates is that user's, whoever asked. The answer says so - it
+ * returns the DVM's uid and gid as PMIX_ALLOC_UID/GID - and the session
+ * prte_ras_slurm_assign_new_session makes records them as its owner.
+ *
+ * What it does not do, for whoever maintains this component to decide:
+ *
+ *  1. Ask Slurm for the allocation as the user and group the request
+ *     names. Run as root, salloc can be told the user and group to submit
+ *     as (--uid/--gid; confirm the installed Slurm still accepts them). Not
+ *     run as root, Slurm can be told only the DVM's own user, so a request
+ *     for anyone else would have to be refused before salloc runs.
+ *
+ *  2. Check that the job Slurm granted is that user's and group's - the
+ *     user_id and group_id members of the job's record, read the same way
+ *     as the rest of it (scontrol show job --json) - cancel it and fail
+ *     the request if not, and return and record those in place of the
+ *     DVM's own.
  */
 int prte_ras_slurm_serve_extend_req(prte_pmix_server_req_t *req)
 {
@@ -2108,8 +2243,8 @@ int prte_ras_slurm_serve_extend_req(prte_pmix_server_req_t *req)
     }
 
     if (NULL != extra_bad_entry) {
-        prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-ras-slurm.txt", "propagate-extra-refused", true,
-                       extra_bad_entry, extra_bad_reason);
+        prte_show_help_proc(&req->tproc, "help-ras-slurm.txt", "propagate-extra-refused", true,
+                            extra_bad_entry, extra_bad_reason);
         return PRTE_ERR_BAD_PARAM;
     }
 
@@ -2281,7 +2416,16 @@ int prte_ras_slurm_serve_extend_req(prte_pmix_server_req_t *req)
         request_id = job_id;
     }
 
-    err = prte_ras_slurm_add_pending_req(request_id, job_id);
+    {
+        uid_t owner;
+
+        /* the user the PMIx server named for the request, or - where it
+         * named none, a request we made ourselves - our own */
+        if (!prte_pmix_server_requester_uid(req->info, req->ninfo, &owner)) {
+            owner = prte_process_info.euid;
+        }
+        err = prte_ras_slurm_add_pending_req(req->tproc.nspace, request_id, job_id, owner);
+    }
 
     if(PRTE_SUCCESS != err) {
         prte_ras_slurm_kill_job(job_id, NULL, 0);
@@ -2289,6 +2433,17 @@ int prte_ras_slurm_serve_extend_req(prte_pmix_server_req_t *req)
     }
 
     pending_req_added = true;
+
+    /* From here on the request is an allocation of its own, named by the
+     * Slurm job id it will keep when granted: PMIX_QUERY_ALLOC_IDS lists it
+     * and a cancel may name it by that id. On a failure below, the cleanup's
+     * cancel drops it with the pending record. */
+    err = prte_ras_slurm_register_pending_session(job_id,
+                                                  user_request_id_provided ? request_id : NULL,
+                                                  &req->tproc);
+    if (PRTE_SUCCESS != err) {
+        goto cleanup;
+    }
 
     /* Nothing is asked of Slurm here. salloc holds the handshake until the job
      * leaves PENDING, so its exit is the notice that there is something to
@@ -2342,13 +2497,17 @@ int prte_ras_slurm_serve_extend_req(prte_pmix_server_req_t *req)
 
     prte_ras_slurm_link_child_to_tracker(job_id, trk->tracker_index);
 
+    /* Tell a client the allocation's id while Slurm has it queued, so it -
+     * or anyone it passes the id to - can cancel it */
+    answer_when_queued(trk, job_id);
+
     /* Return control to application while we wait */
     err = PRTE_ERR_OP_IN_PROGRESS;
 
     cleanup:
 
     if(PRTE_SUCCESS != err && PRTE_ERR_OP_IN_PROGRESS != err && pending_req_added) {
-        prte_ras_slurm_cancel_pending_req(request_id);
+        prte_ras_slurm_cancel_pending_req(req->tproc.nspace, request_id);
     }
 
     free(nodes_string);

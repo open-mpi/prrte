@@ -19,6 +19,7 @@
  * Copyright (c) 2014-2019 Research Organization for Information Science
  *                         and Technology (RIST).  All rights reserved.
  * Copyright (c) 2021-2026 Nanook Consulting  All rights reserved.
+ * Copyright (c) 2026      SiPearl.  All rights reserved.
  * $COPYRIGHT$
  *
  * Additional copyrights may follow
@@ -29,6 +30,7 @@
 
 #include "prte_config.h"
 
+#include <errno.h>
 #ifdef HAVE_UNISTD_H
 #    include <unistd.h>
 #endif
@@ -252,6 +254,7 @@ static const directive_type_t job_directive_types[] = {
     {PMIX_COLOCATE_PROCS, PMIX_DATA_ARRAY, PMIX_PROC},
     {PMIX_RANKBY, PMIX_STRING, PMIX_UNDEF},
     {PMIX_BINDTO, PMIX_STRING, PMIX_UNDEF},
+    {PMIX_MEMBIND, PMIX_STRING, PMIX_UNDEF},
     {PMIX_RUNTIME_OPTIONS, PMIX_STRING, PMIX_UNDEF},
     {PMIX_EXEC_AGENT, PMIX_STRING, PMIX_UNDEF},
     {PRTE_XTERM_RANKS, PMIX_STRING, PMIX_UNDEF},
@@ -285,6 +288,7 @@ static const directive_type_t app_directive_types[] = {
     {PMIX_MAPBY, PMIX_STRING, PMIX_UNDEF},
     {PMIX_RANKBY, PMIX_STRING, PMIX_UNDEF},
     {PMIX_BINDTO, PMIX_STRING, PMIX_UNDEF},
+    {PMIX_MEMBIND, PMIX_STRING, PMIX_UNDEF},
     {PMIX_SET_ENVAR, PMIX_ENVAR, PMIX_UNDEF},
     {PMIX_ADD_ENVAR, PMIX_ENVAR, PMIX_UNDEF},
     {PMIX_UNSET_ENVAR, PMIX_STRING, PMIX_UNDEF},
@@ -322,9 +326,39 @@ static pmix_data_type_t directive_check(const pmix_info_t *info, const directive
 
 static int directive_refuse(prte_job_t *jdata, const pmix_info_t *info, pmix_data_type_t want)
 {
-    prte_show_help(PRTE_JOB_NSPACE(jdata), "help-prte-runtime.txt", "spawn-directive-type", true,
-                   info->key, PMIx_Data_type_string(want), PMIx_Data_type_string(info->value.type));
+    prte_show_help_job(jdata, "help-prte-runtime.txt", "spawn-directive-type", true,
+                       info->key, PMIx_Data_type_string(want), PMIx_Data_type_string(info->value.type));
     return PRTE_ERR_BAD_PARAM;
+}
+
+/* PMIX_MEMBIND, whichever level it was given at: parsed here, where a bad
+ * value can still be refused with the whole request, and recorded as the
+ * attribute the odls reads - the parsed value, so no daemon parses it again.
+ * directive_check() has already held its type to a string; a string loaded
+ * with nothing arrives as NULL, which the parser refuses and reports. Like a
+ * second PMIX_BINDTO, a second one for the same job or app is a conflict,
+ * never an overwrite. */
+static int xfer_membind(prte_job_t *jdata, pmix_info_t *info,
+                        pmix_list_t *attributes, prte_attribute_key_t key)
+{
+    prte_hwloc_base_memattr_t memattr;
+    uint16_t u16, prior = 0, *priorptr = &prior;
+    int rc;
+
+    rc = prte_hwloc_base_parse_membind(jdata, "PMIX_MEMBIND",
+                                       info->value.data.string, &memattr);
+    if (PRTE_SUCCESS != rc) {
+        return rc;
+    }
+    if (prte_get_attribute(attributes, key, (void **) &priorptr, PMIX_UINT16)) {
+        prte_show_help_job(jdata, "help-prte-rmaps-base.txt", "redefining-policy", true,
+                           "memory binding", info->value.data.string,
+                           prte_hwloc_base_print_membind((prte_hwloc_base_memattr_t) prior));
+        return PRTE_ERR_BAD_PARAM;
+    }
+    u16 = (uint16_t) memattr;
+    prte_set_attribute(attributes, key, PRTE_ATTR_GLOBAL, &u16, PMIX_UINT16);
+    return PRTE_SUCCESS;
 }
 
 int prte_pmix_xfer_job_info(prte_job_t *jdata,
@@ -376,8 +410,8 @@ int prte_pmix_xfer_job_info(prte_job_t *jdata,
              * that could be right. Refuse it rather than silently ignore
              * it: a caller asking for a specific mapper is asking for
              * something we cannot promise. */
-            prte_show_help(PRTE_JOB_NSPACE(jdata), "help-prte-rmaps-base.txt", "mapper-not-supported", true,
-                           (NULL == info->value.data.string) ? "NULL"
+            prte_show_help_job(jdata, "help-prte-rmaps-base.txt", "mapper-not-supported", true,
+                               (NULL == info->value.data.string) ? "NULL"
                                                              : info->value.data.string);
             return PRTE_ERR_NOT_SUPPORTED;
 
@@ -495,9 +529,9 @@ int prte_pmix_xfer_job_info(prte_job_t *jdata,
         } else if (PMIX_CHECK_KEY(info, PMIX_PPR)) {
             if (PRTE_MAPPING_POLICY_IS_SET(jdata->map->mapping)) {
                 /* not allowed to provide multiple mapping policies */
-                prte_show_help(PRTE_JOB_NSPACE(jdata), "help-prte-rmaps-base.txt", "redefining-policy", true, "mapping",
-                               info->value.data.string,
-                               prte_rmaps_base_print_mapping(prte_rmaps_base.mapping));
+                prte_show_help_job(jdata, "help-prte-rmaps-base.txt", "redefining-policy", true,
+                                   "mapping", info->value.data.string,
+                                   prte_rmaps_base_print_mapping(prte_rmaps_base.mapping));
                 return PRTE_ERR_BAD_PARAM;
             }
             PRTE_SET_MAPPING_DIRECTIVE(jdata->map->mapping, PRTE_MAPPING_PPR);
@@ -508,9 +542,9 @@ int prte_pmix_xfer_job_info(prte_job_t *jdata,
         } else if (PMIX_CHECK_KEY(info, PMIX_MAPBY)) {
             if (PRTE_MAPPING_POLICY_IS_SET(jdata->map->mapping)) {
                 /* not allowed to provide multiple mapping policies */
-                prte_show_help(PRTE_JOB_NSPACE(jdata), "help-prte-rmaps-base.txt", "redefining-policy", true, "mapping",
-                               info->value.data.string,
-                               prte_rmaps_base_print_mapping(jdata->map->mapping));
+                prte_show_help_job(jdata, "help-prte-rmaps-base.txt", "redefining-policy", true,
+                                   "mapping", info->value.data.string,
+                                   prte_rmaps_base_print_mapping(jdata->map->mapping));
                 return PRTE_ERR_BAD_PARAM;
             }
             rc = prte_rmaps_base_set_mapping_policy(jdata, info->value.data.string);
@@ -546,9 +580,9 @@ int prte_pmix_xfer_job_info(prte_job_t *jdata,
         } else if (PMIX_CHECK_KEY(info, PMIX_RANKBY)) {
             if (PRTE_RANKING_POLICY_IS_SET(jdata->map->ranking)) {
                 /* not allowed to provide multiple mapping policies */
-                prte_show_help(PRTE_JOB_NSPACE(jdata), "help-prte-rmaps-base.txt", "redefining-policy", true, "ranking",
-                               info->value.data.string,
-                               prte_rmaps_base_print_ranking(jdata->map->ranking));
+                prte_show_help_job(jdata, "help-prte-rmaps-base.txt", "redefining-policy", true,
+                                   "ranking", info->value.data.string,
+                                   prte_rmaps_base_print_ranking(jdata->map->ranking));
                 return PRTE_ERR_BAD_PARAM;
             }
             rc = prte_rmaps_base_set_ranking_policy(jdata, info->value.data.string);
@@ -560,9 +594,9 @@ int prte_pmix_xfer_job_info(prte_job_t *jdata,
         } else if (PMIX_CHECK_KEY(info, PMIX_BINDTO)) {
             if (PRTE_BINDING_POLICY_IS_SET(jdata->map->binding)) {
                 /* not allowed to provide multiple mapping policies */
-                prte_show_help(PRTE_JOB_NSPACE(jdata), "help-prte-rmaps-base.txt", "redefining-policy", true, "binding",
-                               info->value.data.string,
-                               prte_hwloc_base_print_binding(jdata->map->binding));
+                prte_show_help_job(jdata, "help-prte-rmaps-base.txt", "redefining-policy", true,
+                                   "binding", info->value.data.string,
+                                   prte_hwloc_base_print_binding(jdata->map->binding));
                 return PRTE_ERR_BAD_PARAM;
             }
             rc = prte_hwloc_base_set_binding_policy(jdata, info->value.data.string);
@@ -642,6 +676,13 @@ int prte_pmix_xfer_job_info(prte_job_t *jdata,
             prte_set_attribute(&jdata->attributes, PRTE_JOB_XTERM, PRTE_ATTR_GLOBAL,
                                info->value.data.string, PMIX_STRING);
 
+            /***   MEMBIND   ***/
+        } else if (PMIX_CHECK_KEY(info, PMIX_MEMBIND)) {
+            rc = xfer_membind(jdata, info, &jdata->attributes, PRTE_JOB_MEMBIND);
+            if (PRTE_SUCCESS != rc) {
+                return rc;
+            }
+
             /***   STOP ON EXEC FOR DEBUGGER   ***/
         } else if (PMIX_CHECK_KEY(info, PMIX_DEBUG_STOP_ON_EXEC)) {
             prte_set_bool_attribute(&jdata->attributes, PRTE_JOB_STOP_ON_EXEC, PRTE_ATTR_GLOBAL, true);
@@ -659,7 +700,13 @@ int prte_pmix_xfer_job_info(prte_job_t *jdata,
             /***   CPUS/RANK   ***/
         } else if (PMIX_CHECK_KEY(info, PMIX_CPUS_PER_PROC)) {
             rc = PMIx_Value_get_number(&info->value, &u16, PMIX_UINT16);
-            if (PMIX_SUCCESS != rc) {
+            /* Zero fits a uint16 and means nothing: the mapper divides by
+             * this ("ncpus / cpus_per_rank" in prte_rmaps_base_check_avail),
+             * so it must be at least one. The command-line
+             * spelling of the same request ("--map-by :PE=0") has always been
+             * refused for that reason; this is the same request arriving
+             * as a spawn attribute. */
+            if (PMIX_SUCCESS != rc || 0 == u16) {
                 return PRTE_ERR_BAD_PARAM;
             }
             prte_set_attribute(&jdata->attributes, PRTE_JOB_PES_PER_PROC,
@@ -994,8 +1041,8 @@ int prte_pmix_xfer_app(prte_job_t *jdata, pmix_app_t *papp)
             const char *eq = strchr(papp->env[m], '=');
 
             if (NULL == eq || eq == papp->env[m]) {
-                prte_show_help(PRTE_JOB_NSPACE(jdata), "help-prte-runtime.txt",
-                               "spawn-env-entry", true, papp->env[m]);
+                prte_show_help_job(jdata, "help-prte-runtime.txt",
+                                   "spawn-env-entry", true, papp->env[m]);
                 return PRTE_ERR_BAD_PARAM;
             }
         }
@@ -1003,6 +1050,14 @@ int prte_pmix_xfer_app(prte_job_t *jdata, pmix_app_t *papp)
     }
     if (NULL != papp->cwd) {
         app->cwd = strdup(papp->cwd);
+    }
+    /* zero asks the mapper to work the count out; a negative count is
+     * neither. ppr and seq skip the computation for it, map nothing, and
+     * add the negative value to the job's unsigned process count */
+    if (0 > papp->maxprocs) {
+        prte_show_help_job(jdata, "help-prte-runtime.txt",
+                           "spawn-maxprocs", true, app->app, papp->maxprocs);
+        return PRTE_ERR_BAD_PARAM;
     }
     app->num_procs = papp->maxprocs;
 
@@ -1059,7 +1114,7 @@ int prte_pmix_xfer_app(prte_job_t *jdata, pmix_app_t *papp)
                     prc = pmix_getcwd(cwd, sizeof(cwd));
                     if (PMIX_SUCCESS != prc) {
                         rc = prte_pmix_convert_status(prc);
-                        prte_show_help(PRTE_JOB_NSPACE(jdata), "help-prted.txt", "cwd", true, "spawn", rc);
+                        prte_show_help_job(jdata, "help-prted.txt", "cwd", true, "spawn", rc);
                         /* jdata belongs to our caller - it constructed it and
                          * will dispose of it on our error return.  Releasing
                          * it here would leave the caller with a dangling
@@ -1096,9 +1151,9 @@ int prte_pmix_xfer_app(prte_job_t *jdata, pmix_app_t *papp)
                 if (prte_get_attribute(&app->attributes, PRTE_APP_MAPBY,
                                        (void **) &u16ptr, PMIX_UINT16) &&
                     PRTE_MAPPING_POLICY_IS_SET(appmap)) {
-                    prte_show_help(PRTE_JOB_NSPACE(jdata), "help-prte-rmaps-base.txt", "redefining-policy", true,
-                                   "mapping", info->value.data.string,
-                                   prte_rmaps_base_print_mapping(appmap));
+                    prte_show_help_job(jdata, "help-prte-rmaps-base.txt", "redefining-policy", true,
+                                       "mapping", info->value.data.string,
+                                       prte_rmaps_base_print_mapping(appmap));
                     return PRTE_ERR_BAD_PARAM;
                 }
                 ck = PMIx_Argv_split(info->value.data.string, ':');
@@ -1128,8 +1183,23 @@ int prte_pmix_xfer_app(prte_job_t *jdata, pmix_app_t *papp)
                     for (n=2; NULL != ck[n]; n++) {
                         p = strchr(ck[n], '=');
                         if (NULL != p && 0 == strncmp(ck[n], "pe", 2)) {
+                            char *end;
+                            long lval;
+                            /* the same checks as PE= on a mapping policy:
+                             * the attribute is a uint16, so a bare strtol
+                             * stored "-1" as 65535, dropped 65536 as 0 and
+                             * took text for no value at all */
                             ++p;
-                            pes = strtol(p, NULL, 10);
+                            errno = 0;
+                            lval = strtol(p, &end, 10);
+                            if (end == p || '\0' != *end || 0 != errno ||
+                                0 >= lval || UINT16_MAX < lval) {
+                                prte_show_help_job(jdata, "help-prte-rmaps-base.txt",
+                                                   "invalid-value", true, "mapping policy", "pe", ck[n]);
+                                PMIx_Argv_free(ck);
+                                return PRTE_ERR_BAD_PARAM;
+                            }
+                            pes = (uint16_t) lval;
                             break;
                         }
                     }
@@ -1145,8 +1215,8 @@ int prte_pmix_xfer_app(prte_job_t *jdata, pmix_app_t *papp)
                 /* see prte_pmix_xfer_job_info(): the mapping policy is the
                  * choice of mapper, so naming a component is not something
                  * PRRTE can act on - per app any more than per job */
-                prte_show_help(PRTE_JOB_NSPACE(jdata), "help-prte-rmaps-base.txt", "mapper-not-supported", true,
-                               (NULL == info->value.data.string) ? "NULL"
+                prte_show_help_job(jdata, "help-prte-rmaps-base.txt", "mapper-not-supported", true,
+                                   (NULL == info->value.data.string) ? "NULL"
                                                                  : info->value.data.string);
                 return PRTE_ERR_NOT_SUPPORTED;
 
@@ -1158,9 +1228,9 @@ int prte_pmix_xfer_app(prte_job_t *jdata, pmix_app_t *papp)
                 if (prte_get_attribute(&app->attributes, PRTE_APP_MAPBY,
                                        (void **) &u16ptr, PMIX_UINT16) &&
                     PRTE_MAPPING_POLICY_IS_SET(appmap)) {
-                    prte_show_help(PRTE_JOB_NSPACE(jdata), "help-prte-rmaps-base.txt", "redefining-policy", true,
-                                   "mapping", info->value.data.string,
-                                   prte_rmaps_base_print_mapping(appmap));
+                    prte_show_help_job(jdata, "help-prte-rmaps-base.txt", "redefining-policy", true,
+                                       "mapping", info->value.data.string,
+                                       prte_rmaps_base_print_mapping(appmap));
                     return PRTE_ERR_BAD_PARAM;
                 }
                 rc = prte_rmaps_base_set_app_mapping_policy(app, info->value.data.string);
@@ -1178,6 +1248,13 @@ int prte_pmix_xfer_app(prte_job_t *jdata, pmix_app_t *papp)
                 /***   BIND-TO (per-app)   ***/
             } else if (PMIX_CHECK_KEY(info, PMIX_BINDTO)) {
                 rc = prte_rmaps_base_set_app_binding_policy(app, info->value.data.string);
+                if (PRTE_SUCCESS != rc) {
+                    return rc;
+                }
+
+                /***   MEMBIND (per-app)   ***/
+            } else if (PMIX_CHECK_KEY(info, PMIX_MEMBIND)) {
+                rc = xfer_membind(jdata, info, &app->attributes, PRTE_APP_MEMBIND);
                 if (PRTE_SUCCESS != rc) {
                     return rc;
                 }
@@ -1253,13 +1330,71 @@ int prte_pmix_xfer_app(prte_job_t *jdata, pmix_app_t *papp)
             } else {
                 /* unrecognized key */
                 if (9 < pmix_output_get_verbosity(prte_pmix_server_globals.output)) {
-                    prte_show_help(PRTE_JOB_NSPACE(jdata), "help-prted.txt", "bad-key", true, "spawn", "application",
-                                   info->key);
+                    prte_show_help_job(jdata, "help-prted.txt", "bad-key", true, "spawn",
+                                       "application", info->key);
                 }
             }
         }
     }
     return PRTE_SUCCESS;
+}
+
+/* did the request name the job's parent itself? */
+static bool parent_named(const pmix_info_t *info, size_t ninfo)
+{
+    size_t n;
+
+    for (n = 0; n < ninfo; n++) {
+        if (PMIX_CHECK_KEY(&info[n], PMIX_PARENT_ID)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* The settings that say what a failure does to a job: whether it survives
+ * the loss of a process (recoverable), runs on regardless (continuous), and
+ * is told of errors (notify-errors).
+ *
+ * A spawned job takes these from its parent job when the spawn did not set
+ * them, ahead of the site defaults. PMIx connects a spawned job to its parent
+ * process and asks that the two be treated as one application, and these
+ * settings are how that application asked failures to be handled: a parent
+ * started with "--with-ft ulfm" is recoverable, and a child that is not would
+ * be terminated by its first failure - and, being connected, take the parent
+ * with it. Only a job that has a parent process inherits - see
+ * prte_pmix_server_spawn_parent().
+ *
+ * The three are taken as one choice. A spawn that set any of them has chosen
+ * its own error handling, and gets the site defaults for the rest rather than
+ * the parent's: mixing the two could make a combination neither asked for,
+ * such as notify-errors without recoverable or continuous, which is refused. */
+static void inherit_error_handling(prte_job_t *jdata)
+{
+    static const prte_attribute_key_t keys[] = {PRTE_JOB_RECOVERABLE, PRTE_JOB_CONTINUOUS,
+                                                PRTE_JOB_NOTIFY_ERRORS};
+    const size_t nkeys = sizeof(keys) / sizeof(keys[0]);
+    prte_job_t *parent;
+    prte_attr_state_t value;
+    size_t n;
+
+    for (n = 0; n < nkeys; n++) {
+        if (PRTE_ATTR_NOT_SET != prte_get_bool_attribute(&jdata->attributes, keys[n])) {
+            /* the spawn chose */
+            return;
+        }
+    }
+    parent = prte_pmix_server_spawn_parent(jdata, &jdata->originator);
+    if (NULL == parent) {
+        return;
+    }
+    for (n = 0; n < nkeys; n++) {
+        value = prte_get_bool_attribute(&parent->attributes, keys[n]);
+        if (PRTE_ATTR_NOT_SET != value) {
+            prte_set_bool_attribute(&jdata->attributes, keys[n], PRTE_ATTR_GLOBAL,
+                                    PRTE_ATTR_TRUE == value);
+        }
+    }
 }
 
 static void interim(int sd, short args, void *cbdata)
@@ -1307,12 +1442,12 @@ static void interim(int sd, short args, void *cbdata)
     if (NULL == jdata->schizo) {
         /* the requestor named a personality no component claims. Every later
          * use of jdata->schizo (starting with set_default_rto just below) is
-         * an unchecked dereference, so reject the request here - a bad
-         * personality string in a spawn request must not take down the DVM */
+         * an unchecked dereference, so reject the request here rather than
+         * dereference a NULL module later */
         char *prsn = (NULL == jdata->personality)
                      ? NULL : PMIx_Argv_join(jdata->personality, ',');
-        prte_show_help(PRTE_JOB_NSPACE(jdata), "help-schizo-base.txt", "no-proxy", true, prte_tool_basename,
-                       (NULL == prsn) ? "NULL" : prsn);
+        prte_show_help_job(jdata, "help-schizo-base.txt", "no-proxy", true, prte_tool_basename,
+                           (NULL == prsn) ? "NULL" : prsn);
         if (NULL != prsn) {
             free(prsn);
         }
@@ -1328,19 +1463,6 @@ static void interim(int sd, short args, void *cbdata)
         }
     }
 
-    /* initiate the default runtime options - had to delay this until
-     * after we parsed the apps as some runtime options are for
-     * the apps themselves */
-    memset(&options, 0, sizeof(prte_rmaps_options_t));
-    options.stream = prte_rmaps_base_framework.framework_output;
-    options.verbosity = 5;  // usual value for base-level functions
-    schizo = (prte_schizo_base_module_t*)jdata->schizo;
-    rc = schizo->set_default_rto(jdata, &options);
-    if (PRTE_SUCCESS != rc) {
-        PRTE_ERROR_LOG(rc);
-        goto complete;
-    }
-
     /* transfer the job info across */
     rc = prte_pmix_xfer_job_info(jdata, cd->info, cd->ninfo);
     if (PRTE_SUCCESS != rc) {
@@ -1351,8 +1473,8 @@ static void interim(int sd, short args, void *cbdata)
      * allocation, its connection - so the requester has to be one that may
      * act for the parent's job */
     if (!prte_pmix_server_parent_permitted(requestor, cd->info, cd->ninfo, &jdata->originator)) {
-        prte_show_help(PRTE_JOB_NSPACE(jdata), "help-prte-runtime.txt", "spawn-parent-refused",
-                       true, PRTE_NAME_PRINT(requestor), PRTE_NAME_PRINT(&jdata->originator));
+        prte_show_help_job(jdata, "help-prte-runtime.txt", "spawn-parent-refused",
+                           true, PRTE_NAME_PRINT(requestor), PRTE_NAME_PRINT(&jdata->originator));
         rc = PRTE_ERR_PERM;
         goto complete;
     }
@@ -1365,6 +1487,43 @@ static void interim(int sd, short args, void *cbdata)
                 PRTE_FLAG_SET(app, PRTE_APP_FLAG_TOOL);
             }
         }
+    }
+
+    /* A tool asked for this job for itself, and a tool is no parent: it is
+     * not a member of a job and has no procs to be spawned by. Its name
+     * does not settle that - a tool started by one of a job's processes
+     * takes that process's identity from its environment, which is how a
+     * prun in a job script stays inside its job's allocation - so the
+     * requester's job cannot be the test. The job is therefore not linked
+     * into its requester's spawn tree, not connected to it, and not told it
+     * has a PMIX_PARENT_ID, unless the tool named a parent with
+     * PMIX_PARENT_ID, as prterun's proxy does. Without this, a prun in a
+     * job script waited for its own job to end before returning, and a
+     * step that failed took the whole script down by fate sharing. Its
+     * session, user and output still follow the requester. */
+    if (PRTE_ATTR_IS_TRUE(&jdata->attributes, PRTE_JOB_DVM_JOB) &&
+        !parent_named(cd->info, cd->ninfo)) {
+        prte_set_bool_attribute(&jdata->attributes, PRTE_JOB_NO_PARENT_PROC,
+                                PRTE_ATTR_GLOBAL, true);
+    }
+
+    /* A job spawned by an application process belongs to that process's
+     * application, so it takes the parent job's error handling for anything
+     * the spawn did not say - see inherit_error_handling() */
+    inherit_error_handling(jdata);
+
+    /* fill in the runtime options nobody has expressed a view on. This
+     * comes after the apps, as some runtime options are for the apps
+     * themselves, and after the job info and the parent, since it fills in
+     * only what neither the spawn nor the parent settled */
+    memset(&options, 0, sizeof(prte_rmaps_options_t));
+    options.stream = prte_rmaps_base_framework.framework_output;
+    options.verbosity = 5;  // usual value for base-level functions
+    schizo = (prte_schizo_base_module_t*)jdata->schizo;
+    rc = schizo->set_default_rto(jdata, &options);
+    if (PRTE_SUCCESS != rc) {
+        PRTE_ERROR_LOG(rc);
+        goto complete;
     }
 
     /* indicate the requestor so bookmarks can be correctly set */
@@ -1452,6 +1611,109 @@ pmix_status_t pmix_server_spawn_fn(const pmix_proc_t *proc, const pmix_info_t jo
     return PMIX_SUCCESS;
 }
 
+/*
+ * Is this a connect endpoint entry we can act on, and whom does it name?
+ *
+ * A PMIx_Connect carries two kinds of entry in its fence blob, and both
+ * end up as an argument to PMIx_server_register_nspace() on every daemon
+ * that hosts a participant:
+ *
+ *   PMIX_PROC_INFO_ARRAY - a data array of info, the first naming the
+ *                          process (PMIX_PROCID) whose posted data follows
+ *   PMIX_JOB_INFO_ARRAY  - the same, the first naming a namespace
+ *                          (PMIX_NSPACE) whose job-level data follows
+ *
+ * Neither shape was checked. The array was cast and its first element
+ * dereferenced as whatever type was expected, which is only valid for a
+ * data array of info, with at least one element, whose first element has
+ * that type. And an entry naming a namespace outside the connect was
+ * registered against that namespace all the same.
+ *
+ * Entries under those keys are not all built by the PMIx server: what a
+ * client passes as connect directives reaches us too, under whatever key
+ * the client chose. So an entry is accepted only when it is the right
+ * shape and names a participant of this connect - a process that is one
+ * of them (or of a namespace given whole, by wildcard rank), or a
+ * namespace one of them belongs to. The participant list is the one the
+ * fence was run over, so every daemon applies the same test to the same
+ * blob and comes to the same answer.
+ *
+ * Returns true and fills exactly one of "proc"/"nspace" when the entry is
+ * usable. "proc" and "nspace" point into the entry, which keeps ownership.
+ */
+static bool connect_endpt_check(const pmix_info_t *entry,
+                                const pmix_proc_t *procs, size_t nprocs,
+                                const pmix_proc_t **proc, const char **nspace)
+{
+    const pmix_data_array_t *darray;
+    const pmix_info_t *first;
+    const pmix_proc_t *p = NULL;
+    const char *ns = NULL;
+    bool isproc;
+    size_t n;
+
+    *proc = NULL;
+    *nspace = NULL;
+
+    if (PMIX_CHECK_KEY(entry, PMIX_PROC_INFO_ARRAY)) {
+        isproc = true;
+    } else if (PMIX_CHECK_KEY(entry, PMIX_JOB_INFO_ARRAY)) {
+        isproc = false;
+    } else {
+        return false;
+    }
+
+    if (PMIX_DATA_ARRAY != entry->value.type) {
+        return false;
+    }
+    darray = entry->value.data.darray;
+    if (NULL == darray || PMIX_INFO != darray->type ||
+        0 == darray->size || NULL == darray->array) {
+        return false;
+    }
+    first = (const pmix_info_t *) darray->array;
+
+    if (isproc) {
+        if (!PMIX_CHECK_KEY(first, PMIX_PROCID) ||
+            PMIX_PROC != first->value.type ||
+            NULL == first->value.data.proc) {
+            return false;
+        }
+        p = first->value.data.proc;
+        /* a real process: an unset namespace or a wildcard rank would
+         * otherwise match whatever it is compared with */
+        if (PMIX_NSPACE_INVALID(p->nspace) || !PMIX_RANK_IS_VALID(p->rank)) {
+            return false;
+        }
+        ns = p->nspace;
+    } else {
+        if (!PMIX_CHECK_KEY(first, PMIX_NSPACE) ||
+            PMIX_PROC_NSPACE != first->value.type ||
+            NULL == first->value.data.nspace) {
+            return false;
+        }
+        ns = *first->value.data.nspace;
+        if (PMIX_NSPACE_INVALID(ns)) {
+            return false;
+        }
+    }
+
+    for (n = 0; n < nprocs; n++) {
+        if (!PMIX_CHECK_NSPACE_STRICT(procs[n].nspace, ns)) {
+            continue;
+        }
+        if (!isproc) {
+            *nspace = ns;
+            return true;
+        }
+        if (PMIX_RANK_WILDCARD == procs[n].rank || procs[n].rank == p->rank) {
+            *proc = p;
+            return true;
+        }
+    }
+    return false;
+}
+
 // modex callback func for connect
 static void connect_release(pmix_status_t status,
                             const char *data, size_t sz,
@@ -1461,9 +1723,9 @@ static void connect_release(pmix_status_t status,
     prte_pmix_server_req_t *md = (prte_pmix_server_req_t*)cbdata;
     pmix_byte_object_t bo;
     pmix_data_buffer_t pbkt;
-    pmix_info_t *info = NULL, infostat;
-    pmix_proc_t *procID;
-    pmix_nspace_t *nspace;
+    pmix_info_t infostat;
+    const pmix_proc_t *procID;
+    const char *nspace;
     pmix_status_t rc;
     int32_t cnt;
 
@@ -1495,25 +1757,39 @@ static void connect_release(pmix_status_t status,
         rc = PMIx_Data_unpack(NULL, &pbkt, &infostat, &cnt, PMIX_INFO);
         while (PMIX_SUCCESS == rc) {
             // only interested in the endpt data
-            if (PMIX_CHECK_KEY(&infostat, PMIX_PROC_INFO_ARRAY)) {
-                // contains an array of info
-                info = (pmix_info_t*)infostat.value.data.darray->array;
-                // procID is in first place
-                procID = info[0].value.data.proc;
-                // register this data
-                rc = PMIx_server_register_nspace(procID->nspace, -1, &infostat, 1, NULL, NULL);
-                if (PMIX_SUCCESS != rc && PMIX_OPERATION_SUCCEEDED != rc) {
-                    PMIX_ERROR_LOG(rc);
-                }
-            } else if (PMIX_CHECK_KEY(&infostat, PMIX_JOB_INFO_ARRAY)) {
-                // contains an array of job-level info
-                info = (pmix_info_t*)infostat.value.data.darray->array;
-                // nspace is in first place
-                nspace = info[0].value.data.nspace;
-                // register this data
-                rc = PMIx_server_register_nspace(*nspace, -1, &infostat, 1, NULL, NULL);
-                if (PMIX_SUCCESS != rc && PMIX_OPERATION_SUCCEEDED != rc) {
-                    PMIX_ERROR_LOG(rc);
+            if (PMIX_CHECK_KEY(&infostat, PMIX_PROC_INFO_ARRAY) ||
+                PMIX_CHECK_KEY(&infostat, PMIX_JOB_INFO_ARRAY)) {
+                /* The daemon that contributed this entry screened it (see
+                 * pmix_server_connect_fn), but this blob is every daemon's
+                 * contribution, so check it again before dereferencing it.
+                 * An entry that fails is dropped - the rest of the exchange is
+                 * still good, and the connect itself has completed. */
+                if (!connect_endpt_check(&infostat, md->procs, md->nprocs,
+                                         &procID, &nspace)) {
+                    pmix_output_verbose(2, prte_pmix_server_globals.output,
+                                        "%s connect: dropping a malformed or "
+                                        "non-participant endpoint entry",
+                                        PRTE_NAME_PRINT(PRTE_PROC_MY_NAME));
+                } else {
+                    // register this data as an update to the namespace
+#if PRTE_PMIX_NSPACE_UPDATE
+                    // reginfo[0] is a shallow copy of infostat - the
+                    // call is blocking, and infostat is destructed below
+                    pmix_info_t reginfo[2];
+                    bool update = true;
+                    reginfo[0] = infostat;
+                    PMIX_INFO_LOAD(&reginfo[1], PMIX_NSPACE_UPDATE, &update, PMIX_BOOL);
+                    // a negative count: the update moves no process, so
+                    // this node's count of the job's procs is left as it is
+                    rc = PMIx_server_register_nspace((NULL != procID) ? procID->nspace : nspace,
+                                                     -1, reginfo, 2, NULL, NULL);
+#else
+                    rc = PMIx_server_register_nspace((NULL != procID) ? procID->nspace : nspace,
+                                                     -1, &infostat, 1, NULL, NULL);
+#endif
+                    if (PMIX_SUCCESS != rc && PMIX_OPERATION_SUCCEEDED != rc) {
+                        PMIX_ERROR_LOG(rc);
+                    }
                 }
             }
             PMIX_INFO_DESTRUCT(&infostat);
@@ -1529,11 +1805,6 @@ static void connect_release(pmix_status_t status,
     }
 
 release:
-    /* the assemblage exists only if the collective that formed it succeeded */
-    if (PMIX_SUCCESS == status) {
-        prte_pmix_server_connection_report(md->procs, md->nprocs);
-    }
-
     /* now release the connect call */
     if (NULL != md->opcbfunc) {
         md->opcbfunc(rc, md->cbdata);
@@ -1578,6 +1849,23 @@ pmix_status_t pmix_server_connect_fn(const pmix_proc_t procs[], size_t nprocs,
     for (n=0; n < ninfo; n++) {
         if (PMIX_CHECK_KEY(&info[n], PMIX_PROC_INFO_ARRAY) ||
             PMIX_CHECK_KEY(&info[n], PMIX_JOB_INFO_ARRAY)) {
+            /* Not every entry under these keys was built by the PMIx
+             * server: a client's own connect directives arrive in this same
+             * array. Whatever goes into the blob is registered on every
+             * daemon in the fence, so refuse the connect rather than
+             * forward an entry that is malformed or names a process or
+             * namespace outside it. A conforming client never sends one. */
+            const pmix_proc_t *eproc;
+            const char *ens;
+
+            if (!connect_endpt_check(&info[n], procs, nprocs, &eproc, &ens)) {
+                pmix_output_verbose(2, prte_pmix_server_globals.output,
+                                    "%s connect: refusing a malformed or "
+                                    "non-participant endpoint entry",
+                                    PRTE_NAME_PRINT(PRTE_PROC_MY_NAME));
+                PMIX_RELEASE(cd);
+                return PMIX_ERR_BAD_PARAM;
+            }
             rc = PMIx_Data_pack(NULL, &cd->msg, (pmix_info_t*)&info[n], 1, PMIX_INFO);
             if (PMIX_SUCCESS != rc) {
                 PMIX_RELEASE(cd);
@@ -1605,8 +1893,10 @@ pmix_status_t pmix_server_connect_fn(const pmix_proc_t procs[], size_t nprocs,
         return rc;
     }
 
+    /* the DVM master records the assemblage when this converges - once,
+     * however many daemons host its participants */
     rc = prte_grpcomm_fence(procs, nprocs, info, ninfo,
-                            bo.bytes, bo.size,
+                            bo.bytes, bo.size, PRTE_GRPCOMM_FENCE_FOR_CONNECT,
                             connect_release, cd);
     if (PRTE_SUCCESS != rc) {
         /* it refused before taking the blob, so it is still ours */
@@ -1629,15 +1919,6 @@ static void mdxcbfunc(pmix_status_t status,
     PRTE_HIDE_UNUSED_PARAMS(data, ndata, relcbfunc, relcbdata);
 
     PMIX_ACQUIRE_OBJECT(cd);
-    /* these procs have left the assemblage in the sanctioned way, so the
-     * promise made when they connected is discharged */
-    if (PMIX_SUCCESS == status && NULL != cd->procs) {
-        prte_pmix_server_connection_report_drop(cd->procs, cd->nprocs);
-    }
-    if (NULL != cd->procs) {
-        PMIX_PROC_FREE(cd->procs, cd->nprocs);
-        cd->procs = NULL;
-    }
     /* ack the call */
     if (NULL != cd->cbfunc) {
         cd->cbfunc(status, cd->cbdata);
@@ -1650,35 +1931,29 @@ pmix_status_t pmix_server_disconnect_fn(const pmix_proc_t procs[], size_t nprocs
                                         pmix_op_cbfunc_t cbfunc, void *cbdata)
 {
     prte_pmix_server_op_caddy_t *cd;
-    pmix_status_t rc;
+    int rc;
 
     pmix_output_verbose(2, prte_pmix_server_globals.output, "%s disconnect called",
                         PRTE_NAME_PRINT(PRTE_PROC_MY_NAME));
 
-    /* Execute a fence across the participants, and - once it says they all
-     * arrived - tell the DVM master to forget the assemblage they formed.
-     * Leaving it this way is what discharges the connect's promise: a member
-     * that departs afterwards owes nobody an event.
+    /* Execute a fence across the participants.  The DVM master forgets the
+     * assemblage they formed when it converges - once, however many daemons
+     * host them.  Leaving it this way is what discharges the connect's
+     * promise: a member that departs afterwards owes nobody an event.
      * Note that we do not need to thread-shift here as the fence function
      * will do it for us */
     cd = PMIX_NEW(prte_pmix_server_op_caddy_t);
     cd->cbfunc = cbfunc;
     cd->cbdata = cbdata;
-    if (NULL != procs && 0 < nprocs) {
-        cd->nprocs = nprocs;
-        PMIX_PROC_CREATE(cd->procs, cd->nprocs);
-        memcpy(cd->procs, procs, nprocs * sizeof(pmix_proc_t));
-    }
 
-    rc = pmix_server_fencenb_fn(procs, nprocs, info, ninfo, NULL, 0, mdxcbfunc, cd);
-    if (PMIX_SUCCESS != rc) {
-        PMIX_ERROR_LOG(rc);
-        if (NULL != cd->procs) {
-            PMIX_PROC_FREE(cd->procs, cd->nprocs);
-            cd->procs = NULL;
-        }
+    rc = prte_grpcomm_fence(procs, nprocs, info, ninfo, NULL, 0,
+                            PRTE_GRPCOMM_FENCE_FOR_DISCONNECT, mdxcbfunc, cd);
+    if (PRTE_SUCCESS != rc) {
+        PRTE_ERROR_LOG(rc);
         PMIX_RELEASE(cd);
+        /* grpcomm answers in PRTE codes, our caller reads PMIx ones */
+        return prte_pmix_convert_rc(rc);
     }
 
-    return rc;
+    return PMIX_SUCCESS;
 }

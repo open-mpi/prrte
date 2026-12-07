@@ -1,6 +1,7 @@
 /*
  * Copyright (c) 2026      Nanook Consulting  All rights reserved.
  * Copyright (c) 2026      Sandia National Laboratories  All rights reserved.
+ * Copyright (c) 2026      Barcelona Supercomputing Center (BSC-CNS).
  * $COPYRIGHT$
  *
  * Additional copyrights may follow
@@ -44,6 +45,17 @@
  *      fence fault handler's choice -- re-converge a fence that merely
  *      lost a message path, end one that lost a participant -- are pinned
  *      down away from a live DVM, with the release broadcast stubbed.
+ *
+ *   7. A survivable job's fence stops waiting for a subtree whose processes
+ *      have all departed, and only then: that decision reads the departed
+ *      set, the job map and which subtrees have reported, all stood up here
+ *      over a routing tree computed by hand.
+ *
+ *   6. Which group IDs a construct may not take.  The controller refuses
+ *      one that names a job, or a group it formed and has not seen
+ *      destructed while any of its jobs runs; a group whose jobs have all
+ *      ended frees its ID.  That reads only the job table and the
+ *      controller's own record of its groups, both stood up here.
  */
 
 #include "prte_config.h"
@@ -190,6 +202,7 @@ static int test_classes(void)
      * UNKNOWN has to be distinct from "barrier", or the first contribution
      * to arrive would find its operation already decided for it */
     CHECK("fence trk op UNKNOWN", PRTE_GRPCOMM_FENCE_OP_UNKNOWN == fc->op);
+    CHECK("fence trk purpose UNKNOWN", PRTE_GRPCOMM_FENCE_FOR_UNKNOWN == fc->purpose);
     CHECK("fence trk dmns NULL", NULL == fc->dmns);
     CHECK("fence trk ndmns 0", 0 == fc->ndmns);
     CHECK("fence trk nexpected 0", 0 == fc->nexpected);
@@ -258,6 +271,379 @@ static int test_classes(void)
  * daemon may complete on the survivors, so it is worth pinning down away from
  * a live DVM.  It reads only the failed-daemon set and the job data, both of
  * which can be stood up by hand here. */
+/* add a job of this namespace and state to the table */
+static prte_job_t *add_job(const char *nspace, prte_job_state_t state)
+{
+    prte_job_t *jdata = PMIX_NEW(prte_job_t);
+
+    PMIX_LOAD_NSPACE(jdata->nspace, nspace);
+    jdata->state = state;
+    prte_set_job_data_object(jdata);
+    return jdata;
+}
+
+static int test_group_id_taken(void)
+{
+    int failures = 0;
+    prte_job_t *running, *ended;
+    pmix_proc_t members[2];
+    char longid[PMIX_MAX_NSLEN + 8];
+
+    if (NULL == prte_job_data) {
+        prte_job_data = PMIX_NEW(pmix_pointer_array_t);
+        pmix_pointer_array_init(prte_job_data, 8, INT_MAX, 8);
+    }
+
+    running = add_job("gid-running", PRTE_JOB_STATE_RUNNING);
+    ended = add_job("gid-ended", PRTE_JOB_STATE_TERMINATED);
+
+    CHECK("group ID: a new ID is free", !prte_grpcomm_group_id_taken("gid-fresh"));
+    CHECK("group ID: no ID at all is free", !prte_grpcomm_group_id_taken(NULL));
+    CHECK("group ID: a running job's namespace is taken",
+          prte_grpcomm_group_id_taken("gid-running"));
+    CHECK("group ID: ...and an ended job's still in the table",
+          prte_grpcomm_group_id_taken("gid-ended"));
+
+    /* the lookup compares PMIX_MAX_NSLEN characters: an ID that long plus
+     * more is no job's, whatever its first characters */
+    memset(longid, 'x', sizeof(longid) - 1);
+    longid[sizeof(longid) - 1] = '\0';
+    memcpy(longid, "gid-running", strlen("gid-running"));
+    CHECK("group ID: one longer than any namespace is no job's",
+          !prte_grpcomm_group_id_taken(longid));
+
+    /* a group with a member whose job runs holds its ID until destructed */
+    PMIX_LOAD_PROCID(&members[0], "gid-ended", 0);
+    PMIX_LOAD_PROCID(&members[1], "gid-running", PMIX_RANK_WILDCARD);
+    prte_grpcomm_group_formed("gid-live", members, 2);
+    CHECK("group ID: a formed group with a running member is taken",
+          prte_grpcomm_group_id_taken("gid-live"));
+    prte_grpcomm_group_ended("gid-live");
+    CHECK("group ID: ...and free once destructed",
+          !prte_grpcomm_group_id_taken("gid-live"));
+
+    /* one whose jobs have all ended - or gone from the table - does not */
+    PMIX_LOAD_PROCID(&members[0], "gid-ended", 0);
+    PMIX_LOAD_PROCID(&members[1], "gid-gone", 1);
+    prte_grpcomm_group_formed("gid-stale", members, 2);
+    CHECK("group ID: a group whose jobs have all ended is free",
+          !prte_grpcomm_group_id_taken("gid-stale"));
+    prte_grpcomm_group_formed("gid-empty", NULL, 0);
+    CHECK("group ID: a group of no members is free",
+          !prte_grpcomm_group_id_taken("gid-empty"));
+
+    /* forming another lets go of those, and of an earlier one of its ID */
+    PMIX_LOAD_PROCID(&members[0], "gid-running", 0);
+    prte_grpcomm_group_formed("gid-again", members, 1);
+    prte_grpcomm_group_formed("gid-again", members, 1);
+    CHECK("group ID: a group formed again is held once, ended groups let go",
+          1 == pmix_list_get_size(&prte_grpcomm_globals.live_groups));
+
+    /* a job that ends frees its group's ID */
+    running->state = PRTE_JOB_STATE_TERMINATED;
+    CHECK("group ID: ...and its ID is free once its job ends",
+          !prte_grpcomm_group_id_taken("gid-again"));
+
+    PMIX_LIST_DESTRUCT(&prte_grpcomm_globals.live_groups);
+    PMIX_CONSTRUCT(&prte_grpcomm_globals.live_groups, pmix_list_t);
+    pmix_pointer_array_set_item(prte_job_data, running->index, NULL);
+    pmix_pointer_array_set_item(prte_job_data, ended->index, NULL);
+    PMIX_RELEASE(running);
+    PMIX_RELEASE(ended);
+    return failures;
+}
+
+/*
+ * Two contributions of one group ID must name the same members - one job's
+ * group and another's that happen to share an ID are two groups, not one
+ * (prte_grpcomm_same_members()) - and a destruct must name the members of
+ * the group it ends (prte_grpcomm_group_members_differ()).
+ */
+static int test_group_members(void)
+{
+    int failures = 0;
+    prte_job_t *ja, *jb;
+    pmix_proc_t a[4], b[4];
+
+    if (NULL == prte_job_data) {
+        prte_job_data = PMIX_NEW(pmix_pointer_array_t);
+        pmix_pointer_array_init(prte_job_data, 8, INT_MAX, 8);
+    }
+    ja = add_job("sm-a", PRTE_JOB_STATE_RUNNING);
+    ja->num_procs = 3;
+    jb = add_job("sm-b", PRTE_JOB_STATE_RUNNING);
+    jb->num_procs = 2;
+
+    PMIX_LOAD_PROCID(&a[0], "sm-a", 0);
+    PMIX_LOAD_PROCID(&a[1], "sm-a", 1);
+    PMIX_LOAD_PROCID(&a[2], "sm-a", 2);
+    CHECK("members: the same array matches", prte_grpcomm_same_members(a, 3, a, 3));
+    PMIX_LOAD_PROCID(&b[0], "sm-a", 2);
+    PMIX_LOAD_PROCID(&b[1], "sm-a", 0);
+    PMIX_LOAD_PROCID(&b[2], "sm-a", 1);
+    PMIX_LOAD_PROCID(&b[3], "sm-a", 0);
+    CHECK("members: order and repeats do not matter", prte_grpcomm_same_members(a, 3, b, 4));
+    CHECK("members: a subset does not match", !prte_grpcomm_same_members(a, 3, b, 2));
+    CHECK("members: nobody matches nobody only", !prte_grpcomm_same_members(a, 3, NULL, 0));
+
+    /* a wildcard is the whole job - every rank listed, and only that */
+    PMIX_LOAD_PROCID(&b[0], "sm-a", PMIX_RANK_WILDCARD);
+    CHECK("members: a job's wildcard matches all its ranks",
+          prte_grpcomm_same_members(a, 3, b, 1));
+    CHECK("members: ...and they the wildcard", prte_grpcomm_same_members(b, 1, a, 3));
+    CHECK("members: ...but not some of them", !prte_grpcomm_same_members(a, 2, b, 1));
+
+    /* another job's procs are other members, whatever the ID */
+    PMIX_LOAD_PROCID(&b[0], "sm-b", 0);
+    PMIX_LOAD_PROCID(&b[1], "sm-b", 1);
+    CHECK("members: another job's procs do not match", !prte_grpcomm_same_members(a, 2, b, 2));
+    PMIX_LOAD_PROCID(&b[2], "sm-a", PMIX_RANK_WILDCARD);
+    PMIX_LOAD_PROCID(&a[3], "sm-b", PMIX_RANK_WILDCARD);
+    CHECK("members: two jobs, each named either way, match",
+          prte_grpcomm_same_members(a, 4, b, 3));
+    CHECK("members: ...not when one names only one of them",
+          !prte_grpcomm_same_members(a, 3, b, 3));
+
+    /* a job we do not know: a wildcard is only itself */
+    PMIX_LOAD_PROCID(&a[0], "sm-unknown", PMIX_RANK_WILDCARD);
+    PMIX_LOAD_PROCID(&b[0], "sm-unknown", 0);
+    CHECK("members: an unknown job's wildcard matches its wildcard",
+          prte_grpcomm_same_members(a, 1, a, 1));
+    CHECK("members: ...but not a list it cannot check", !prte_grpcomm_same_members(a, 1, b, 1));
+
+    /* a destruct must name the group's members */
+    PMIX_LOAD_PROCID(&a[0], "sm-a", PMIX_RANK_WILDCARD);
+    prte_grpcomm_group_formed("sm-group", a, 1);
+    PMIX_LOAD_PROCID(&b[0], "sm-a", 0);
+    PMIX_LOAD_PROCID(&b[1], "sm-a", 1);
+    PMIX_LOAD_PROCID(&b[2], "sm-a", 2);
+    CHECK("members: a destruct naming the group's members may end it",
+          !prte_grpcomm_group_members_differ("sm-group", b, 3));
+    PMIX_LOAD_PROCID(&b[0], "sm-b", 0);
+    CHECK("members: one naming other procs may not",
+          prte_grpcomm_group_members_differ("sm-group", b, 1));
+    CHECK("members: ...nor one naming some of them",
+          prte_grpcomm_group_members_differ("sm-group", &b[1], 2));
+    CHECK("members: a group the controller does not hold is not checked here",
+          !prte_grpcomm_group_members_differ("sm-nogroup", b, 1));
+
+    PMIX_LIST_DESTRUCT(&prte_grpcomm_globals.live_groups);
+    PMIX_CONSTRUCT(&prte_grpcomm_globals.live_groups, pmix_list_t);
+    pmix_pointer_array_set_item(prte_job_data, ja->index, NULL);
+    pmix_pointer_array_set_item(prte_job_data, jb->index, NULL);
+    PMIX_RELEASE(ja);
+    PMIX_RELEASE(jb);
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_group_members\n");
+    }
+    return failures;
+}
+
+/*
+ * Who took part: each daemon packs its PMIx server's PMIX_LOCAL_PARTICIPANTS
+ * into a blob with its own rank, and the controller reads every blob to name
+ * the members that were alive and never called - expanding a namespace given
+ * as PMIX_RANK_LOCAL_PEERS to that job's procs on the daemon that sent it.
+ */
+static int add_blob(pmix_data_buffer_t *blobs, pmix_rank_t vpid, const pmix_proc_t *procs,
+                    size_t nprocs)
+{
+    pmix_info_t info[2];
+    pmix_data_array_t darray;
+    pmix_byte_object_t bo;
+    pmix_rank_t me = PRTE_PROC_MY_NAME->rank;
+    pmix_status_t st = PMIX_ERR_TIMEOUT;
+    bool known = false;
+    pmix_status_t rc;
+
+    /* only a server that ran out of time sends a partial list */
+    darray.type = PMIX_PROC;
+    darray.array = (void *) procs;
+    darray.size = nprocs;
+    PMIX_INFO_LOAD(&info[0], PMIX_LOCAL_PARTICIPANTS, &darray, PMIX_DATA_ARRAY);
+    PMIX_INFO_LOAD(&info[1], PMIX_LOCAL_COLLECTIVE_STATUS, &st, PMIX_STATUS);
+    PRTE_PROC_MY_NAME->rank = vpid;
+    rc = prte_grpcomm_participant_blob(info, 2, false, &bo, &known);
+    PRTE_PROC_MY_NAME->rank = me;
+    PMIX_INFO_DESTRUCT(&info[0]);
+    PMIX_INFO_DESTRUCT(&info[1]);
+    if (PMIX_SUCCESS != rc || !known || NULL == bo.bytes) {
+        return 1;
+    }
+    rc = PMIx_Data_pack(NULL, blobs, &bo, 1, PMIX_BYTE_OBJECT);
+    PMIX_BYTE_OBJECT_DESTRUCT(&bo);
+    return (PMIX_SUCCESS == rc) ? 0 : 1;
+}
+
+static int test_group_participants(void)
+{
+    int failures = 0;
+    prte_job_t *jdata;
+    prte_proc_t *proc, *dmn[2];
+    prte_node_t *node[2];
+    pmix_proc_t wild, peers, two, three, *np = NULL;
+    pmix_proc_t list[2];
+    pmix_data_buffer_t *blobs;
+    pmix_byte_object_t bo;
+    bool known = true;
+    size_t nnp = 0;
+    pmix_status_t rc;
+    char *s;
+    int r;
+
+    PMIX_CONSTRUCT(&prte_rml_base.failed_dmns, pmix_bitmap_t);
+    pmix_bitmap_init(&prte_rml_base.failed_dmns, 8);
+    if (NULL == prte_job_data) {
+        prte_job_data = PMIX_NEW(pmix_pointer_array_t);
+        pmix_pointer_array_init(prte_job_data, 8, INT_MAX, 8);
+    }
+    /* four procs: 0 and 1 on daemon 1's node, 2 and 3 on daemon 2's */
+    jdata = PMIX_NEW(prte_job_t);
+    PMIX_LOAD_NSPACE(jdata->nspace, "np-a");
+    prte_set_job_data_object(jdata);
+    for (r = 0; r < 2; r++) {
+        node[r] = PMIX_NEW(prte_node_t);
+        dmn[r] = PMIX_NEW(prte_proc_t);
+        PMIX_LOAD_PROCID(&dmn[r]->name, PRTE_PROC_MY_NAME->nspace, (pmix_rank_t) (r + 1));
+        node[r]->daemon = dmn[r];
+    }
+    for (r = 0; r < 4; r++) {
+        proc = PMIX_NEW(prte_proc_t);
+        PMIX_LOAD_PROCID(&proc->name, jdata->nspace, (pmix_rank_t) r);
+        proc->node = node[r / 2];
+        proc->state = PRTE_PROC_STATE_RUNNING;
+        pmix_pointer_array_set_item(jdata->procs, r, proc);
+    }
+    jdata->num_procs = 4;
+    PMIX_LOAD_PROCID(&wild, "np-a", PMIX_RANK_WILDCARD);
+    PMIX_LOAD_PROCID(&peers, "np-a", PMIX_RANK_LOCAL_PEERS);
+    PMIX_LOAD_PROCID(&two, "np-a", 2);
+    PMIX_LOAD_PROCID(&three, "np-a", 3);
+
+    /* a daemon that sent no blob had all its members take part */
+    PMIX_DATA_BUFFER_CREATE(blobs);
+    rc = prte_grpcomm_nonparticipants(&wild, 1, NULL, 0, blobs, 0, &np, &nnp);
+    CHECK("participants: with no daemon short of members, nobody is missing",
+          PMIX_SUCCESS == rc && 0 == nnp && NULL == np);
+    CHECK("participants: daemon 2's blob alone", 0 == add_blob(blobs, 2, &two, 1));
+    rc = prte_grpcomm_nonparticipants(&wild, 1, NULL, 0, blobs, 1, &np, &nnp);
+    CHECK("participants: only the daemon that sent a blob can be short - daemon 1's took part",
+          PMIX_SUCCESS == rc && 1 == nnp && NULL != np && PMIX_CHECK_PROCID(&np[0], &three));
+    free(np);
+    np = NULL;
+    PMIX_DATA_BUFFER_RELEASE(blobs);
+
+    /* daemon 1: both its procs, as PMIX_RANK_LOCAL_PEERS; daemon 2: rank 2 */
+    PMIX_DATA_BUFFER_CREATE(blobs);
+    CHECK("participants: daemon 1's blob", 0 == add_blob(blobs, 1, &peers, 1));
+    CHECK("participants: daemon 2's blob", 0 == add_blob(blobs, 2, &two, 1));
+    rc = prte_grpcomm_nonparticipants(&wild, 1, NULL, 0, blobs, 2, &np, &nnp);
+    CHECK("participants: of the whole job, only the proc nobody named did not take part",
+          PMIX_SUCCESS == rc && 1 == nnp && NULL != np && PMIX_CHECK_PROCID(&np[0], &three));
+    free(np);
+    np = NULL;
+
+    /* a member listed by rank, named by nobody */
+    list[0].rank = 0;
+    PMIX_LOAD_NSPACE(list[0].nspace, "np-a");
+    memcpy(&list[1], &three, sizeof(pmix_proc_t));
+    rc = prte_grpcomm_nonparticipants(list, 2, NULL, 0, blobs, 2, &np, &nnp);
+    CHECK("participants: a listed member named by nobody did not take part",
+          PMIX_SUCCESS == rc && 1 == nnp && PMIX_CHECK_PROCID(&np[0], &three));
+    free(np);
+    np = NULL;
+
+    /* ...unless it has since ended - only the living fail to take part */
+    proc = (prte_proc_t *) pmix_pointer_array_get_item(jdata->procs, 3);
+    proc->state = PRTE_PROC_STATE_TERMINATED;
+    rc = prte_grpcomm_nonparticipants(&wild, 1, NULL, 0, blobs, 2, &np, &nnp);
+    CHECK("participants: a member that ended is not one that did not take part",
+          PMIX_SUCCESS == rc && 0 == nnp && NULL == np);
+    proc->state = PRTE_PROC_STATE_RUNNING;
+
+    /* an added member is a member */
+    rc = prte_grpcomm_nonparticipants(&two, 1, &three, 1, blobs, 2, &np, &nnp);
+    CHECK("participants: an added member that did not take part is named",
+          PMIX_SUCCESS == rc && 1 == nnp && PMIX_CHECK_PROCID(&np[0], &three));
+    free(np);
+    np = NULL;
+
+    /* everyone */
+    CHECK("participants: daemon 2's second blob", 0 == add_blob(blobs, 2, &three, 1));
+    rc = prte_grpcomm_nonparticipants(&wild, 1, NULL, 0, blobs, 3, &np, &nnp);
+    CHECK("participants: when every member took part, nobody is named",
+          PMIX_SUCCESS == rc && 0 == nnp && NULL == np);
+    PMIX_DATA_BUFFER_RELEASE(blobs);
+
+    /* an operation handed up complete has nothing to say; one that ran out
+     * of time without a list is not known; a list of the wrong type is
+     * refused */
+    {
+        pmix_info_t dirs[2];
+        pmix_status_t st = PMIX_SUCCESS;
+
+        PMIX_INFO_LOAD(&dirs[0], PMIX_LOCAL_PARTICIPANTS, "np-a", PMIX_STRING);
+        PMIX_INFO_LOAD(&dirs[1], PMIX_LOCAL_COLLECTIVE_STATUS, &st, PMIX_STATUS);
+        rc = prte_grpcomm_participant_blob(dirs, 2, false, &bo, &known);
+        CHECK("participants: a complete operation carries no blob",
+              PMIX_SUCCESS == rc && known && NULL == bo.bytes);
+        st = PMIX_ERR_TIMEOUT;
+        PMIX_INFO_DESTRUCT(&dirs[1]);
+        PMIX_INFO_LOAD(&dirs[1], PMIX_LOCAL_COLLECTIVE_STATUS, &st, PMIX_STATUS);
+        rc = prte_grpcomm_participant_blob(&dirs[1], 1, false, &bo, &known);
+        CHECK("participants: one that ran out of time with no list is not known",
+              PMIX_SUCCESS == rc && !known);
+        rc = prte_grpcomm_participant_blob(dirs, 2, false, &bo, &known);
+        CHECK("participants: a list of the wrong type is refused",
+              PMIX_ERR_TYPE_MISMATCH == rc && !known);
+        PMIX_INFO_DESTRUCT(&dirs[0]);
+        PMIX_INFO_DESTRUCT(&dirs[1]);
+    }
+
+    /* a bootstrap leader's or a follower's call names its one proc whatever
+     * the status, and the blob reads back to it */
+    {
+        pmix_info_t dirs[2];
+        pmix_data_array_t one;
+        pmix_status_t st = PMIX_SUCCESS;
+        pmix_proc_t *got = NULL;
+        size_t ngot = 0;
+
+        one.type = PMIX_PROC;
+        one.array = &two;
+        one.size = 1;
+        PMIX_INFO_LOAD(&dirs[0], PMIX_LOCAL_PARTICIPANTS, &one, PMIX_DATA_ARRAY);
+        PMIX_INFO_LOAD(&dirs[1], PMIX_LOCAL_COLLECTIVE_STATUS, &st, PMIX_STATUS);
+        rc = prte_grpcomm_participant_blob(dirs, 2, true, &bo, &known);
+        CHECK("participants: a solo call carries its proc whatever the status",
+              PMIX_SUCCESS == rc && known && NULL != bo.bytes);
+        rc = prte_grpcomm_blob_procs(&bo, &got, &ngot);
+        CHECK("participants: ...which reads back from the blob",
+              PMIX_SUCCESS == rc && 1 == ngot && NULL != got && PMIX_CHECK_PROCID(&got[0], &two));
+        if (NULL != got) {
+            PMIX_PROC_FREE(got, ngot);
+        }
+        PMIX_BYTE_OBJECT_DESTRUCT(&bo);
+        PMIX_INFO_DESTRUCT(&dirs[0]);
+        PMIX_INFO_DESTRUCT(&dirs[1]);
+    }
+
+    /* the message names a bounded few */
+    list[0].rank = 0;
+    s = prte_grpcomm_procs_string(list, 2, 1);
+    CHECK("participants: a list too long for a message is cut short",
+          NULL != s && 0 == strcmp(s, "np-a:0 and 1 more"));
+    free(s);
+
+    pmix_pointer_array_set_item(prte_job_data, jdata->index, NULL);
+    PMIX_RELEASE(jdata);
+    PMIX_DESTRUCT(&prte_rml_base.failed_dmns);
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_group_participants\n");
+    }
+    return failures;
+}
+
 static int test_member_departed(void)
 {
     int failures = 0;
@@ -974,6 +1360,26 @@ static int test_fence_operation(void)
     CHECK("merge: an allgather against a barrier disagrees",
           !prte_grpcomm_fence_op_merge(coll, PRTE_GRPCOMM_FENCE_OP_ALLGATHER));
     PMIX_RELEASE(coll);
+
+    /* The purpose merges the same way.  It is what the DVM master acts on
+     * when the fence converges - a connect is recorded there and a disconnect
+     * dropped - so a connect and a plain fence over the same participants
+     * must not be allowed to run as one collective. */
+    coll = PMIX_NEW(prte_grpcomm_fence_t);
+    CHECK("purpose: an unknown tracker adopts",
+          prte_grpcomm_fence_purpose_merge(coll, PRTE_GRPCOMM_FENCE_FOR_CONNECT));
+    CHECK("purpose: and records it", PRTE_GRPCOMM_FENCE_FOR_CONNECT == coll->purpose);
+    CHECK("purpose: the same again agrees",
+          prte_grpcomm_fence_purpose_merge(coll, PRTE_GRPCOMM_FENCE_FOR_CONNECT));
+    CHECK("purpose: an unknown arrival cannot disagree",
+          prte_grpcomm_fence_purpose_merge(coll, PRTE_GRPCOMM_FENCE_FOR_UNKNOWN));
+    CHECK("purpose: a plain fence disagrees with a connect",
+          !prte_grpcomm_fence_purpose_merge(coll, PRTE_GRPCOMM_FENCE_FOR_FENCE));
+    CHECK("purpose: so does a disconnect",
+          !prte_grpcomm_fence_purpose_merge(coll, PRTE_GRPCOMM_FENCE_FOR_DISCONNECT));
+    CHECK("purpose: and a disagreement changes nothing",
+          PRTE_GRPCOMM_FENCE_FOR_CONNECT == coll->purpose);
+    PMIX_RELEASE(coll);
 #endif
 
     if (0 == failures) {
@@ -1636,7 +2042,8 @@ static int test_fence_release_failure(void)
 #if PRTE_TEST_GRPCOMM_INTERNALS
 /* A forward, packed the way pack_forward_msg() packs one. An op id of zero is
  * an originator's relay, which the controller numbers on receipt. */
-static pmix_data_buffer_t *xcast_forward(prte_grpcomm_topology_t topo, size_t op_id)
+static pmix_data_buffer_t *xcast_forward_from(prte_grpcomm_topology_t topo, size_t op_id,
+                                              pmix_rank_t span)
 {
     pmix_data_buffer_t *buf;
     uint8_t t = (uint8_t) topo;
@@ -1653,11 +2060,18 @@ static pmix_data_buffer_t *xcast_forward(prte_grpcomm_topology_t topo, size_t op
     (void) PMIx_Data_pack(NULL, buf, &t, 1, PMIX_UINT8);
     (void) PMIx_Data_pack(NULL, buf, &op_id, 1, PMIX_SIZE);
     (void) PMIx_Data_pack(NULL, buf, &version, 1, PMIX_UINT32);
+    (void) PMIx_Data_pack(NULL, buf, &span, 1, PMIX_PROC_RANK);
     (void) PMIx_Data_pack(NULL, buf, &ack_id, 1, PMIX_PROC_RANK);
     (void) PMIx_Data_pack(NULL, buf, &tag, 1, PRTE_RML_TAG);
     (void) PMIx_Data_pack(NULL, buf, &compressed, 1, PMIX_BOOL);
     (void) PMIx_Data_pack(NULL, buf, &bo, 1, PMIX_BYTE_OBJECT);
     return buf;
+}
+
+/* ...from a sender whose tree spans the daemons ours does */
+static pmix_data_buffer_t *xcast_forward(prte_grpcomm_topology_t topo, size_t op_id)
+{
+    return xcast_forward_from(topo, op_id, prte_rml_base.n_dmns);
 }
 #endif
 
@@ -1739,6 +2153,7 @@ static int test_xcast_tree_identity(void)
         bool is_request = false;
         (void) PMIx_Data_pack(NULL, buf, &t, 1, PMIX_UINT8);
         (void) PMIx_Data_pack(NULL, buf, &op_id, 1, PMIX_SIZE);
+        (void) PMIx_Data_pack(NULL, buf, &prte_rml_base.n_dmns, 1, PMIX_PROC_RANK);
         (void) PMIx_Data_pack(NULL, buf, &ack_id, 1, PMIX_PROC_RANK);
         (void) PMIx_Data_pack(NULL, buf, &is_request, 1, PMIX_BOOL);
     }
@@ -1765,6 +2180,517 @@ static int test_xcast_tree_identity(void)
 
     if (0 == failures) {
         fprintf(stdout, "PASSED test_xcast_tree_identity\n");
+    }
+    return failures;
+}
+
+#if PRTE_TEST_GRPCOMM_INTERNALS
+/* A daemon's view of a radix-2 DVM of ndmns daemons with dead[] departed,
+ * holding every routing broadcast up to op 10 */
+static void grow_view(pmix_rank_t me, pmix_rank_t ndmns,
+                      const pmix_rank_t *dead, size_t ndead)
+{
+    prte_grpcomm_tree_state_t *routing;
+    size_t i;
+
+    PMIX_CONSTRUCT(&prte_grpcomm_globals.xcast_ops, prte_grpcomm_xcast_t);
+    PMIX_CONSTRUCT(&prte_rml_base.failed_dmns, pmix_bitmap_t);
+    PMIX_CONSTRUCT(&prte_rml_base.global_failed_dmns, pmix_bitmap_t);
+    PMIX_CONSTRUCT(&prte_rml_base.dead_dmns, pmix_bitmap_t);
+    pmix_bitmap_init(&prte_rml_base.dead_dmns, 64);
+    PMIX_CONSTRUCT(&prte_rml_base.absent_dmns, pmix_bitmap_t);
+    pmix_bitmap_init(&prte_rml_base.absent_dmns, 64);
+    PMIX_CONSTRUCT(&prte_rml_base.revived_dmns, pmix_bitmap_t);
+    pmix_bitmap_init(&prte_rml_base.revived_dmns, 64);
+    PMIX_CONSTRUCT(&prte_rml_base.lateral_links, pmix_bitmap_t);
+    pmix_bitmap_init(&prte_rml_base.lateral_links, 64);
+    for (i = 0; i < ndead; i++) {
+        pmix_bitmap_set_bit(&prte_rml_base.dead_dmns, dead[i]);
+    }
+    prte_process_info.proc_type = PRTE_PROC_DAEMON;
+    PRTE_PROC_MY_NAME->rank = me;
+    prte_process_info.num_daemons = ndmns;
+    prte_rml_base.radix = 2;
+    prte_rml_compute_routing_tree();
+
+    routing = &prte_grpcomm_globals.xcast_ops.tree[PRTE_GRPCOMM_TOPO_ROUTING];
+    routing->op_id_inited = 10;
+    routing->op_id_completed = 10;
+    routing->op_id_completed_at_promotion = 0;
+}
+
+static void grow_view_release(void)
+{
+    PMIX_DESTRUCT(&prte_grpcomm_globals.xcast_ops);
+    PMIX_DESTRUCT(&prte_rml_base.failed_dmns);
+    PMIX_DESTRUCT(&prte_rml_base.global_failed_dmns);
+    PMIX_DESTRUCT(&prte_rml_base.dead_dmns);
+    PMIX_DESTRUCT(&prte_rml_base.absent_dmns);
+    PMIX_DESTRUCT(&prte_rml_base.revived_dmns);
+    PMIX_DESTRUCT(&prte_rml_base.lateral_links);
+}
+
+/* Hand the daemon a routing-tree forward of the op after the last it holds,
+ * from sender, stamped with span; report whether it was taken */
+static bool grow_forward_taken(pmix_rank_t sender, pmix_rank_t span)
+{
+    prte_grpcomm_tree_state_t *routing;
+    pmix_data_buffer_t *buf;
+    pmix_proc_t from;
+    size_t seen;
+
+    routing = &prte_grpcomm_globals.xcast_ops.tree[PRTE_GRPCOMM_TOPO_ROUTING];
+    seen = routing->op_id_inited;
+    PMIX_LOAD_PROCID(&from, PRTE_PROC_MY_NAME->nspace, sender);
+    buf = xcast_forward_from(PRTE_GRPCOMM_TOPO_ROUTING, seen + 1, span);
+    prte_grpcomm_xcast_recv(PRTE_SUCCESS, &from, buf, PRTE_RML_TAG_XCAST, NULL);
+    PMIX_DATA_BUFFER_RELEASE(buf);
+    return seen + 1 == routing->op_id_inited;
+}
+#endif
+
+/*
+ * A daemon must take a routing-tree forward from a parent a grow gave it
+ * before it has heard of the grow - see from_old_routing_parent().  The new
+ * parent may be a grown daemon or one the daemon already knows; what tells
+ * either apart from a superseded forward is that the sender's tree spans more
+ * daemons than ours.  A forward from a known daemon that is not our parent,
+ * over a tree the size of ours, is still dropped.
+ *
+ * 3 has a child of its own, so the op it accepts from 13 waits for that
+ * child's ack instead of completing: completing would ack 13, which needs the
+ * daemon count only a real wireup brings, and that is not what is under test.
+ * 7 has none, so the op it accepts completes and is acked to 3, a daemon it
+ * can already reach.  The routing shapes are the radix-2 ones from
+ * test_rml_routing.
+ */
+static int test_xcast_grow_new_parent(void)
+{
+    int failures = 0;
+#if PRTE_TEST_GRPCOMM_INTERNALS
+    pmix_rank_t save_rank = PRTE_PROC_MY_NAME->rank;
+    pmix_rank_t save_ndaemons = prte_process_info.num_daemons;
+    prte_proc_type_t save_type = prte_process_info.proc_type;
+    int save_radix = prte_rml_base.radix;
+    const pmix_rank_t dead_15[] = {1, 5};
+    const pmix_rank_t dead_159[] = {1, 5, 9};
+
+    /* delivery posts the payload and the forward to a child is queued as a
+     * send - both need an event base, and nothing runs the loop, so neither
+     * is dispatched */
+    if (PRTE_SUCCESS != prte_event_base_open()) {
+        fprintf(stderr, "FAIL [xcast grow]: cannot open an event base\n");
+        return 1;
+    }
+
+    /* 3, before 8 daemons grow to 14: the grown 13 takes 1's slot from it */
+    grow_view(3, 8, dead_15, 2);
+    CHECK("xcast grow: before the grow 3's parent is the root",
+          0 == PRTE_PROC_MY_PARENT->rank);
+    CHECK("xcast grow: 3 has a child to wait on", 0 < prte_rml_base.n_children);
+    CHECK("xcast grow: a forward from a parent the grow added is accepted",
+          grow_forward_taken(13, 14));
+    CHECK("xcast grow: a known daemon over a tree like ours that is not our "
+          "parent is still screened", !grow_forward_taken(2, 8));
+    grow_view_release();
+
+    /* 7, before 12 daemons grow to 14: 13 takes 1's slot from 3, 3 takes its
+     * own back from 11, and 7 goes from 11 to 3 */
+    grow_view(7, 12, dead_159, 3);
+    CHECK("xcast grow: before the grow 7's parent is 11",
+          11 == PRTE_PROC_MY_PARENT->rank);
+    CHECK("xcast grow: a known daemon over a tree like ours that is not our "
+          "parent is screened", !grow_forward_taken(3, 12));
+    CHECK("xcast grow: the same daemon is accepted once its tree is the grown one",
+          grow_forward_taken(3, 14));
+    grow_view_release();
+
+    prte_rml_base.radix = save_radix;
+    prte_process_info.num_daemons = save_ndaemons;
+    PRTE_PROC_MY_NAME->rank = save_rank;
+    prte_process_info.proc_type = save_type;
+    prte_event_base_close();
+#endif
+
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_xcast_grow_new_parent\n");
+    }
+    return failures;
+}
+
+/*
+ * A survivable job's fence must not wait for a daemon whose processes have
+ * all departed.
+ *
+ * A fence over a whole namespace counts every daemon hosting one of its
+ * processes, and each of those contributes once its PMIx server has heard
+ * from every local participant. A daemon whose processes are all gone has
+ * nobody left to call the fence, so its PMIx server never contributes, and
+ * the rollup used to wait for it forever - every survivor of a ULFM
+ * application hung in MPI_Finalize. A departure now travels up the routing
+ * tree, and a subtree whose participants have all departed stops being
+ * waited for.
+ *
+ * We are the controller of a radix-2 tree of four daemons, each hosting one
+ * process of the job. Our own contribution and every subtree but the one
+ * holding daemon 3 have reported; then the processes of that subtree depart
+ * one by one. The fence must hold until the last of them has gone, then
+ * complete - once - with its status untouched.
+ */
+#if PRTE_TEST_GRPCOMM_INTERNALS
+/* give a job built by build_job() the map create_dmns() resolves a wildcard
+ * through */
+static void map_job(const char *nspace)
+{
+    pmix_nspace_t ns;
+    prte_job_t *jdata;
+    prte_proc_t *proc;
+    int i;
+
+    PMIX_LOAD_NSPACE(ns, nspace);
+    jdata = prte_get_job_data_object(ns);
+    jdata->map = PMIX_NEW(prte_job_map_t);
+    for (i = 0; i < jdata->procs->size; i++) {
+        proc = (prte_proc_t *) pmix_pointer_array_get_item(jdata->procs, i);
+        if (NULL != proc && NULL != proc->node) {
+            pmix_pointer_array_add(jdata->map->nodes, proc->node);
+            jdata->map->num_nodes++;
+        }
+    }
+}
+
+static prte_grpcomm_fence_t *whole_job_fence(const char *nspace)
+{
+    prte_grpcomm_fence_signature_t sig;
+    prte_grpcomm_fence_t *coll;
+
+    PMIX_CONSTRUCT(&sig, prte_grpcomm_fence_signature_t);
+    sig.sz = 1;
+    PMIX_PROC_CREATE(sig.signature, 1);
+    PMIX_LOAD_PROCID(&sig.signature[0], nspace, PMIX_RANK_WILDCARD);
+    coll = prte_grpcomm_fence_get_tracker(&sig, 0, PRTE_GRPCOMM_FENCE_STEP_ROLLUP, true);
+    PMIX_DESTRUCT(&sig);
+    return coll;
+}
+
+/* mark every child subtree reported except the one holding daemon `except` */
+static void report_all_but(prte_grpcomm_fence_t *coll, pmix_rank_t except)
+{
+    int skip = prte_rml_get_subtree_index(except);
+    pmix_rank_t d;
+    int slot;
+
+    for (d = 1; d < 4; d++) {
+        slot = prte_rml_get_subtree_index(d);
+        if (0 <= slot && slot != skip &&
+            !pmix_bitmap_is_set_bit(&coll->reported_slots, slot)) {
+            pmix_bitmap_set_bit(&coll->reported_slots, slot);
+            coll->nreported++;
+        }
+    }
+}
+
+static void drop_fences(void)
+{
+    PMIX_LIST_DESTRUCT(&prte_grpcomm_globals.fence_ops);
+    PMIX_CONSTRUCT(&prte_grpcomm_globals.fence_ops, pmix_list_t);
+}
+#endif
+
+static int test_fence_departed(void)
+{
+    int failures = 0;
+#if PRTE_TEST_GRPCOMM_INTERNALS
+    pmix_rank_t save_rank = PRTE_PROC_MY_NAME->rank;
+    pmix_rank_t save_ndaemons = prte_process_info.num_daemons;
+    prte_proc_type_t save_type = prte_process_info.proc_type;
+    int save_radix = prte_rml_base.radix;
+    pmix_nspace_t save_nspace, ns, other;
+    prte_grpcomm_fence_t *coll;
+    prte_job_t *jdata;
+    pmix_proc_t proc;
+    pmix_rank_t d, slot3_dmns[4];
+    size_t nslot3 = 0, i;
+    pmix_data_buffer_t *msg;
+    pmix_rank_t ranks[2];
+    size_t nr;
+    uint32_t epoch;
+    uint8_t op;
+
+    PMIX_LOAD_NSPACE(save_nspace, PRTE_PROC_MY_NAME->nspace);
+    PMIX_LOAD_NSPACE(PRTE_PROC_MY_NAME->nspace, "prte-unit-dvm");
+    PMIX_CONSTRUCT(&prte_grpcomm_globals.fence_ops, pmix_list_t);
+    PMIX_CONSTRUCT(&prte_grpcomm_globals.departed, pmix_list_t);
+    if (NULL == prte_job_data) {
+        prte_job_data = PMIX_NEW(pmix_pointer_array_t);
+        pmix_pointer_array_init(prte_job_data, 8, INT_MAX, 8);
+    }
+    /* the controller of four daemons - grow_view sets us up as a plain
+     * daemon, and a controller is what answers a converged fence by
+     * broadcasting its release, which the stub then reads back */
+    grow_view(0, 4, NULL, 0);
+    prte_process_info.proc_type = PRTE_PROC_MASTER;
+    prte_grpcomm_release_bcast = stub_xcast;
+
+    build_job("departed-job", 4);
+    map_job("departed-job");
+    PMIX_LOAD_NSPACE(ns, "departed-job");
+    jdata = prte_get_job_data_object(ns);
+    build_job("departed-other", 4);
+    map_job("departed-other");
+    PMIX_LOAD_NSPACE(other, "departed-other");
+
+    /* which daemons share daemon 3's subtree - every one of them has to go
+     * before that subtree stops being owed */
+    for (d = 1; d < 4; d++) {
+        if (prte_rml_get_subtree_index(d) == prte_rml_get_subtree_index(3)) {
+            slot3_dmns[nslot3++] = d;
+        }
+    }
+    CHECK("departed: daemon 3 is below us", 0 < nslot3);
+
+    /* a job that ends with its first loss records nothing */
+    PMIX_LOAD_PROCID(&proc, ns, 3);
+    prte_grpcomm_proc_terminated(&proc);
+    CHECK("departed: a job that is not survivable records nothing",
+          !prte_grpcomm_departed_has(ns, 3));
+
+    prte_set_bool_attribute(&jdata->attributes, PRTE_JOB_RECOVERABLE, PRTE_ATTR_GLOBAL, true);
+
+    coll = whole_job_fence("departed-job");
+    CHECK("departed: the fence resolves", NULL != coll);
+    if (NULL == coll) {
+        goto cleanup;
+    }
+    CHECK("departed: it waits for us and each child subtree",
+          (size_t) prte_rml_base.n_children + 1 == coll->nexpected);
+    coll->self_reported = true;
+    coll->nreported++;
+    report_all_but(coll, 3);
+    fence_xcast_calls = 0;
+
+    /* a loss in some other job says nothing about this fence */
+    ranks[0] = 3;
+    (void) prte_grpcomm_departed_add(other, ranks, 1, NULL);
+    prte_grpcomm_fence_departed_recheck();
+    CHECK("departed: another job's loss does not complete it", !coll->converged);
+
+    /* depart the subtree's processes one at a time */
+    for (i = 0; i < nslot3; i++) {
+        CHECK("departed: still waiting while any of the subtree is left",
+              !coll->converged && 0 == fence_xcast_calls);
+        PMIX_LOAD_PROCID(&proc, ns, slot3_dmns[i]);
+        prte_grpcomm_proc_terminated(&proc);
+        CHECK("departed: the departure is recorded",
+              prte_grpcomm_departed_has(ns, slot3_dmns[i]));
+    }
+    CHECK("departed: the fence completes once the subtree is gone", coll->converged);
+    CHECK("departed: exactly one release", 1 == fence_xcast_calls);
+    CHECK("departed: released on the fence-release tag",
+          PRTE_RML_TAG_FENCE_RELEASE == fence_xcast_tag);
+    CHECK("departed: for this job's fence", 0 == strcmp("departed-job", fence_xcast_nspace));
+    CHECK("departed: with its status untouched", PMIX_SUCCESS == fence_xcast_status);
+
+    /* hearing of it again changes nothing */
+    PMIX_LOAD_PROCID(&proc, ns, 3);
+    prte_grpcomm_proc_terminated(&proc);
+    CHECK("departed: a repeat does not answer the fence again", 1 == fence_xcast_calls);
+    drop_fences();
+
+    /* our own contribution is owed only while one of our processes is left -
+     * every child subtree reported, and our process departs */
+    coll = whole_job_fence("departed-job");
+    if (NULL != coll) {
+        report_all_but(coll, 0);  /* daemon 0 is no child, so this is all of them */
+        fence_xcast_calls = 0;
+        prte_grpcomm_fence_departed_recheck();
+        CHECK("departed: our own contribution is still owed", !coll->converged);
+        PMIX_LOAD_PROCID(&proc, ns, 0);
+        prte_grpcomm_proc_terminated(&proc);
+        CHECK("departed: until our own process departs", coll->converged);
+        CHECK("departed: and then it completes once", 1 == fence_xcast_calls);
+    }
+    drop_fences();
+
+    /* a notice from a child is recorded like our own; one whose count the
+     * message cannot hold is refused */
+    PMIX_LOAD_PROCID(&proc, PRTE_PROC_MY_NAME->nspace, 1);
+    PMIX_DATA_BUFFER_CREATE(msg);
+    nr = 2;
+    ranks[0] = 1;
+    ranks[1] = 2;
+    epoch = prte_grpcomm_globals.recovery_epoch;
+    op = 0;
+    PMIx_Data_pack(NULL, msg, &epoch, 1, PMIX_UINT32);
+    PMIx_Data_pack(NULL, msg, &op, 1, PMIX_UINT8);
+    PMIx_Data_pack(NULL, msg, &other, 1, PMIX_PROC_NSPACE);
+    PMIx_Data_pack(NULL, msg, &nr, 1, PMIX_SIZE);
+    PMIx_Data_pack(NULL, msg, ranks, 2, PMIX_PROC_RANK);
+    prte_grpcomm_departed_recv(PRTE_SUCCESS, &proc, msg, PRTE_RML_TAG_FENCE_DEPARTED, NULL);
+    PMIX_DATA_BUFFER_RELEASE(msg);
+    CHECK("departed: a child's notice is recorded",
+          prte_grpcomm_departed_has(other, 1) && prte_grpcomm_departed_has(other, 2));
+    PMIX_DATA_BUFFER_CREATE(msg);
+    nr = SIZE_MAX / 2;
+    PMIx_Data_pack(NULL, msg, &epoch, 1, PMIX_UINT32);
+    PMIx_Data_pack(NULL, msg, &op, 1, PMIX_UINT8);
+    PMIx_Data_pack(NULL, msg, &other, 1, PMIX_PROC_NSPACE);
+    PMIx_Data_pack(NULL, msg, &nr, 1, PMIX_SIZE);
+    PMIx_Data_pack(NULL, msg, ranks, 1, PMIX_PROC_RANK);
+    prte_grpcomm_departed_recv(PRTE_SUCCESS, &proc, msg, PRTE_RML_TAG_FENCE_DEPARTED, NULL);
+    PMIX_DATA_BUFFER_RELEASE(msg);
+    CHECK("departed: a count the message cannot hold is refused",
+          !prte_grpcomm_departed_has(other, 0));
+
+    /* a notice stamped before a recovery we have been through describes a
+     * tree that no longer exists, and is dropped */
+    prte_grpcomm_globals.recovery_epoch = 5;
+    PMIX_DATA_BUFFER_CREATE(msg);
+    nr = 1;
+    ranks[0] = 0;
+    epoch = 4;
+    PMIx_Data_pack(NULL, msg, &epoch, 1, PMIX_UINT32);
+    PMIx_Data_pack(NULL, msg, &op, 1, PMIX_UINT8);
+    PMIx_Data_pack(NULL, msg, &other, 1, PMIX_PROC_NSPACE);
+    PMIx_Data_pack(NULL, msg, &nr, 1, PMIX_SIZE);
+    PMIx_Data_pack(NULL, msg, ranks, 1, PMIX_PROC_RANK);
+    prte_grpcomm_departed_recv(PRTE_SUCCESS, &proc, msg, PRTE_RML_TAG_FENCE_DEPARTED, NULL);
+    PMIX_DATA_BUFFER_RELEASE(msg);
+    CHECK("departed: a notice from before a recovery is dropped",
+          !prte_grpcomm_departed_has(other, 0));
+    prte_grpcomm_globals.recovery_epoch = 0;
+
+    /* a child reporting that a process came back */
+    PMIX_DATA_BUFFER_CREATE(msg);
+    nr = 1;
+    ranks[0] = 2;
+    epoch = prte_grpcomm_globals.recovery_epoch;
+    op = 1;
+    PMIx_Data_pack(NULL, msg, &epoch, 1, PMIX_UINT32);
+    PMIx_Data_pack(NULL, msg, &op, 1, PMIX_UINT8);
+    PMIx_Data_pack(NULL, msg, &other, 1, PMIX_PROC_NSPACE);
+    PMIx_Data_pack(NULL, msg, &nr, 1, PMIX_SIZE);
+    PMIx_Data_pack(NULL, msg, ranks, 1, PMIX_PROC_RANK);
+    prte_grpcomm_departed_recv(PRTE_SUCCESS, &proc, msg, PRTE_RML_TAG_FENCE_DEPARTED, NULL);
+    PMIX_DATA_BUFFER_RELEASE(msg);
+    CHECK("departed: a child's report of a return clears the departure",
+          !prte_grpcomm_departed_has(other, 2) && prte_grpcomm_departed_has(other, 1));
+
+    /* a process we host restarted: the fence waits for it again */
+    PMIX_LOAD_PROCID(&proc, ns, 0);
+    prte_grpcomm_proc_restarted(&proc);
+    CHECK("departed: a restarted process is no longer departed",
+          !prte_grpcomm_departed_has(ns, 0));
+    coll = whole_job_fence("departed-job");
+    if (NULL != coll) {
+        report_all_but(coll, 0);
+        fence_xcast_calls = 0;
+        prte_grpcomm_fence_departed_recheck();
+        CHECK("departed: a fence waits for the restarted process", !coll->converged);
+        coll->self_reported = true;
+        coll->nreported++;
+        prte_grpcomm_fence_departed_recheck();
+        CHECK("departed: until it contributes",
+              coll->converged && 1 == fence_xcast_calls);
+    }
+    drop_fences();
+
+    /* a recovery rebuilds the set: what others reported goes, and only the
+     * departures of processes we host - rank 0 lives on us - are kept */
+    ranks[0] = 0;
+    ranks[1] = 1;
+    (void) prte_grpcomm_departed_add(ns, ranks, 2, NULL);
+    prte_grpcomm_departed_resend();
+    CHECK("departed: a rebuild keeps the departures of our own processes",
+          prte_grpcomm_departed_has(ns, 0));
+    CHECK("departed: and drops what others reported",
+          !prte_grpcomm_departed_has(ns, 1) && !prte_grpcomm_departed_has(other, 1));
+
+cleanup:
+    prte_grpcomm_release_bcast = prte_grpcomm_xcast;
+    drop_fences();
+    PMIX_LIST_DESTRUCT(&prte_grpcomm_globals.departed);
+    PMIX_CONSTRUCT(&prte_grpcomm_globals.departed, pmix_list_t);
+    grow_view_release();
+    prte_rml_base.radix = save_radix;
+    prte_process_info.num_daemons = save_ndaemons;
+    prte_process_info.proc_type = save_type;
+    PRTE_PROC_MY_NAME->rank = save_rank;
+    PMIX_LOAD_NSPACE(PRTE_PROC_MY_NAME->nspace, save_nspace);
+#endif
+
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_fence_departed\n");
+    }
+    return failures;
+}
+
+/*
+ * A daemon whose own share of a job has ended still relays the job's
+ * collectives for its subtree. state/prted's job_teardown gives up the job's
+ * map at that point while keeping the job object, and create_dmns() used to
+ * refuse any fence over a job with no map on a daemon other than the
+ * controller - so the contribution of every daemon below one whose
+ * processes had all finished was dropped, and the fence hung. The daemons
+ * are found through the job's processes instead.
+ */
+static int test_fence_tracker_unmapped_daemon(void)
+{
+    int failures = 0;
+#if PRTE_TEST_GRPCOMM_INTERNALS
+    pmix_rank_t save_rank = PRTE_PROC_MY_NAME->rank;
+    pmix_rank_t save_ndaemons = prte_process_info.num_daemons;
+    prte_proc_type_t save_type = prte_process_info.proc_type;
+    int save_radix = prte_rml_base.radix;
+    pmix_nspace_t save_nspace;
+    prte_grpcomm_fence_t *coll;
+    prte_grpcomm_fence_signature_t sig;
+
+    PMIX_LOAD_NSPACE(save_nspace, PRTE_PROC_MY_NAME->nspace);
+    PMIX_LOAD_NSPACE(PRTE_PROC_MY_NAME->nspace, "prte-unit-dvm");
+    PMIX_CONSTRUCT(&prte_grpcomm_globals.fence_ops, pmix_list_t);
+    if (NULL == prte_job_data) {
+        prte_job_data = PMIX_NEW(pmix_pointer_array_t);
+        pmix_pointer_array_init(prte_job_data, 8, INT_MAX, 8);
+    }
+    /* daemon 1 of four, which grow_view leaves a plain daemon */
+    grow_view(1, 4, NULL, 0);
+
+    /* every process placed, and no map - what job_teardown leaves */
+    build_job("unmapped-job", 4);
+
+    coll = whole_job_fence("unmapped-job");
+    CHECK("unmapped: a whole-job fence still resolves on a relay daemon", NULL != coll);
+    if (NULL != coll) {
+        CHECK("unmapped: every daemon hosting the job takes part", 4 == coll->ndmns);
+    }
+
+    /* a named rank needed no map to begin with */
+    PMIX_CONSTRUCT(&sig, prte_grpcomm_fence_signature_t);
+    sig.sz = 1;
+    PMIX_PROC_CREATE(sig.signature, 1);
+    PMIX_LOAD_PROCID(&sig.signature[0], "unmapped-job", 3);
+    coll = prte_grpcomm_fence_get_tracker(&sig, 0, PRTE_GRPCOMM_FENCE_STEP_ROLLUP, true);
+    PMIX_DESTRUCT(&sig);
+    CHECK("unmapped: a named rank resolves to its daemon",
+          NULL != coll && 1 == coll->ndmns && 3 == coll->dmns[0]);
+
+    /* a job we know nothing placed for is still refused */
+    build_job("unmapped-empty", 0);
+    coll = whole_job_fence("unmapped-empty");
+    CHECK("unmapped: a job with nothing placed is refused", NULL == coll);
+
+    drop_fences();
+    grow_view_release();
+    prte_rml_base.radix = save_radix;
+    prte_process_info.num_daemons = save_ndaemons;
+    prte_process_info.proc_type = save_type;
+    PRTE_PROC_MY_NAME->rank = save_rank;
+    PMIX_LOAD_NSPACE(PRTE_PROC_MY_NAME->nspace, save_nspace);
+#endif
+
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_fence_tracker_unmapped_daemon\n");
     }
     return failures;
 }
@@ -1796,6 +2722,9 @@ int main(void)
 #if PRTE_TEST_GRPCOMM_INTERNALS
     failures += test_member_departed();
 #endif
+    failures += test_group_id_taken();
+    failures += test_group_members();
+    failures += test_group_participants();
     failures += test_group_directives();
     failures += test_fence_operation();
     failures += test_fence_generation();
@@ -1807,6 +2736,9 @@ int main(void)
     failures += test_fence_tracker_mapless();
     failures += test_fence_release_failure();
     failures += test_xcast_tree_identity();
+    failures += test_xcast_grow_new_parent();
+    failures += test_fence_departed();
+    failures += test_fence_tracker_unmapped_daemon();
 
     PMIx_server_finalize();
     prte_finalize();

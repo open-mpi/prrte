@@ -20,6 +20,8 @@ PRRTE provides two commands for starting applications:
    for execution. The DVM continues execution once the application has
    completed. The prun command will remain active until the application
    completes. All application and error output will flow through prun.
+   ``prun`` must run on a node where one of the DVM's daemons is
+   running: see :ref:`label-prun-local-daemon`.
 #. ``prterun`` - starts a DVM instance and submits the specified application
    to it for execution. The DVM is terminated once the application completes.
    All application and error output will flow through prterun.
@@ -39,6 +41,11 @@ is identical.
           job's status decide the command's exit status, with a spawned job's
           non-zero status reported on its own instead.
 
+          A job a *tool* starts is not in that tree. A ``prun`` run from a
+          job script launches a step, not a child of the script: ``prun``
+          waits for the step, and the step's output and exit status are
+          returned to it, for the script to act on.
+
 
 .. toctree::
    :maxdepth: 1
@@ -54,5 +61,6 @@ is identical.
    tm
    gridengine
 
+   multi-user
    unusual
    troubleshooting

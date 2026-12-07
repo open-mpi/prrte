@@ -8,7 +8,7 @@
  * Copyright (c) 2014-2020 Intel, Inc.  All rights reserved.
  * Copyright (c) 2014-2017 Research Organization for Information Science
  *                         and Technology (RIST). All rights reserved.
- * Copyright (c) 2021-2025 Nanook Consulting  All rights reserved.
+ * Copyright (c) 2021-2026 Nanook Consulting  All rights reserved.
  * Copyright (c) 2026      Sandia National Laboratories  All rights reserved.
  * $COPYRIGHT$
  *
@@ -41,6 +41,9 @@
 
 /* internal functions */
 static void fence(int sd, short args, void *cbdata);
+static void fence_timeout(int sd, short args, void *cbdata);
+static void note_fence_timed_out(prte_grpcomm_fence_t *coll);
+static void report_fence_nonparticipants(prte_grpcomm_fence_t *coll);
 static prte_grpcomm_fence_t* get_tracker(prte_grpcomm_fence_signature_t *sig,
                                          uint32_t generation, uint32_t step,
                                          bool create);
@@ -51,8 +54,10 @@ static int fence_sig_pack(pmix_data_buffer_t *bkt,
 static int fence_sig_unpack(pmix_data_buffer_t *buffer,
                             prte_grpcomm_fence_signature_t **sig);
 static void check_complete(prte_grpcomm_fence_t *coll);
-static int fence_op_pack(pmix_data_buffer_t *bkt, prte_grpcomm_fence_op_t op);
-static int fence_op_unpack(pmix_data_buffer_t *buffer, prte_grpcomm_fence_op_t *op);
+static int fence_op_pack(pmix_data_buffer_t *bkt, prte_grpcomm_fence_op_t op,
+                         prte_grpcomm_fence_purpose_t purpose);
+static int fence_op_unpack(pmix_data_buffer_t *buffer, prte_grpcomm_fence_op_t *op,
+                           prte_grpcomm_fence_purpose_t *purpose);
 static bool fence_sig_same(prte_grpcomm_fence_signature_t *a,
                            prte_grpcomm_fence_signature_t *b);
 static void relcb(void *cbdata);
@@ -101,6 +106,19 @@ bool prte_grpcomm_fence_op_merge(prte_grpcomm_fence_t *coll,
         return true;
     }
     return (coll->op == incoming);
+}
+
+bool prte_grpcomm_fence_purpose_merge(prte_grpcomm_fence_t *coll,
+                                      prte_grpcomm_fence_purpose_t incoming)
+{
+    if (PRTE_GRPCOMM_FENCE_FOR_UNKNOWN == incoming) {
+        return true;
+    }
+    if (PRTE_GRPCOMM_FENCE_FOR_UNKNOWN == coll->purpose) {
+        coll->purpose = incoming;
+        return true;
+    }
+    return (coll->purpose == incoming);
 }
 
 /* Two signatures name the same collective when they name the same procs in
@@ -308,13 +326,17 @@ static int fence_gen_unpack(pmix_data_buffer_t *buffer, uint32_t *gen)
 /* The operation rides every contribution as a byte of its own rather than as
  * one more optional directive, because unlike the timeout and the collective
  * status it is not optional: every contribution has an operation, and a reader
- * that has to cope with its absence cannot tell "barrier" from "nobody said". */
-static int fence_op_pack(pmix_data_buffer_t *bkt, prte_grpcomm_fence_op_t op)
+ * that has to cope with its absence cannot tell "barrier" from "nobody said".
+ * The purpose follows it as a second byte, for the same reason. */
+static int fence_op_pack(pmix_data_buffer_t *bkt, prte_grpcomm_fence_op_t op,
+                         prte_grpcomm_fence_purpose_t purpose)
 {
-    uint8_t val = (uint8_t) op;
+    uint8_t val[2];
     pmix_status_t rc;
 
-    rc = PMIx_Data_pack(NULL, bkt, &val, 1, PMIX_UINT8);
+    val[0] = (uint8_t) op;
+    val[1] = (uint8_t) purpose;
+    rc = PMIx_Data_pack(NULL, bkt, val, 2, PMIX_UINT8);
     if (PMIX_SUCCESS != rc) {
         PMIX_ERROR_LOG(rc);
         return prte_pmix_convert_status(rc);
@@ -322,17 +344,26 @@ static int fence_op_pack(pmix_data_buffer_t *bkt, prte_grpcomm_fence_op_t op)
     return PRTE_SUCCESS;
 }
 
-static int fence_op_unpack(pmix_data_buffer_t *buffer, prte_grpcomm_fence_op_t *op)
+static int fence_op_unpack(pmix_data_buffer_t *buffer, prte_grpcomm_fence_op_t *op,
+                           prte_grpcomm_fence_purpose_t *purpose)
 {
-    uint8_t val;
-    int32_t cnt = 1;
+    uint8_t vals[2], val;
+    int32_t cnt = 2;
     pmix_status_t rc;
 
-    rc = PMIx_Data_unpack(NULL, buffer, &val, &cnt, PMIX_UINT8);
+    rc = PMIx_Data_unpack(NULL, buffer, vals, &cnt, PMIX_UINT8);
     if (PMIX_SUCCESS != rc) {
         PMIX_ERROR_LOG(rc);
         return prte_pmix_convert_status(rc);
     }
+    /* a purpose is screened like an operation, and UNKNOWN is never sent */
+    if (PRTE_GRPCOMM_FENCE_FOR_FENCE != (prte_grpcomm_fence_purpose_t) vals[1] &&
+        PRTE_GRPCOMM_FENCE_FOR_CONNECT != (prte_grpcomm_fence_purpose_t) vals[1] &&
+        PRTE_GRPCOMM_FENCE_FOR_DISCONNECT != (prte_grpcomm_fence_purpose_t) vals[1]) {
+        return PRTE_ERR_BAD_PARAM;
+    }
+    *purpose = (prte_grpcomm_fence_purpose_t) vals[1];
+    val = vals[0];
     /* screen it before it is compared: a value no release ever assigned would
      * otherwise agree with nothing and disagree with nothing, and be taken for
      * a mismatch by every daemon that saw it - which reports a user error for
@@ -382,7 +413,8 @@ static void set_nexpected(prte_grpcomm_fence_t *coll)
 
 int prte_grpcomm_fence(const pmix_proc_t procs[], size_t nprocs,
                               const pmix_info_t info[], size_t ninfo, char *data,
-                              size_t ndata, pmix_modex_cbfunc_t cbfunc, void *cbdata)
+                              size_t ndata, prte_grpcomm_fence_purpose_t purpose,
+                              pmix_modex_cbfunc_t cbfunc, void *cbdata)
 {
     prte_pmix_fence_caddy_t *cd;
 
@@ -402,8 +434,15 @@ int prte_grpcomm_fence(const pmix_proc_t procs[], size_t nprocs,
     cd->ninfo = ninfo;
     cd->data = data;
     cd->ndata = ndata;
+    cd->purpose = (PRTE_GRPCOMM_FENCE_FOR_UNKNOWN == purpose) ? PRTE_GRPCOMM_FENCE_FOR_FENCE
+                                                              : purpose;
     cd->cbfunc = cbfunc;
     cd->cbdata = cbdata;
+    /* who took part here, if this server ran out of time - packed now,
+     * since nothing on this daemon reads it (prte_grpcomm_participant_blob) */
+    if (PMIX_SUCCESS != prte_grpcomm_participant_blob(info, ninfo, false, &cd->pbo, &cd->pknown)) {
+        cd->pknown = false;
+    }
 
     /* must push this into the event library to ensure we can
      * access framework-global data safely */
@@ -480,6 +519,367 @@ static void abort_fence_op(prte_grpcomm_fence_t *coll, pmix_status_t st)
     coll->aborting = true;
 }
 
+/*
+ * One deadline, for a fence, connect or disconnect - the same protocol as a
+ * group operation's (see "One deadline" in src/grpcomm/AGENTS.md). The order
+ * also carries the operation, its purpose and its round, so that a daemon
+ * whose PMIx server held nothing can contribute to the right tracker.
+ */
+#define PRTE_FENCE_EXPIRE_REQUEST 0
+#define PRTE_FENCE_EXPIRE_ORDER   1
+
+static pmix_status_t send_fence_expire(uint8_t kind, prte_grpcomm_fence_t *coll)
+{
+    pmix_data_buffer_t *buf;
+    pmix_status_t rc;
+    int rrc;
+
+    PMIX_DATA_BUFFER_CREATE(buf);
+    rc = PMIx_Data_pack(NULL, buf, &kind, 1, PMIX_UINT8);
+    if (PMIX_SUCCESS == rc) {
+        rc = PMIx_Data_pack(NULL, buf, &coll->timeout, 1, PMIX_INT);
+    }
+    if (PMIX_SUCCESS == rc) {
+        rrc = fence_sig_pack(buf, coll->sig);
+        if (PRTE_SUCCESS == rrc) {
+            rrc = fence_op_pack(buf, coll->op, coll->purpose);
+        }
+        if (PRTE_SUCCESS == rrc) {
+            rrc = fence_gen_pack(buf, coll->generation);
+        }
+        rc = (PRTE_SUCCESS == rrc) ? PMIX_SUCCESS : prte_pmix_convert_rc(rrc);
+    }
+    if (PMIX_SUCCESS != rc) {
+        PMIX_DATA_BUFFER_RELEASE(buf);
+        return rc;
+    }
+    if (PRTE_FENCE_EXPIRE_ORDER == kind) {
+        (void) prte_grpcomm_release_bcast(PRTE_RML_TAG_FENCE_EXPIRE, buf);
+        PMIX_DATA_BUFFER_RELEASE(buf);
+        return PMIX_SUCCESS;
+    }
+    PRTE_RML_SEND(rrc, PRTE_PROC_MY_HNP->rank, buf, PRTE_RML_TAG_FENCE_EXPIRE);
+    if (PRTE_SUCCESS != rrc) {
+        PMIX_DATA_BUFFER_RELEASE(buf);
+        return prte_pmix_convert_rc(rrc);
+    }
+    return PMIX_SUCCESS;
+}
+
+/* on the controller: order the expiry once, and restart the backstop from
+ * now - see the group's expire_group_op() for why the restart matters */
+static void expire_fence_op(prte_grpcomm_fence_t *coll)
+{
+    pmix_status_t rc;
+
+    if (coll->expired || coll->converged || coll->aborting) {
+        return;
+    }
+    coll->expired = true;
+    PMIX_OUTPUT_VERBOSE((1, prte_grpcomm_globals.output,
+                         "%s grpcomm:fence ran out of time - expiring it on every daemon",
+                         PRTE_NAME_PRINT(PRTE_PROC_MY_NAME)));
+    rc = send_fence_expire(PRTE_FENCE_EXPIRE_ORDER, coll);
+    if (PMIX_SUCCESS != rc) {
+        PMIX_ERROR_LOG(rc);
+    }
+    if (coll->tev_active) {
+        prte_event_del(&coll->tev);
+        coll->tev_active = false;
+    }
+    if (0 < coll->timeout) {
+        struct timeval tv = {coll->timeout, 0};
+
+        prte_event_evtimer_set(prte_event_base, &coll->tev, fence_timeout, coll);
+        coll->tev_active = true;
+        PMIX_POST_OBJECT(coll);
+        prte_event_evtimer_add(&coll->tev, &tv);
+    }
+}
+
+static void note_fence_timed_out(prte_grpcomm_fence_t *coll)
+{
+    pmix_status_t rc;
+
+    if (PRTE_PROC_IS_MASTER) {
+        expire_fence_op(coll);
+        return;
+    }
+    if (coll->expired) {
+        return;
+    }
+    coll->expired = true;
+    rc = send_fence_expire(PRTE_FENCE_EXPIRE_REQUEST, coll);
+    if (PMIX_SUCCESS != rc) {
+        PMIX_ERROR_LOG(rc);
+    }
+}
+
+static void report_fence_nonparticipants(prte_grpcomm_fence_t *coll)
+{
+    pmix_proc_t *np = NULL;
+    size_t nnp = 0;
+    pmix_status_t rc;
+    char *list;
+    const char *what = (PRTE_GRPCOMM_FENCE_FOR_CONNECT == coll->purpose)      ? "connect"
+                       : (PRTE_GRPCOMM_FENCE_FOR_DISCONNECT == coll->purpose) ? "disconnect"
+                                                                             : "fence";
+
+    if (coll->punknown) {
+        PMIX_OUTPUT_VERBOSE((1, prte_grpcomm_globals.output,
+                             "%s grpcomm:%s timed out - which members took part is not known",
+                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), what));
+        return;
+    }
+    rc = prte_grpcomm_nonparticipants(coll->sig->signature, coll->sig->sz, NULL, 0,
+                                      coll->pblobs, coll->npblobs, &np, &nnp);
+    if (PMIX_SUCCESS != rc) {
+        PMIX_ERROR_LOG(rc);
+        return;
+    }
+    if (0 == nnp) {
+        return;
+    }
+    list = prte_grpcomm_procs_string(np, nnp, 32);
+    PMIX_OUTPUT_VERBOSE((1, prte_grpcomm_globals.output,
+                         "%s grpcomm:%s timed out - %lu member(s) did not take part: %s",
+                         PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), what, (unsigned long) nnp, list));
+    prte_show_help_procs(coll->sig->signature, coll->sig->sz, "help-prte-grpcomm.txt",
+                         "collective-nonparticipants", true, what, "(none)",
+                         (unsigned long) nnp, list);
+    free(list);
+    free(np);
+}
+
+/* contribute for a daemon whose PMIx server held nothing of an operation
+ * that ran out of time: no member here called */
+static void fence_contribute_nothing(prte_grpcomm_fence_signature_t *sig,
+                                     prte_grpcomm_fence_op_t op,
+                                     prte_grpcomm_fence_purpose_t purpose, uint32_t gen)
+{
+    prte_grpcomm_fence_t *coll;
+    pmix_data_buffer_t *relay, *framed, bkt;
+    pmix_byte_object_t blob, pbo, empty;
+    pmix_data_buffer_t one;
+    pmix_info_t info[2];
+    pmix_status_t rc, st = PMIX_ERR_TIMEOUT;
+    size_t ninfo = 2;
+    int rrc;
+
+    coll = get_tracker(sig, gen, PRTE_GRPCOMM_FENCE_STEP_ROLLUP, true);
+    if (NULL == coll || NULL != coll->my_contribution) {
+        return;
+    }
+    (void) prte_grpcomm_fence_op_merge(coll, op);
+    (void) prte_grpcomm_fence_purpose_merge(coll, purpose);
+    rc = prte_grpcomm_empty_participant_blob(&blob);
+    if (PMIX_SUCCESS != rc) {
+        PMIX_ERROR_LOG(rc);
+        return;
+    }
+    PMIX_DATA_BUFFER_CONSTRUCT(&one);
+    rc = PMIx_Data_pack(NULL, &one, &blob, 1, PMIX_BYTE_OBJECT);
+    PMIX_BYTE_OBJECT_DESTRUCT(&blob);
+    if (PMIX_SUCCESS == rc) {
+        rc = prte_grpcomm_parts_to_bo(true, &one, 1, &pbo);
+    }
+    PMIX_DATA_BUFFER_DESTRUCT(&one);
+    if (PMIX_SUCCESS != rc) {
+        PMIX_ERROR_LOG(rc);
+        return;
+    }
+    PMIX_INFO_LOAD(&info[0], PMIX_LOCAL_COLLECTIVE_STATUS, &st, PMIX_STATUS);
+    PMIX_INFO_LOAD(&info[1], PRTE_GRPCOMM_PARTICIPANTS, &pbo, PMIX_BYTE_OBJECT);
+    PMIX_BYTE_OBJECT_DESTRUCT(&pbo);
+
+    PMIX_DATA_BUFFER_CREATE(relay);
+    rrc = fence_sig_pack(relay, coll->sig);
+    if (PRTE_SUCCESS == rrc) {
+        rrc = fence_op_pack(relay, coll->op, coll->purpose);
+    }
+    if (PRTE_SUCCESS == rrc) {
+        rrc = fence_gen_pack(relay, coll->generation);
+    }
+    rc = (PRTE_SUCCESS == rrc) ? PMIX_SUCCESS : prte_pmix_convert_rc(rrc);
+    if (PMIX_SUCCESS == rc) {
+        rc = PMIx_Data_pack(NULL, relay, &ninfo, 1, PMIX_SIZE);
+    }
+    if (PMIX_SUCCESS == rc) {
+        rc = PMIx_Data_pack(NULL, relay, info, ninfo, PMIX_INFO);
+    }
+    PMIX_INFO_DESTRUCT(&info[0]);
+    PMIX_INFO_DESTRUCT(&info[1]);
+    if (PMIX_SUCCESS == rc && PRTE_GRPCOMM_FENCE_OP_ALLGATHER == coll->op) {
+        /* nothing to contribute is still a contribution */
+        PMIX_DATA_BUFFER_CONSTRUCT(&bkt);
+        empty.bytes = NULL;
+        empty.size = 0;
+        rc = PMIx_Data_embed(&bkt, &empty);
+        if (PMIX_SUCCESS == rc) {
+            rc = PMIx_Data_copy_payload(relay, &bkt);
+        }
+        PMIX_DATA_BUFFER_DESTRUCT(&bkt);
+    }
+    if (PMIX_SUCCESS == rc) {
+        PMIX_DATA_BUFFER_CREATE(coll->my_contribution);
+        rc = PMIx_Data_copy_payload(coll->my_contribution, relay);
+    }
+    if (PMIX_SUCCESS != rc) {
+        PMIX_ERROR_LOG(rc);
+        PMIX_DATA_BUFFER_RELEASE(relay);
+        return;
+    }
+    PMIX_DATA_BUFFER_CREATE(framed);
+    rrc = pack_epoch_frame(framed, relay);
+    PMIX_DATA_BUFFER_RELEASE(relay);
+    if (PRTE_SUCCESS != rrc) {
+        PMIX_DATA_BUFFER_RELEASE(framed);
+        return;
+    }
+    PRTE_RML_SEND(rrc, PRTE_PROC_MY_NAME->rank, framed, PRTE_RML_TAG_FENCE);
+    if (PRTE_SUCCESS != rrc) {
+        PRTE_ERROR_LOG(rrc);
+        PMIX_DATA_BUFFER_RELEASE(framed);
+    }
+}
+
+typedef struct {
+    pmix_object_t super;
+    prte_event_t ev;
+    prte_grpcomm_fence_signature_t *sig;
+    prte_grpcomm_fence_op_t op;
+    prte_grpcomm_fence_purpose_t purpose;
+    uint32_t gen;
+    pmix_status_t status;
+} prte_fence_expire_caddy_t;
+static void fecdes(prte_fence_expire_caddy_t *p)
+{
+    if (NULL != p->sig) {
+        PMIX_RELEASE(p->sig);
+    }
+}
+static PMIX_CLASS_INSTANCE(prte_fence_expire_caddy_t, pmix_object_t, NULL, fecdes);
+
+static void fence_expire_done(int sd, short args, void *cbdata)
+{
+    prte_fence_expire_caddy_t *cd = (prte_fence_expire_caddy_t *) cbdata;
+    prte_grpcomm_fence_t *coll;
+    PRTE_HIDE_UNUSED_PARAMS(sd, args);
+
+    PMIX_ACQUIRE_OBJECT(cd);
+    if (PMIX_SUCCESS != cd->status) {
+        coll = get_tracker(cd->sig, cd->gen, PRTE_GRPCOMM_FENCE_STEP_ROLLUP, false);
+        if (NULL == coll || NULL == coll->my_contribution) {
+            fence_contribute_nothing(cd->sig, cd->op, cd->purpose, cd->gen);
+        }
+    }
+    PMIX_RELEASE(cd);
+}
+
+/* PMIx thread: capture and shift, nothing more */
+static void fence_expire_cbfunc(pmix_status_t status, void *cbdata)
+{
+    prte_fence_expire_caddy_t *cd = (prte_fence_expire_caddy_t *) cbdata;
+
+    cd->status = status;
+    PRTE_PMIX_THREADSHIFT(cd, prte_event_base, fence_expire_done);
+}
+
+void prte_grpcomm_fence_expire(int status, pmix_proc_t *sender, pmix_data_buffer_t *buffer,
+                               prte_rml_tag_t tag, void *cbdata)
+{
+    prte_grpcomm_fence_signature_t *sig = NULL;
+    prte_grpcomm_fence_t *coll;
+    prte_fence_expire_caddy_t *cd;
+    prte_grpcomm_fence_op_t op = PRTE_GRPCOMM_FENCE_OP_BARRIER;
+    prte_grpcomm_fence_purpose_t purpose = PRTE_GRPCOMM_FENCE_FOR_UNKNOWN;
+    pmix_collective_op_t pop;
+    pmix_rank_t *dmns = NULL;
+    size_t ndmns = 0, n;
+    bool mine = false;
+    uint32_t gen = 0;
+    uint8_t kind = 0;
+    int timeout = 0, rrc;
+    int32_t cnt;
+    pmix_status_t rc;
+    PRTE_HIDE_UNUSED_PARAMS(status, sender, tag, cbdata);
+
+    cnt = 1;
+    rc = PMIx_Data_unpack(NULL, buffer, &kind, &cnt, PMIX_UINT8);
+    if (PMIX_SUCCESS == rc) {
+        cnt = 1;
+        rc = PMIx_Data_unpack(NULL, buffer, &timeout, &cnt, PMIX_INT);
+    }
+    if (PMIX_SUCCESS != rc) {
+        PMIX_ERROR_LOG(rc);
+        return;
+    }
+    rrc = fence_sig_unpack(buffer, &sig);
+    if (PRTE_SUCCESS == rrc) {
+        rrc = fence_op_unpack(buffer, &op, &purpose);
+    }
+    if (PRTE_SUCCESS == rrc) {
+        rrc = fence_gen_unpack(buffer, &gen);
+    }
+    if (PRTE_SUCCESS != rrc) {
+        PRTE_ERROR_LOG(rrc);
+        if (NULL != sig) {
+            PMIX_RELEASE(sig);
+        }
+        return;
+    }
+
+    if (PRTE_FENCE_EXPIRE_REQUEST == kind) {
+        if (!PRTE_PROC_IS_MASTER || prte_grpcomm_fence_gen_is_stale(sig, gen) ||
+            NULL == (coll = get_tracker(sig, gen, PRTE_GRPCOMM_FENCE_STEP_ROLLUP, true))) {
+            PMIX_RELEASE(sig);
+            return;
+        }
+        (void) prte_grpcomm_fence_op_merge(coll, op);
+        (void) prte_grpcomm_fence_purpose_merge(coll, purpose);
+        if (coll->timeout < timeout) {
+            coll->timeout = timeout;
+        }
+        expire_fence_op(coll);
+        PMIX_RELEASE(sig);
+        return;
+    }
+
+    /* the order: hand up what our server holds, or say it holds nothing */
+    coll = get_tracker(sig, gen, PRTE_GRPCOMM_FENCE_STEP_ROLLUP, false);
+    if (NULL != coll && NULL != coll->my_contribution) {
+        PMIX_RELEASE(sig);
+        return;
+    }
+    if (PRTE_SUCCESS == create_dmns(sig, &dmns, &ndmns)) {
+        for (n = 0; n < ndmns; n++) {
+            if (PRTE_PROC_MY_NAME->rank == dmns[n]) {
+                mine = true;
+                break;
+            }
+        }
+        free(dmns);
+    }
+    if (!mine) {
+        PMIX_RELEASE(sig);
+        return;
+    }
+    pop = (PRTE_GRPCOMM_FENCE_FOR_CONNECT == purpose)      ? PMIX_COLLECTIVE_CONNECT
+          : (PRTE_GRPCOMM_FENCE_FOR_DISCONNECT == purpose) ? PMIX_COLLECTIVE_DISCONNECT
+                                                           : PMIX_COLLECTIVE_FENCE;
+    cd = PMIX_NEW(prte_fence_expire_caddy_t);
+    cd->sig = sig;
+    cd->op = op;
+    cd->purpose = purpose;
+    cd->gen = gen;
+    rc = PMIx_server_collective_expire(pop, NULL, sig->signature, sig->sz, NULL, 0,
+                                       fence_expire_cbfunc, cd);
+    if (PMIX_SUCCESS != rc) {
+        fence_contribute_nothing(sig, op, purpose, gen);
+        PMIX_RELEASE(cd);
+    }
+}
+
 /* The controller's guard timer for a fence a participant put a deadline on.
  * Firing it completes every participant with PMIX_ERR_TIMEOUT rather than
  * leaving them blocked in PMIx_Fence forever.
@@ -502,6 +902,12 @@ static void fence_timeout(int sd, short args, void *cbdata)
     PMIX_OUTPUT_VERBOSE((1, prte_grpcomm_globals.output,
                          "%s grpcomm:fence timeout after %d seconds",
                          PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), coll->timeout));
+    /* the deadline: have every daemon hand up what it has (and arm the
+     * backstop) - or, the expiry having failed to complete, abort */
+    if (!coll->expired) {
+        expire_fence_op(coll);
+        return;
+    }
     coll->status = PMIX_ERR_TIMEOUT;
     abort_fence_op(coll, PMIX_ERR_TIMEOUT);
 }
@@ -539,6 +945,11 @@ void prte_grpcomm_fence_restart(void)
         coll->converged = false;
         PMIX_DATA_BUFFER_DESTRUCT(&coll->bucket);
         PMIX_DATA_BUFFER_CONSTRUCT(&coll->bucket);
+        if (NULL != coll->pblobs) {
+            PMIX_DATA_BUFFER_RELEASE(coll->pblobs);
+        }
+        coll->npblobs = 0;
+        coll->punknown = false;
 
         /* recompute what the repaired tree owes us - dmns stays the full
          * pre-fault set, and get_num_contributors() already skips the daemons
@@ -674,6 +1085,60 @@ static bool fence_should_delay(void)
             == PRTE_PROC_MY_NAME->rank);
 }
 
+/* Our participants' directives, as the contribution carries them: the
+ * server's own PMIX_LOCAL_PARTICIPANTS is left out - nothing upstream reads
+ * it, and it names "local" procs without saying which node - and, when this
+ * server ran out of time, our blob goes in under PRTE_GRPCOMM_PARTICIPANTS.
+ * The array is a shallow copy, so the ordinary fence pays for one small
+ * allocation of pointers' worth and no deep copy. */
+static pmix_status_t pack_fence_info(pmix_data_buffer_t *relay, prte_pmix_fence_caddy_t *cd)
+{
+    pmix_info_t *arr = NULL;
+    pmix_byte_object_t bo;
+    pmix_data_buffer_t one;
+    size_t n, k = 0;
+    bool partial = (!cd->pknown || (NULL != cd->pbo.bytes && 0 < cd->pbo.size));
+    pmix_status_t rc = PMIX_SUCCESS;
+
+    PMIX_BYTE_OBJECT_CONSTRUCT(&bo);
+    arr = (pmix_info_t *) calloc(cd->ninfo + 1, sizeof(pmix_info_t));
+    if (NULL == arr) {
+        return PMIX_ERR_NOMEM;
+    }
+    for (n = 0; NULL != cd->info && n < cd->ninfo; n++) {
+        if (!PMIX_CHECK_KEY(&cd->info[n], PMIX_LOCAL_PARTICIPANTS)) {
+            memcpy(&arr[k++], &cd->info[n], sizeof(pmix_info_t));
+        }
+    }
+    if (partial) {
+        PMIX_DATA_BUFFER_CONSTRUCT(&one);
+        if (cd->pknown) {
+            rc = PMIx_Data_pack(NULL, &one, &cd->pbo, 1, PMIX_BYTE_OBJECT);
+        }
+        if (PMIX_SUCCESS == rc) {
+            rc = prte_grpcomm_parts_to_bo(cd->pknown, &one, cd->pknown ? 1 : 0, &bo);
+        }
+        PMIX_DATA_BUFFER_DESTRUCT(&one);
+        if (PMIX_SUCCESS == rc) {
+            PMIX_INFO_LOAD(&arr[k], PRTE_GRPCOMM_PARTICIPANTS, &bo, PMIX_BYTE_OBJECT);
+            ++k;
+        }
+    }
+    if (PMIX_SUCCESS == rc) {
+        rc = PMIx_Data_pack(NULL, relay, &k, 1, PMIX_SIZE);
+    }
+    if (PMIX_SUCCESS == rc && 0 < k) {
+        rc = PMIx_Data_pack(NULL, relay, arr, k, PMIX_INFO);
+    }
+    /* only the entry we loaded is ours to destruct - the rest are borrowed */
+    if (partial && 0 < k && PMIX_CHECK_KEY(&arr[k - 1], PRTE_GRPCOMM_PARTICIPANTS)) {
+        PMIX_INFO_DESTRUCT(&arr[k - 1]);
+    }
+    PMIX_BYTE_OBJECT_DESTRUCT(&bo);
+    free(arr);
+    return rc;
+}
+
 static void fence(int sd, short args, void *cbdata)
 {
     prte_pmix_fence_caddy_t *cd = (prte_pmix_fence_caddy_t *) cbdata;
@@ -719,9 +1184,10 @@ static void fence(int sd, short args, void *cbdata)
      * daemon is a participant like any other, and if it is the second one to
      * reach a tracker its answer has to agree with the first. */
     if (!prte_grpcomm_fence_op_merge(coll,
-                                     prte_grpcomm_fence_op_from_info(cd->info, cd->ninfo))) {
-        prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-prte-grpcomm.txt", "fence-op-mismatch", true,
-                       prte_process_info.nodename);
+                                     prte_grpcomm_fence_op_from_info(cd->info, cd->ninfo)) ||
+        !prte_grpcomm_fence_purpose_merge(coll, cd->purpose)) {
+        prte_show_help_procs(coll->sig->signature, coll->sig->sz, "help-prte-grpcomm.txt",
+                             "fence-op-mismatch", true, prte_process_info.nodename);
         if (PMIX_SUCCESS == coll->status) {
             coll->status = PMIX_ERR_INVALID_ARG;
         }
@@ -739,7 +1205,7 @@ static void fence(int sd, short args, void *cbdata)
     }
 
     /* say which operation this contribution belongs to */
-    rc = fence_op_pack(relay, coll->op);
+    rc = fence_op_pack(relay, coll->op, coll->purpose);
     if (PRTE_SUCCESS != rc) {
         PRTE_ERROR_LOG(rc);
         PMIX_DATA_BUFFER_RELEASE(relay);
@@ -757,21 +1223,12 @@ static void fence(int sd, short args, void *cbdata)
     }
 
     // pack the info structs
-    rc = PMIx_Data_pack(NULL, relay, &cd->ninfo, 1, PMIX_SIZE);
+    rc = pack_fence_info(relay, cd);
     if (PMIX_SUCCESS != rc) {
         PMIX_ERROR_LOG(rc);
         PMIX_DATA_BUFFER_RELEASE(relay);
         st = rc;
         goto done;
-    }
-    if (0 < cd->ninfo) {
-        rc = PMIx_Data_pack(NULL, relay, cd->info, cd->ninfo, PMIX_INFO);
-        if (PMIX_SUCCESS != rc) {
-            PMIX_ERROR_LOG(rc);
-            PMIX_DATA_BUFFER_RELEASE(relay);
-            st = rc;
-            goto done;
-        }
     }
 
     /* Pass along the payload - for an allgather, and only for one.
@@ -923,6 +1380,7 @@ void prte_grpcomm_fence_recv(int status, pmix_proc_t *sender,
      * a compiler that cannot see across the unpack has to assume they might
      * be read, and if one ever were, silence is the only safe answer. */
     prte_grpcomm_fence_op_t op = PRTE_GRPCOMM_FENCE_OP_UNKNOWN;
+    prte_grpcomm_fence_purpose_t purpose = PRTE_GRPCOMM_FENCE_FOR_UNKNOWN;
     uint32_t gen = PRTE_GRPCOMM_FENCE_GEN_UNKNOWN;
     PRTE_HIDE_UNUSED_PARAMS(status, tag, cbdata);
 
@@ -966,7 +1424,7 @@ void prte_grpcomm_fence_recv(int status, pmix_proc_t *sender,
     /* Which operation and which round this contribution belongs to.  Both are
      * read before the tracker is looked up, because whether we want a tracker
      * at all depends on the round. */
-    rc = fence_op_unpack(buffer, &op);
+    rc = fence_op_unpack(buffer, &op, &purpose);
     if (PRTE_SUCCESS != rc) {
         PRTE_ERROR_LOG(rc);
         PMIX_RELEASE(sig);
@@ -1039,7 +1497,8 @@ void prte_grpcomm_fence_recv(int status, pmix_proc_t *sender,
     }
     PMIX_RELEASE(sig);
 
-    if (!prte_grpcomm_fence_op_merge(coll, op)) {
+    if (!prte_grpcomm_fence_op_merge(coll, op) ||
+        !prte_grpcomm_fence_purpose_merge(coll, purpose)) {
         /* The participants asked for different collectives.  Report it and
          * carry on: the contribution still has to be counted or the fence
          * never converges, and it is convergence that carries the failure
@@ -1047,8 +1506,8 @@ void prte_grpcomm_fence_recv(int status, pmix_proc_t *sender,
          * same treatment a non-success PMIX_LOCAL_COLLECTIVE_STATUS gets, and
          * the status is deliberately the one PMIx answers for the local form
          * of the same disagreement. */
-        prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-prte-grpcomm.txt", "fence-op-mismatch", true,
-                       prte_process_info.nodename);
+        prte_show_help_procs(coll->sig->signature, coll->sig->sz, "help-prte-grpcomm.txt",
+                             "fence-op-mismatch", true, prte_process_info.nodename);
         if (PMIX_SUCCESS == coll->status) {
             coll->status = PMIX_ERR_INVALID_ARG;
         }
@@ -1071,6 +1530,11 @@ void prte_grpcomm_fence_recv(int status, pmix_proc_t *sender,
     cnt = 1;
     rc = PMIx_Data_unpack(NULL, buffer, &ninfo, &cnt, PMIX_SIZE);
     if (PMIX_SUCCESS != rc) {
+        PMIX_ERROR_LOG(rc);
+        return;
+    }
+    if (!prte_pmix_count_fits(buffer, ninfo)) {
+        rc = PMIX_ERR_BAD_PARAM;
         PMIX_ERROR_LOG(rc);
         return;
     }
@@ -1112,7 +1576,20 @@ void prte_grpcomm_fence_recv(int status, pmix_proc_t *sender,
                 PMIX_SUCCESS == coll->status) {
                 coll->status = st;
             }
+
+        } else if (PMIX_CHECK_KEY(&info[n], PRTE_GRPCOMM_PARTICIPANTS)) {
+            /* who took part below, from the servers that ran out of time */
+            if (NULL == coll->pblobs) {
+                PMIX_DATA_BUFFER_CREATE(coll->pblobs);
+            }
+            prte_grpcomm_parts_merge(&info[n].value, coll->pblobs, &coll->npblobs,
+                                     &coll->punknown);
         }
+    }
+    /* a server ran out of time: the controller sets one deadline for all
+     * of them - see "One deadline" in AGENTS.md */
+    if (PMIX_ERR_TIMEOUT == st) {
+        note_fence_timed_out(coll);
     }
 
     /* Arm the deadline, if a participant asked for one.  Only the controller
@@ -1174,6 +1651,122 @@ void prte_grpcomm_fence_recv(int status, pmix_proc_t *sender,
  * last. Only the timeout and the local collective status are ever read out of
  * it, and both are accumulated on the tracker, so this says the same thing
  * without depending on a message being present. */
+/* Is this participant one the rollup still has to hear from?
+ *
+ * Not if it has departed, nor if the daemon hosting it has failed - the fault
+ * handler decides those - nor if it is not below us at all. Otherwise it is
+ * awaited until the subtree it lives in has reported, or until we have
+ * contributed ourselves if it is one of ours. */
+static bool participant_awaited(prte_grpcomm_fence_t *coll, prte_proc_t *proc)
+{
+    pmix_rank_t dmn;
+    int slot;
+
+    if (prte_grpcomm_departed_has(proc->name.nspace, proc->name.rank)) {
+        return false;
+    }
+    if (NULL == proc->node || NULL == proc->node->daemon) {
+        /* not placed, so create_dmns() did not count a daemon for it */
+        return false;
+    }
+    dmn = proc->node->daemon->name.rank;
+    if (pmix_bitmap_is_set_bit(&prte_rml_base.failed_dmns, dmn)) {
+        return false;
+    }
+    if (dmn == PRTE_PROC_MY_NAME->rank) {
+        return !coll->self_reported;
+    }
+    slot = prte_rml_get_subtree_index(dmn);
+    if (0 > slot) {
+        return false;
+    }
+    return !pmix_bitmap_is_set_bit(&coll->reported_slots, slot);
+}
+
+/* Is the rollup short only of participants that have departed?
+ *
+ * nexpected counts a contribution from every child subtree holding a
+ * participant, and from us if we hold one - and a daemon whose participants
+ * have all terminated has no PMIx server left to contribute for them, so in a
+ * survivable job its subtree can be owed a contribution that is never coming.
+ * See grpcomm_departed.c for how a departure reaches us, and why it can never
+ * be mistaken for a subtree that reported and then lost its processes: a
+ * tracker records which subtrees reported, and a subtree that reported is
+ * done with however its processes fared afterwards.
+ *
+ * The answer is per participant, through the job map, so it costs a walk of
+ * the signature - which is why it is asked only once the count has fallen
+ * short, and only when one of the signature's jobs has lost somebody. A DVM
+ * where nothing has departed never gets past the first test.
+ *
+ * The fence's status is left alone. A departed process is not a participant
+ * any more, exactly as the PMIx server treats a whole-job fence started after
+ * one of its clients died - and failing the fence would make every survivor's
+ * PMIx server discard the data the survivors did contribute. A process lost
+ * while it was still being waited for on a daemon that has others is reported
+ * by that daemon's PMIx server, through PMIX_LOCAL_COLLECTIVE_STATUS, as
+ * before. */
+static bool departed_only(prte_grpcomm_fence_t *coll)
+{
+    prte_job_t *jdata;
+    prte_proc_t *proc;
+    size_t n;
+    int i;
+    bool any = false;
+
+    /* a fence over the daemon job (NULL dmns) has no application processes
+     * to have departed */
+    if (pmix_list_is_empty(&prte_grpcomm_globals.departed) ||
+        NULL == coll->sig || NULL == coll->dmns) {
+        return false;
+    }
+    for (n = 0; n < coll->sig->sz; n++) {
+        if (prte_grpcomm_departed_any(coll->sig->signature[n].nspace)) {
+            any = true;
+            break;
+        }
+    }
+    if (!any) {
+        return false;
+    }
+
+    for (n = 0; n < coll->sig->sz; n++) {
+        jdata = prte_get_job_data_object(coll->sig->signature[n].nspace);
+        if (NULL == jdata || NULL == jdata->procs) {
+            /* cannot tell who is left - keep waiting, as the count says */
+            return false;
+        }
+        if (PMIX_RANK_WILDCARD == coll->sig->signature[n].rank) {
+            for (i = 0; i < jdata->procs->size; i++) {
+                proc = (prte_proc_t *) pmix_pointer_array_get_item(jdata->procs, i);
+                if (NULL != proc && participant_awaited(coll, proc)) {
+                    return false;
+                }
+            }
+            continue;
+        }
+        proc = (prte_proc_t *) pmix_pointer_array_get_item(jdata->procs,
+                                                           coll->sig->signature[n].rank);
+        if (NULL != proc && participant_awaited(coll, proc)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void prte_grpcomm_fence_departed_recheck(void)
+{
+    prte_grpcomm_fence_t *coll, *nxt;
+
+    /* check_complete() can answer a tracker, but the answer goes out as a
+     * message - nothing here unlinks it - so walking safely is belt and
+     * braces rather than load-bearing */
+    PMIX_LIST_FOREACH_SAFE(coll, nxt, &prte_grpcomm_globals.fence_ops,
+                           prte_grpcomm_fence_t) {
+        check_complete(coll);
+    }
+}
+
 static void check_complete(prte_grpcomm_fence_t *coll)
 {
     int rc;
@@ -1182,7 +1775,7 @@ static void check_complete(prte_grpcomm_fence_t *coll)
         return;
     }
 
-    if (!tree_gather_converged(coll)) {
+    if (!tree_gather_converged(coll) && !departed_only(coll)) {
         return;
     }
 
@@ -1247,6 +1840,12 @@ static int tree_gather_answer(prte_grpcomm_fence_t *coll)
         PMIX_OUTPUT_VERBOSE((1, prte_grpcomm_globals.output,
                              "%s grpcomm fence HNP reports complete",
                              PRTE_NAME_PRINT(PRTE_PROC_MY_NAME)));
+        /* ran out of time: say who never took part. A fence, connect or
+         * disconnect returns nothing to its callers, so this is where they
+         * are named */
+        if (PMIX_ERR_TIMEOUT == coll->status) {
+            report_fence_nonparticipants(coll);
+        }
         PMIX_DATA_BUFFER_CREATE(reply);
         rc = fence_sig_pack(reply, coll->sig);
         if (PRTE_SUCCESS != rc) {
@@ -1284,6 +1883,19 @@ static int tree_gather_answer(prte_grpcomm_fence_t *coll)
                 return prte_pmix_convert_status(rc);
             }
         }
+        /* A connect or disconnect that converged here has happened, once:
+         * this is the one place in the DVM that sees each round of the
+         * collective complete exactly once, whichever daemons host its
+         * participants - so it is where the assemblage is recorded or
+         * dropped.  Doing it before the release goes out means no
+         * participant can be released, and depart, ahead of its record. */
+        if (PMIX_SUCCESS == coll->status) {
+            if (PRTE_GRPCOMM_FENCE_FOR_CONNECT == coll->purpose) {
+                prte_pmix_server_connection_record(coll->sig->signature, coll->sig->sz);
+            } else if (PRTE_GRPCOMM_FENCE_FOR_DISCONNECT == coll->purpose) {
+                prte_pmix_server_connection_drop(coll->sig->signature, coll->sig->sz);
+            }
+        }
         /* xcast copies the payload, so the buffer is still ours to free */
         rc = prte_grpcomm_release_bcast(PRTE_RML_TAG_FENCE_RELEASE, reply);
         PMIX_DATA_BUFFER_RELEASE(reply);
@@ -1309,7 +1921,7 @@ static int tree_gather_answer(prte_grpcomm_fence_t *coll)
     /* the aggregate travels as a contribution like any other, so it names its
      * operation like any other - this is the merged answer for our whole
      * subtree, which is what our parent has to agree with */
-    rc = fence_op_pack(reply, coll->op);
+    rc = fence_op_pack(reply, coll->op, coll->purpose);
     if (PRTE_SUCCESS != rc) {
         PRTE_ERROR_LOG(rc);
         PMIX_DATA_BUFFER_RELEASE(reply);
@@ -1329,6 +1941,9 @@ static int tree_gather_answer(prte_grpcomm_fence_t *coll)
     if (PMIX_SUCCESS != coll->status) {
         ++ninfo;
     }
+    if (0 < coll->npblobs || coll->punknown) {
+        ++ninfo;
+    }
     if (0 < ninfo) {
         size_t idx = 0;
         PMIX_INFO_CREATE(info, ninfo);
@@ -1338,6 +1953,18 @@ static int tree_gather_answer(prte_grpcomm_fence_t *coll)
         if (PMIX_SUCCESS != coll->status) {
             PMIX_INFO_LOAD(&info[idx++], PMIX_LOCAL_COLLECTIVE_STATUS,
                            &coll->status, PMIX_STATUS);
+        }
+        if (0 < coll->npblobs || coll->punknown) {
+            pmix_byte_object_t pbo;
+
+            /* who took part below, carried up unopened */
+            if (PMIX_SUCCESS == prte_grpcomm_parts_to_bo(!coll->punknown, coll->pblobs,
+                                                         coll->npblobs, &pbo)) {
+                PMIX_INFO_LOAD(&info[idx++], PRTE_GRPCOMM_PARTICIPANTS, &pbo, PMIX_BYTE_OBJECT);
+                PMIX_BYTE_OBJECT_DESTRUCT(&pbo);
+            } else {
+                ninfo = idx;
+            }
         }
     }
     rc = PMIx_Data_pack(NULL, reply, &ninfo, 1, PMIX_SIZE);
@@ -1678,6 +2305,42 @@ prte_grpcomm_fence_t *prte_grpcomm_fence_get_tracker(prte_grpcomm_fence_signatur
     return get_tracker(sig, generation, step, create);
 }
 
+/* Add the daemon hosting each process of a job, once each, to the list -
+ * for a daemon that no longer holds the job's map. Returns false when there
+ * is no process placed to walk. */
+static bool add_job_daemons(prte_job_t *jdata, pmix_list_t *ds)
+{
+    prte_proc_t *proc;
+    prte_namelist_t *nm;
+    bool found, any = false;
+    int i;
+
+    if (NULL == jdata->procs) {
+        return false;
+    }
+    for (i = 0; i < jdata->procs->size; i++) {
+        proc = (prte_proc_t *) pmix_pointer_array_get_item(jdata->procs, i);
+        if (NULL == proc || NULL == proc->node || NULL == proc->node->daemon) {
+            continue;
+        }
+        any = true;
+        found = false;
+        PMIX_LIST_FOREACH(nm, ds, prte_namelist_t) {
+            if (nm->name.rank == proc->node->daemon->name.rank) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            nm = PMIX_NEW(prte_namelist_t);
+            PMIX_LOAD_PROCID(&nm->name, PRTE_PROC_MY_NAME->nspace,
+                             proc->node->daemon->name.rank);
+            pmix_list_append(ds, &nm->super);
+        }
+    }
+    return any;
+}
+
 static int create_dmns(prte_grpcomm_fence_signature_t *sig,
                        pmix_rank_t **dmns, size_t *ndmns)
 {
@@ -1767,9 +2430,26 @@ static int create_dmns(prte_grpcomm_fence_signature_t *sig,
                 }
                 continue;
             }
-            PRTE_ERROR_LOG(PRTE_ERR_NOT_FOUND);
-            rc = PRTE_ERR_NOT_FOUND;
-            break;
+            /* A daemon gives up its map of a job when its own share of the
+             * job ends (state/prted's job_teardown) - but the job goes on
+             * elsewhere, and this daemon still relays the job's collectives
+             * for its subtree for as long as it does. Refusing here dropped
+             * the contribution of every daemon below one whose processes had
+             * all finished, and the fence hung. The job object, and the
+             * placement of every process in it, stays until the DVM says the
+             * job is over, and that is all a participant needs: a named rank
+             * is resolved through it below anyway, and a wildcard is resolved
+             * through it here. A daemon that has not been told of the job's
+             * processes yet has nothing to walk, and is refused as before. */
+            if (PMIX_RANK_WILDCARD == sig->signature[n].rank) {
+                if (!add_job_daemons(jdata, &ds)) {
+                    PRTE_ERROR_LOG(PRTE_ERR_NOT_FOUND);
+                    rc = PRTE_ERR_NOT_FOUND;
+                    break;
+                }
+                continue;
+            }
+            /* a named rank needs no map - fall through to the lookup below */
         }
         if (PMIX_RANK_WILDCARD == sig->signature[n].rank) {
             PMIX_OUTPUT_VERBOSE((1, prte_grpcomm_globals.output,
@@ -1905,9 +2585,9 @@ static int fence_sig_unpack(pmix_data_buffer_t *buffer,
         PMIX_RELEASE(s);
         return prte_pmix_convert_status(rc);
     }
-    /* the count the unpack takes is an int32_t, so a size it cannot hold is
-     * a corrupt message rather than a signature */
-    if (INT32_MAX < s->sz) {
+    /* a size the unpack's int32_t count cannot hold, or one larger than the
+     * message could carry, is a corrupt message rather than a signature */
+    if (!prte_pmix_count_fits(buffer, s->sz)) {
         PMIX_RELEASE(s);
         return PRTE_ERR_BAD_PARAM;
     }

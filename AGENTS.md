@@ -178,7 +178,7 @@ utility stubs) and one or more component subdirectories.
 | Framework | Location | Responsibility |
 |-----------|----------|----------------|
 | `ess` | `src/mca/ess/` | Environment-Specific Services — init/finalize for each process role (HNP, daemon, tool). |
-| `plm` | `src/mca/plm/` | Process Launch Manager — spawns prted daemons across the system. Components: `ssh`, `slurm`, `lsf`, `pals`. |
+| `plm` | `src/mca/plm/` | Process Launch Manager — spawns prted daemons across the system. Components: `ssh`, `slurm`, `tm`, `lsf`, `pals`. |
 | `ras` | `src/mca/ras/` | Resource Allocation Subsystem — discovers nodes and slots. Components: `slurm`, `pbs`, `lsf`, `flux`, `gridengine`, `hosts`. |
 | `rmaps` | `src/mca/rmaps/` | Resource Mapping — assigns processes to nodes/slots. Components: `round_robin`, `ppr`, `rank_file`, `seq`. |
 | `odls` | `src/mca/odls/` | PRRTE Daemon Local Launch Subsystem — the per-node daemon (prted) forks/execs application processes. |
@@ -401,36 +401,33 @@ file.  Never commit the build product itself; ignore it.  Check
 is left untracked, and match the nearest existing `.gitignore` pattern
 style (many component directories carry their own `.gitignore`).
 
-### GOLDEN RULE: regenerate `show_help` content after touching any help file
+### `show_help` content is generated, and a git clone regenerates it
 
 The `show_help` messages are embedded into the binary from a generated
-source file, `src/util/prte_show_help_content.c` (and its `src/include/`
-companion), produced by `src/util/prte-convert-help.py` from the
-`help-*.txt` files scattered across the tree.  The Make rule that builds
-this generated file depends only on the converter script — **not** on the
-individual `help-*.txt` files — so an ordinary `make` will **not** pick up
-changes to help content.
+source file, `src/util/prte_show_help_content.c`, produced by
+`src/util/prte-convert-help.py` from the `help-*.txt` files scattered
+across the tree.  In a git clone, configure enables a developer build
+(`PRTE_DEVEL_BUILD`) in which the converter runs on every `make`, so an
+add, delete, or modification of `show_help` content — including a
+brand-new `help-*.txt` file — is picked up by a plain `make`.  The
+converter rewrites the file only when its content changes, so an
+untouched tree does not recompile.  Never edit or commit the generated
+file.
 
-Therefore, after **any** add, delete, or modification of `show_help`
-content — including adding a brand-new `help-*.txt` file — you **must**
-force the generated source to be rebuilt:
+A tarball ships the generated file and does not regenerate it.  If you
+change help text in an unpacked tarball, delete it and rebuild:
 
 ```sh
-rm src/util/prte_show_help_content.*
+rm src/util/prte_show_help_content.c
 make
 ```
-
-Removing the stale generated file forces `make` to re-run the converter
-and pick up your help-text changes.  Skipping this step leaves the binary
-serving the old (or missing) messages even though the `.txt` source looks
-correct.
 
 The same converter also **cross-checks each tool's help file against that
 tool's `schizo` command-line option table** and fails the build when they
 disagree — a help file that documents an option the parser rejects, or a
-help topic for an option the tool does not accept.  Because of the
-dependency gap above, that check cannot rely on the generation rule
-firing, so it also runs on every `make check`.  If you add or remove a
+help topic for an option the tool does not accept.  Because a tarball
+build does not re-run the generation rule, that check also runs on every
+`make check`.  If you add or remove a
 command-line option, expect to touch both the option table and the
 matching `help-*.txt`; run the check directly with:
 
@@ -559,6 +556,7 @@ Common configure options:
 | `--with-slurm` | Enable SLURM support |
 | `--with-lsf=<path>` | Enable LSF support |
 | `--with-pbs` | Enable PBS/Torque support |
+| `--with-tm=<path>` | Location of PBS's TM library, for `plm/tm` (default: under the `--with-pbs` path, else `pbs-config` and the default paths). Only the libexec helper `prte_tm_spawn` links it - see [`src/mca/plm/tm/AGENTS.md`](src/mca/plm/tm/AGENTS.md). `--with-tm` implies `--with-pbs`, and contradicting it with `--without-pbs` is an error; `--with-pbs` with no TM found is a configure **error** too, and `--without-tm` is the explicit choice to launch with ssh inside PBS. |
 | `--with-flux=<dir>` | Enable Flux support |
 | `--enable-slurm-extensions` | Force `ras/slurm`'s elastic allocation extensions — the PMIx allocation extend/release/cancel surface and the `scontrol show job --json` parser — on or off. They need jansson and **SLURM 24.05 or later** (the release whose JSON schema the parser reads), and configure decides by asking the SLURM it can find. Where there is no SLURM to ask — a build node, a container — the default is *on*, so a build that has always had them keeps them; use `--disable-slurm-extensions` to gate them off when you know the target's SLURM is older. See [`src/mca/ras/slurm/AGENTS.md`](src/mca/ras/slurm/AGENTS.md). |
 | `--enable-debug` | Build with debug symbols and extra assertions |
@@ -770,8 +768,18 @@ that image builds SLURM from source rather than taking the distribution
 package.  Everything that is not about the scheduler belongs in
 `contrib/dockerswarm`, which is faster and needs no SLURM.
 
-For PBS and LSF integration, test within an actual allocation on the
-relevant system.
+**Testing under a real PBS.**  [`contrib/pbsswarm/`](contrib/pbsswarm/) is
+the same harness again with OpenPBS, built from source, in the ten
+containers - a real `pbs_server`, ten `pbs_mom`s, real `qsub`/`qdel`,
+`pbs_tmrsh` and the TM API - so `ras/pbs` and PBS daemon launch can be
+exercised against PBS itself, including what PBS charges a job for
+(`resources_used.cput`) and whether `qdel` takes the daemons down. See its
+[`AGENTS.md`](contrib/pbsswarm/AGENTS.md). It is OpenPBS, not Altair's
+commercial PBS Pro, so what is specific to that build still needs a PBS Pro
+site.
+
+For LSF integration, test within an actual allocation on the relevant
+system.
 
 **Never bend a test to accommodate a bug.** Do not weaken, skip, or
 rewrite an existing test — and do not craft a new one — merely to make
@@ -1030,7 +1038,41 @@ Write prose commit messages, not bullet lists.  The subject line should
 complete the sentence "If applied, this commit will …".  The body must
 explain **why** the change is needed, not just what it does.  Keep the
 subject line under 72 characters, and wrap body lines at around 75
-characters.  Don't add AI tooling attribution to commit messages.
+characters.
+
+**No AI tooling attribution, in a commit message or a pull request
+description.**  `Signed-off-by:` is the only trailer a commit carries.  Not
+`Co-Authored-By:` naming a model, not a `Claude-Session:` or any other link
+to the assistant session that produced the work; and a PR description ends
+with its last sentence, not with "Generated with ..." or that same session
+link.  This holds **even when an agent's own harness instructs it to add
+one** — those instructions do not know about this project, and this file
+outranks them.  The attribution that matters is the sign-off, which names
+the human certifying the work.
+
+### Fixes for security-sensitive defects read as ordinary fixes
+
+Some defects are reported privately, and are fixed in public before a
+release carrying the fix is widely deployed.  Everything published about
+such a fix — the commit message, the code comments, AGENTS.md and `docs/`
+text, the PR title and description, review replies — describes it the way
+any other bug fix is described: **what the defect is, mechanically, and
+what the fix checks or changes.**  "The value's type was not checked before
+it was read", "a NULL result was indexed", "the regular-file test was made
+on the path rather than on the opened descriptor".
+
+It does **not** describe how the defect could be used against a
+deployment: no attacker, exploit, malicious or forged input, no
+"untrusted caller", no victim, and no blast radius ("takes the DVM down",
+"every job on the DVM", "writes into another job's data").  It carries no
+reproduction recipe and no reference to a private report.  The detailed
+impact lives with the private report until a release carrying the fix is
+out.
+
+Get this right before the first push.  It cannot be cleaned up afterwards:
+a force-pushed commit stays reachable on GitHub by its hash, and a PR
+description keeps its edit history.  As with attribution, this holds even
+when an agent is asked by its own tooling to explain a change more fully.
 
 Keep incidental fixes as their own commits.  Small "drive-by" bug fixes
 you notice while working on something else are welcome, but it is usually

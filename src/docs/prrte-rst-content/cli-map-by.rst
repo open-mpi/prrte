@@ -128,6 +128,28 @@ applied at the job level:
   a network or fabric device is named by its own GUIDs or MAC address,
   which hwloc always has.
 
+  **NVIDIA GPUs do not need NVML.** The NVIDIA kernel driver publishes
+  each GPU's ``GPU-<uuid>`` itself, in
+  ``/proc/driver/nvidia/gpus/<PCI bus id>/information``. When a daemon
+  discovers its node and hwloc has recorded no identity for an NVIDIA
+  GPU, the identity is read from that file instead -- it is the same
+  value NVML reports -- so mapping by GPU works with a distribution's
+  hwloc. A GPU the driver does not list (the driver is not loaded, or a
+  container hides it) or lists before the GPU has been initialized (the
+  driver then prints the identity as ``?`` characters) is still unnamed,
+  and the request is still refused. Starting ``nvidia-persistenced`` keeps
+  the GPUs initialized. A node described by ``hwloc_use_topo_file`` is
+  never given an identity this way, since the file may describe some
+  other machine.
+
+  Because a GPU's identity can now depend on the driver's state when the
+  daemon starts, ``--uniform-nodes`` deserves care with GPU mapping. That
+  option makes every node take the topology of the first daemon to report,
+  so the check is made against that node alone. A different node whose
+  driver cannot name one of its GPUs is mapped anyway, and its processes
+  are told nothing, so each sees every GPU on its node. Without
+  ``--uniform-nodes`` that node is refused.
+
   Given that identity, each process is also handed its GPUs in the
   variable its vendor's runtime reads -- ``CUDA_VISIBLE_DEVICES`` for
   NVIDIA, ``ROCR_VISIBLE_DEVICES`` for AMD -- naming them by the vendor's
@@ -156,15 +178,23 @@ applied at the job level:
 
   A process mapped against a **network** device is handed it the same
   way, in the variables the fabric libraries read: ``NCCL_IB_HCA`` and
-  ``UCX_NET_DEVICES`` for a Mellanox or NVIDIA InfiniBand adapter, and
-  ``PSM3_NIC`` for an Intel Omni-Path adapter. The device is named by the
-  name those libraries accept -- ``mlx5_0`` -- which is the name hwloc
-  gave it, so unlike the GPU case there is no identity that can be
-  missing. Nothing is set for an adapter whose fabric has no component
-  behind it, and no variable that takes a device *unit number* is set at
-  all (``HFI_UNIT``, ``FI_OPX_HFI_SELECT``): a unit number is meaningful
-  only against the enumeration it came from, and a wrong one there does
-  not fail, it quietly puts the process on another adapter.
+  ``UCX_NET_DEVICES`` for an InfiniBand or RoCE adapter (NVIDIA, Broadcom,
+  or Intel's in RoCE mode), with ``FI_VERBS_DEVICE_NAME`` as well unless
+  that name would also select another device on the node;
+  ``FI_EFA_IFACE`` for an EFA device; ``FI_CXI_DEVICE_NAME`` for a
+  Slingshot NIC; and ``FI_OPX_HFI_SELECT`` for a single Cornelis
+  Omni-Path adapter. The device is named by the name those
+  libraries accept -- ``mlx5_0`` -- which is the name hwloc gave it, even
+  when the device was given as another name for the same adapter, such as
+  its network interface; so unlike the GPU case there is no identity that
+  can be missing. Nothing is set for an adapter whose fabric has no
+  component behind it, or where the variable cannot name the device
+  exactly. ``FI_OPX_HFI_SELECT`` takes a unit number, and is set because
+  OPX opens unit *N* as the device named ``hfi1_N``; no other variable
+  that takes a device *unit number* is set (``HFI_UNIT``): a unit number
+  is otherwise meaningful only against the enumeration it came from, and
+  a wrong one there does not fail, it quietly puts the process on another
+  adapter.
 
   The assignment is also readable directly, whether or not a device
   variable was set, as the ``PMIX_DEVICE_ID`` key of the process's own
@@ -201,7 +231,12 @@ while ``--mapby device=gpu,ndev=2`` names a device called
 * ``OVERSUBSCRIBE`` allow more processes on a node than processing
   elements. Note that this describes the whole job. It may be written in
   a per-app ``--mapby`` string, where it is taken to describe the job
-  (see "Per-app-context mapping" below).
+  (see "Per-app-context mapping" below). An oversubscribed node still
+  holds at most 64 processes per slot, and at least 1024 however few
+  slots it has; a job asking for more than its nodes can hold that way
+  fails to map. The ``prte_rmaps_base_max_procs_per_slot`` and
+  ``prte_rmaps_base_max_procs_per_node_floor`` MCA parameters set those
+  two numbers, and a per-slot value of 0 removes the limit.
 
 * ``NOOVERSUBSCRIBE`` means ``!OVERSUBSCRIBE``. Note that this describes
   the whole job (see above).
@@ -224,7 +259,8 @@ while ``--mapby device=gpu,ndev=2`` names a device called
   per-app ``--mapby`` string it is taken to describe the job.
 
 * ``NOINHERIT`` means ``!INHERIT``. Note that this describes the whole
-  job (see above).
+  job (see above). It also stops a child job from inheriting the
+  parent's ``fwd-environment`` runtime option.
 
 * ``FILE=<path>`` (path to file containing sequential or rankfile entries).
 
@@ -264,11 +300,64 @@ while ``--mapby device=gpu,ndev=2`` names a device called
   one of the process's GPUs, and ``--bindto core`` to a core in one of them
   --- never to a part of the package that is local to neither.
 
-  Devices are handed out in groups taken in order from the device list, so a
-  group is a contiguous run of that order and the ``INTERLEAVE`` qualifier
-  composes with this one. On a node with two GPUs per socket, interleaving
-  across packages and then taking ``ndev=2`` gives each process one GPU from
-  each socket.
+  Devices are handed out in groups, and a group is kept under one PCI root
+  complex wherever the counts allow. A process driving devices under two
+  root complexes can do much worse than one using fewer devices under a
+  single complex, and GPU peer-to-peer traffic between complexes crosses
+  the CPU interconnect, where it is offered at all. So the devices under
+  each root complex are cut into whole groups first, in PCI bus order, and
+  the devices left over from every complex are pooled and grouped after
+  them; those last groups are the only ones that span complexes, and a job
+  with fewer processes never gets them. The number of groups is the same
+  either way. Where no complex holds enough devices for a whole group, the
+  groups are simply consecutive devices in bus order.
+
+  Keeping a group under one complex usually makes it local to less of the
+  machine, so a binding a spanning group admitted can be refused for it: on
+  a node whose dual-port NIC is the only pair under one complex,
+  ``--mapby device=nic:ndev=2 --bindto package`` is refused for that pair,
+  exactly as ``--mapby device=nic --bindto package`` is for any one of its
+  ports.
+
+  The ``INTERLEAVE`` qualifier turns the root-complex grouping off: with it,
+  groups are taken as consecutive runs of the interleaved order, which is
+  what asking for both means. On a node with two GPUs per socket,
+  interleaving across packages and then taking ``ndev=2`` gives each process
+  one GPU from each socket.
+
+* ``NIC[=<n>]`` only applies to the ``DEVICE`` directive, and only when the
+  devices are GPUs. In addition to its GPUs, each process is assigned *n*
+  NICs (one when *n* is not given) from the PCI root complexes of those
+  GPUs. A process told which GPU it has is otherwise left to guess which NIC
+  goes with it, and every communication library guesses differently; PRRTE
+  placed the GPU, so it can say. For example::
+
+     --mapby device=gpu:nic           each GPU with the NIC beside it
+     --mapby device=gpu:ndev=2:nic=2  two GPUs and their two NICs
+
+  Where a GPU's root complex carries NICs with an OpenFabrics (RDMA)
+  device, only those are candidates: a plain Ethernet port beside them is
+  named to no communication library, so it is never used to make up the
+  count. Among the candidates, one behind the same PCIe switch as the GPU
+  is preferred, then one with the faster PCIe link (which keeps a
+  management port beside the GPU from being chosen over the fabric NIC
+  next to it), then one fewer processes have been given, so that GPUs
+  sharing a complex get different NICs while there are enough of them.
+  Processes sharing a GPU (``SHARED``) share its NICs.
+
+  If a GPU's root complexes hold fewer candidates than *n*, the job is not
+  mapped, and the error gives the most that every process on the node can
+  be given. On an AWS p5.48xlarge, for example, each H100 shares its
+  complex with four EFA devices and four ENA Ethernet ports, so ``nic=4``
+  gives each process its four EFA devices and ``nic=8`` is refused. A GPU
+  whose root complex has no NIC at all is still assigned, and its process
+  gets no NIC rather than one from elsewhere, since naming a distant NIC to
+  the libraries would override their own choice; the job is told so, once.
+  Placement and binding are decided by the GPUs alone.
+
+  The NICs are reported with the GPUs, in the ``PMIX_DEVICE_ID`` key of the
+  process's job data, and are named to the libraries that will use them
+  through the same variables a ``--mapby device=nic`` assignment sets.
 
 * ``ORDERED`` only applies to the ``PE-LIST`` option to indicate that
   procs are to be bound to each of the specified CPUs in the order in

@@ -186,8 +186,8 @@ answers `PMIX_ERR_NOT_SUPPORTED` to anything that is not EXTEND/RELEASE/CANCEL
 and the driver reads that as "ask the next module", so a `PMIX_ALLOC_NEW`
 naming hostnames inside a Slurm allocation was served by `ras/hosts` — answered
 `PMIX_SUCCESS` with an allocation id minted, while Slurm was never asked and
-had granted nothing. The daemon launch on the un-allocated node then failed
-and took the DVM down. `docs/todo.rst` records what supporting mixed
+had granted nothing. The daemon launch on the un-allocated node then failed,
+and the DVM terminated. `docs/todo.rst` records what supporting mixed
 allocators would actually take.
 
 ## Who may add a node
@@ -210,11 +210,11 @@ can still be refused cleanly:
   scheduler first and an allocation granted to a request refused afterwards
   would be stranded;
 - without a scheduler, a release by node list in
-  `ras_base_complete_release_request()` only when it has shrink targets, and
-  a release by allocation id in `ras_base_teardown_by_alloc_id()` only when
-  the reservation's nodes carry daemons. A NEW that names no nodes reserves
-  nodes the DVM already has, and a release of daemon-less nodes shrinks
-  nothing; both stay legal.
+  `ras_base_complete_release_request()` only when it has shrink targets -
+  nodes of the general pool, since a node a reservation holds is not shrunk
+  there (see below). A release by allocation id shrinks nothing without a
+  scheduler, so it is not refused. A NEW that names no nodes reserves none,
+  and a release of daemon-less nodes shrinks nothing; both stay legal.
 - a session's nodes (`PMIX_SESSION_INSTANTIATE`, `PMIX_SESSION_EXTEND`) in
   `prte_ras_base_insert_node_string()`, per node, before any is inserted:
   a node with no daemon of ours is refused on a non-elastic DVM, while a node
@@ -222,6 +222,71 @@ can still be refused cleanly:
   another session holds (`ras-base:node-in-session`) - a node belongs to one
   session at a time - and serves the allocation path through the same
   function.
+
+**And only some requesters may.** Bringing hosts into the DVM - or starting
+daemons on hosts it holds - changes what it consists of, and the daemons
+started there are given the DVM's key, so it is held to
+`prte_pmix_server_grow_permitted()` (`src/prted/pmix/pmix_server_access.c`),
+the rule creating a session follows: root, the DVM's own user, and the users
+and groups `--rtos users=`/`groups=` named when it started. A file of hosts
+(`PMIX_ADD_HOSTFILE`, an activation's `PMIX_HOSTFILE`) is held to the same
+rule as the hosts it names, since it is read as whoever named it - a job's
+owner (`prte_pmix_server_job_user()`) or the request's requester
+(`prte_pmix_server_request_user()`) - through `prte_textfile_open()`. It
+is judged in three places, with the same rule:
+
+- `prte_ras_base_modify()`, for an allocation request: a NEW or EXTEND that
+  names nodes (`ras_base_names_hosts()`), and every ACTIVATE. A grow is not judged there when `ras/pmix` is the
+  selected module: its scheduler decides, and is told who asked
+  (`PMIX_REQUESTOR`). Every other module acts on the names itself.
+  An allocation a spawn carries (`PMIX_SPAWN_ALLOC`) comes here too, built
+  by `prte_ras_base_spawn_alloc()`, and is judged as the job's owner: that
+  function drops every identity key from the client's array
+  (`prte_pmix_server_is_identity_key()`) and puts in the owner's
+  `PMIX_USERID`, since the array is the client's own and only PMIx or the
+  spawn's admission may say who asked.
+- session control (`pmix_server_session.c`, `grant_permitted()`):
+  `PMIX_SESSION_INSTANTIATE` and `PMIX_SESSION_EXTEND`. These are the
+  scheduler's directives to the DVM, not requests for resources - a user
+  asks for those through `prte_ras_base_modify()` - so with no scheduler
+  both are for whoever may change the DVM, the session's owner included.
+  These requests reach `prte_ras_base_insert_node_string()` directly and
+  never pass through `prte_ras_base_modify()`.
+- spawn admission (`plm_base_receive.c`): `--add-host`, `--add-hostfile`
+  and `--activate` (`grow_directive()`). The request
+  `prte_ras_base_add_hosts()` then builds names the master as its
+  requester, since the job was judged already, and carries the job, so
+  `ras/hosts` reads its hostfile as the job's owner.
+
+**Taking nodes out is judged the same way.** `prte_ras_base_modify()`
+judges every `PMIX_ALLOC_RELEASE` before any module acts on it - the base's
+own release and ras/slurm's alike - unless `ras/pmix`'s scheduler is to
+decide (`ras_base_release_permitted()`). A release naming an allocation is
+for whoever `prte_pmix_server_session_permitted()` admits to it. One naming
+nodes is judged node by node: a node of a reservation by the same rule
+against that reservation, and a node of the general pool - or one we cannot
+find - by `prte_pmix_server_dvm_permitted()`, since every user's jobs run
+on the general pool. A release naming neither (ras/slurm's by-count) lets
+the DVM choose which nodes go, so it is held to
+`prte_pmix_server_dvm_permitted()` as well. A refusal shows
+`ras-base:release-not-permitted`.
+
+**No host may name an account to reach it as.** `user@host`, and a
+hostfile's `username=`, used to set `PRTE_NODE_USERNAME`, which `plm/ssh`
+put on the launch agent's command line - so the daemon on that node ran as
+some other user than the DVM's, with the DVM's key like any other. Nothing
+in the DVM is built for that, and the attribute is gone: every parser
+refuses such an entry, from anyone - `prte_util_add_dash_host_nodes()`
+(`dash-host:user-host`, which covers `--host`, `PMIX_HOST`/`PMIX_ADD_HOST`
+and every allocation and session node list), the hostfile parser
+(`user-host`), the rankfile parser, and `ras/hosts`' add-hostfile reader.
+Refused, not dropped: reaching the host as our own user instead is not what
+was asked for. An allocation request naming one is refused in
+`prte_ras_base_modify()` (`ras-base:user-host`, `PMIX_ERR_BAD_PARAM`) before
+a scheduler is asked, and a session directive in `parse_directives()`, so
+neither is granted and then refused. A name with any other character than
+letters, digits, `.`, `-` and `_` is refused (`dash-host:invalid-name`),
+since it goes on the launch agent's command line.
 
 A non-elastic DVM used to serve these. An `--add-host` launched its daemon,
 and when that daemon failed to start the requester waited forever on a daemon
@@ -346,11 +411,19 @@ array into its directive and its info and hands it to `prte_ras_base_modify`
 like any other, so it reaches the same modules with the same semantics. Four
 things about the *surroundings* are worth knowing.
 
-- **Who asks.** The requester is the process that asked for the spawn
-  (`PRTE_JOB_LAUNCH_PROXY`), not the job being spawned — that job has no
-  namespace yet, and an allocation must be owned by somebody who exists. It
-  also puts the reservation under the ordinary ownership rules, so the same
-  process can target and release it.
+- **Who asks, and who owns.** The requester is the process that asked for
+  the spawn (`PRTE_JOB_LAUNCH_PROXY`): it is the one asking, the job has no
+  processes yet, and who may use or release the reservation is decided by
+  user, so the same user can target and release it. But a reservation made
+  for the request is *owned* by the job being spawned
+  (`ras_base_give_to_spawned_job()`, flagged by the request's `spawn_alloc`),
+  so it lives as long as the job does. Left with the requester it would end
+  when the requester did — a tool that spawns and leaves while its job runs
+  would take the job's nodes with it, and a parent would keep a finished
+  child's nodes until the parent ended. The job can own it from the start
+  because the DVM names a job as soon as it receives it, before its
+  allocation is asked for. An EXTEND, or a request naming its owner with
+  `PMIX_ALLOC_TARGET`, keeps the ordinary owner.
 - **Where the job waits.** The job is held by the *request* — not parked in
   `prte_cache`, which is drained by whatever DVM-ready event comes next and
   would launch it while its own allocation was still being obtained. Only
@@ -373,8 +446,8 @@ things about the *surroundings* are worth knowing.
   to conclude it is not holding resources for it, and nothing else would ever
   release them — the job they were obtained for does not exist and never
   will. `PRTE_JOB_SPAWN_ALLOC_ID` is what records that debt; it is dropped
-  once the job is running, from which point the allocation is the job's and
-  its disposition is the ordinary one for a reservation.
+  once the job is running, from which point the allocation ends with the job
+  that owns it, by the ordinary disposition for a reservation.
 
 ---
 
@@ -431,8 +504,12 @@ input list.** Walk it carefully before touching allocation code:
   `launch_orted_on_hn` + `NO_USE_LOCAL` handling can instead rename the
   HNP node to `"prte"`, flag it `PRTE_NODE_NON_USABLE`, and skip the
   dedup so the head node is left out of mapping.
-- **General dedup.** For every other node, an exhaustive `prte_nptr_match`
-  scan of the pool decides add-vs-update. `PRTE_NODE_ADD_SLOTS` means
+- **General dedup.** For every other node, the first pool entry
+  `prte_nptr_match` accepts decides add-vs-update - found in a
+  `prte_node_index_t` of the pool built for the insert (`insert_list()`),
+  not by walking the pool per node, which made inserting a large allocation
+  quadratic. The index is built after the HNP rename below and grows with
+  every node inserted, copies included. `PRTE_NODE_ADD_SLOTS` means
   "adjust the existing slot count" (clamped to `[0, slots_max]`) rather
   than replace it. **On a match the incoming object is released and the
   loop moves on**: the pool entry is authoritative, so the duplicate must
@@ -460,10 +537,18 @@ input list.** Walk it carefully before touching allocation code:
   job its nodes' core counts instead of its allocation.
   `prte_set_slots_override` is the deliberate escape hatch: it re-sizes
   even the given ones.
-- **FQDN normalization.** `normalize_node()` truncates an FQDN to the
-  short name, keeping the full name as `rawname` and an alias (unless
-  `prte_keep_fqdn_hostnames` or the name is an IP). Sets
-  `prte_have_fqdn_allocation`.
+- **FQDN normalization, first.** `normalize_node()` truncates an FQDN to
+  the short name with `prte_hostname_strip_domain()`, keeping the full
+  name as `rawname` (which `plm/ssh` launches to) and an alias, unless
+  `prte_keep_fqdn_hostnames` is set or the name is an IP. It runs over
+  the whole list **before anything compares a name** - the
+  `launch_orted_on_hn` check, the HNP dedup, the pool lookup. An
+  allocation is where a resource manager's names enter the system, and
+  the rule is that a name takes its final form where it enters, so that
+  nothing downstream deals with domains. Normalizing after the lookup
+  instead is how a PBS node file naming the HNP's node
+  `n01.cluster.org`, on a host that calls itself `n01`, got that node
+  into the pool twice and a second daemon started beside the HNP.
 - **`DO_NOT_LAUNCH` daemons.** When the daemon job carries
   `PRTE_JOB_DO_NOT_LAUNCH` (offline mapper tests), a synthetic
   `prte_proc_t` daemon is attached to each node so the mapper sees a
@@ -526,16 +611,180 @@ elastic-DVM or PMIx_Allocation code:
 | Base function | Role |
 |---------------|------|
 | `prte_ras_base_modify()` | The `modify` driver (also a state callback). Cycles modules (keyed by `req->key`) to serve a `prte_pmix_server_req_t`; on `PMIX_SUCCESS` calls `prte_ras_base_complete_request`, then invokes the requester's `infocbfunc`. |
+| `prte_ras_base_alloc_owner()` | Called by `prte_ras_base_modify()` before any module: settle whom a `PMIX_ALLOC_NEW`/`EXTEND` is for (`PMIX_ALLOC_UID`/`GID`). See "Whom an allocation is for" below. |
 | `prte_ras_base_add_hosts()` | Collect `PRTE_APP_ADD_HOSTFILE`/`PRTE_APP_ADD_HOST` directives across apps into a `PMIX_ALLOC_EXTEND` request and hand it to `prte_ras_base_modify`. Sets `prte_dvm_ready = false` until processed. |
 | `prte_ras_base_activate_hosts()` | Collect `PRTE_APP_ACTIVATE_HOSTS` directives across apps, resolve them against the node pool, mark the resolved entries `PRTE_NODE_STATE_ADDED` and activate a grow. Adds nothing to the allocation, so it is permitted under a scheduler; must run after `prte_ras_base_add_hosts()`. Sets `prte_dvm_ready = false` when it activates a grow of its own. |
-| `prte_ras_base_spawn_alloc()` | Serve the allocation request carried by a spawn (`PMIX_SPAWN_ALLOC`), in the name of the spawn's requester. Sets `*posted` when one is in flight - the request then holds the job, and the outcome arrives at `prte_plm_base_spawn_alloc_granted()`/`_failed()`. |
+| `prte_ras_base_spawn_alloc()` | Serve the allocation request carried by a spawn (`PMIX_SPAWN_ALLOC`), in the name of the spawn's requester but owned by the job being spawned, so it ends with the job. Sets `*posted` when one is in flight - the request then holds the job, and the outcome arrives at `prte_plm_base_spawn_alloc_granted()`/`_failed()`. |
 | `prte_ras_base_release_spawn_alloc()` | Give back an allocation obtained for a job that then failed to launch, calling `prte_plm_base_spawn_alloc_released()` when it resolves so the spawn's own error can follow. |
 | `prte_ras_base_activate_nodes()` | Resolve one activation — a host specification, a hostfile, or both — against the node pool and mark the resolved entries `PRTE_NODE_STATE_ADDED`, reporting how many entries that changed. Shared by `--activate` and `PMIX_ALLOC_ACTIVATE`. Resolves and marks only: activating the grow is the caller's. |
-| `prte_ras_base_complete_request()` | The heavy reservation router. For `PMIX_ALLOC_NEW`/`EXTEND` it resolves the destination `prte_session_t` (honoring `PMIX_ALLOC_TARGET`/`SHARE`/`INHERITANCE`/`ID`/`REQ_ID`), parses `PMIX_ALLOC_NODE_LIST`, inserts the nodes, and attaches them to the reservation (`add_nodes_to_session`). For `PMIX_ALLOC_RELEASE` it tears down a named reservation or xcasts a `PRTE_DAEMON_SHRINK_CMD`. Marks `PRTE_JOB_EXTEND_DVM` and re-launches daemons for grows. |
+| `prte_ras_base_complete_request()` | The heavy reservation router. For `PMIX_ALLOC_NEW`/`EXTEND` it resolves the destination `prte_session_t` (honoring `PMIX_ALLOC_TARGET`/`SHARE`/`INHERITANCE`/`ID`/`REQ_ID`), parses `PMIX_ALLOC_NODE_LIST`, inserts the nodes, and attaches them to the reservation (`add_nodes_to_session`). For `PMIX_ALLOC_RELEASE` it tears down a reservation named by its id alone, or shrinks out the nodes a release names - those of the named reservation, where it names one too - leaving the master's own node and any without a daemon in the general pool rather than shrinking them. Marks `PRTE_JOB_EXTEND_DVM` and re-launches daemons for grows. A NEW granted by a scheduler that directs by session control does not come here: see `prte_ras_base_adopt_session()`. |
+| `prte_ras_base_adopt_session()` | Finish the session a scheduler instantiated for a NEW from the request its answer is for: owner namespace (the spawned job's, for the allocation a spawn carries), disposition, owner job, requester. It stays DETACHED, standing until released or timed out, unless the request asked to follow its owner (`PMIX_ALLOC_INHERITANCE`, `PMIX_SESSION_SEP` false) or is a spawn's, which follows the job. Gives the session back (teardown) if the request cannot have it. |
 | `prte_ras_base_release_allocation()` | Session-destruct hook: cycles modules whose `release_allocation` matches `session->alloc_module`. |
 | `prte_ras_base_shrink_complete()` | Offers a drained `prte_shrink_campaign_t` to every module's `shrink_complete`. |
-| `prte_ras_base_teardown_reservation()` | Drop a reservation's hold on its nodes (clear `node->session` back to the default pool), deregister it, release the registry's reference on it, and — if `return_to_scheduler` — shrink its daemon-carrying nodes out of the DVM. |
+| `prte_ras_base_teardown_reservation()` | Drop a reservation's hold on its nodes (clear `node->session` back to the default pool), deregister it, release the registry's reference on it, and — if `return_to_scheduler`, and there is a scheduler holding the allocation (`prte_ras_base.scheduler_owned`) and the DVM is elastic — shrink its daemon-carrying nodes out of the DVM. Otherwise the nodes stay, in the general pool. |
 | `prte_ras_base_check_reservations_on_term()` | On namespace termination, fire each reservation's inheritance disposition (`PMIX_ALLOC_INHERIT_NONE`/`CHILD`/`CHILD_DEFAULT`/`DEFAULT`). |
+
+### Whom an allocation is for
+
+Every `PMIX_ALLOC_NEW` or `PMIX_ALLOC_EXTEND` a module is handed carries
+`PMIX_ALLOC_UID` and `PMIX_ALLOC_GID`, the user and group the allocation is
+for. `prte_ras_base_alloc_owner()` puts them there before any module is
+called:
+
+- a requester may name its own uid, and root any uid - no one else may name
+  another user, the DVM's own user included, since none of them could act
+  as one;
+- a requester may name any group it belongs to
+  (`prte_pmix_server_in_group()`, which looks the membership up afresh);
+- anything else is refused with `PMIX_ERR_NO_PERMISSIONS`, and a uid other
+  than the requester's named without a group with `PMIX_ERR_BAD_PARAM`;
+- a requester that names neither gets its own, as PMIx stamped them on the
+  request (`prte_pmix_server_requester_uid`/`_gid`). A spawn's allocation
+  request carries the spawn owner's `PMIX_USERID` and `PMIX_GRPID` for this.
+  A group filled in this way is still the group charged, but the
+  reservation does not share with it: only a group the request named
+  (`req->alloc_gid_named`, which `create_reservation()` turns into
+  `PRTE_SESSION_FLAG_GROUP_ACCESS`) lets its members use the reservation.
+
+Requests that grow the general pool by `--add-host`/`--add-hostfile` ask
+for no allocation and are left alone.
+
+**The module that serves the request owns the rest**, because only it knows
+what it actually asked its scheduler for. It passes the uid/gid on, checks
+that the scheduler's answer names the same ones - an answer naming another
+user or group, or none, is the scheduler's error: fail the request and hand
+back what was granted - and returns them in its answer. The base does not
+repeat that check. What it does do, in `ras_base_complete_grow_request()`,
+is refuse an answer that carries no `PMIX_ALLOC_UID`/`GID` at all
+(`ras-base:alloc-owner-missing`), and record them as a new reservation's
+`owner_uid`/`owner_gid` - never assumed from the requesting job. An
+EXTEND's reservation keeps the owner it has.
+
+- `ras/hosts` asks no one, so the allocation is for exactly what the
+  request carries, and its answer is the request.
+- `ras/pmix` sends them in the request. A NEW's session was made by the
+  scheduler's directive before the answer came, for the owner the
+  directive named, and `prte_ras_base_adopt_session()` checks that owner
+  against the request's: a session made for anyone else is given back by
+  tearing it down, which tells the scheduler it is over. For an EXTEND it
+  compares the scheduler's answer in `owner_answered()`, **before**
+  `merge_answer()` - which would fill the keys in from the request and
+  hide an answer that left them out. On a mismatch it returns the grant
+  with a `PMIX_ALLOC_RELEASE` (`giveback()`) naming the id and the granted
+  nodes, which releases those nodes of the allocation and not what was
+  held before. An answer whose `PMIX_ALLOC_NODE_RESOURCES` grants part of a
+  node (a `PMIX_ALLOC_CPUSET` or `PMIX_ALLOC_DEVICES` for it) is returned
+  the same way (`whole_nodes_answered()`, `ras-base:partial-node-grant`):
+  a session holds whole nodes, and the grant is never widened to the whole
+  node. Session control applies the same check
+  (`prte_ras_base_check_node_resources()`) to `PMIX_SESSION_RESOURCES`.
+- `ras/slurm` completes its requests itself. It answers with the DVM's
+  own uid and gid, since `salloc` runs as that user and the job Slurm
+  creates is that user's, and records them as the session's owner. Asking
+  Slurm for the requested user and group is not done; the note on
+  `prte_ras_slurm_serve_extend_req()` says what it would take.
+
+### Who assigns an allocation's id
+
+An allocation's `PMIX_ALLOC_ID` is assigned by whatever grants it, and is
+how the allocation is named from then on. A requester names its request
+with `PMIX_ALLOC_REQ_ID`, which need not be unique and is returned to it
+alongside the `PMIX_ALLOC_ID`. So:
+
+- `prte_ras_base_modify()` refuses a `PMIX_ALLOC_NEW` that carries a
+  `PMIX_ALLOC_ID` (`ras-base:alloc-id-requested`, `PMIX_ERR_BAD_PARAM`)
+  before any module sees it. An EXTEND or RELEASE may carry one: it names
+  the allocation the request is for.
+- The scheduler's answer carries the id (`ras/pmix` folds it into the
+  request in `merge_answer()`); with no scheduler, `ras/hosts` assigns one
+  (`assign_alloc_id()`); `ras/slurm` uses the SLURM job id.
+- `ras_base_prepare_grow()` refuses a NEW that creates a reservation with no
+  id (`ras-base:alloc-id-missing`) or with one that already names a
+  reservation (`ras-base:alloc-id-in-use`, `PMIX_ERR_EXISTS`).
+  `create_reservation()` never makes one up. Keeping the ids unique is the
+  scheduler's job; the check stops a duplicate from making two
+  reservations answer to one name.
+- A session control `PMIX_SESSION_INSTANTIATE` must carry the scheduler's
+  `PMIX_ALLOC_ID` too (`session_instantiate()` in
+  `src/prted/pmix/pmix_server_session.c`), with the same two refusals.
+
+**A `PMIX_ALLOC_REQ_ID` is turned into the `PMIX_ALLOC_ID` where it comes
+in, and everything past that point works by `PMIX_ALLOC_ID`.** A req_id need
+not be unique, so it names an allocation only to the job that requested it
+(`session->requested_by`, set by `prte_session_set_requested_by()` and,
+unlike `session->requestor`, never refreshed), and only if that job made
+one request under it: `prte_get_session_object_from_refid()` takes the
+requesting namespace and refuses more than one match with
+`PRTE_ERR_BAD_PARAM` (`ras-base:req-id-ambiguous`). The places that take
+one:
+
+- an EXTEND naming only a req_id has the `PMIX_ALLOC_ID` added in
+  `prte_ras_base_modify()` (`ras_base_resolve_req_id()`), before any module
+  or scheduler sees it. A req_id that names none of the requester's
+  allocations is left alone - `ras/slurm` reads an EXTEND's req_id as the
+  name of the new request - and the base then refuses it as not found;
+- a spawn's `PMIX_ALLOC_REQ_ID` (`PRTE_JOB_REF_ID`) is
+  resolved against the spawn's requester in `plm_base_receive.c`;
+- `ras/slurm`'s pending requests are named by the requesting namespace
+  together with the req_id, and also by their `PMIX_ALLOC_ID`.
+
+Any other job, or a later command, names the allocation by its
+`PMIX_ALLOC_ID`, which every response returns and `PMIX_QUERY_ALLOC_IDS`
+lists.
+
+**An allocation a scheduler has queued but not granted has an id too.**
+`ras/slurm`'s id is the Slurm job id, which exists from the moment the job
+is queued, so a queued extend is answered with it at once and is registered
+as a session flagged `PRTE_SESSION_FLAG_PENDING` - no nodes, but listed by
+`PMIX_QUERY_ALLOC_IDS`, reported by `PMIX_QUERY_ALLOC_PROPERTIES` with a
+`PMIX_ALLOC_STATUS` of `PMIX_OPERATION_IN_PROGRESS`, and named by a
+`PMIX_ALLOC_REQ_CANCEL` that carries the id; once granted, such a cancel gets
+`PMIX_ERR_EXISTS` with the id, if the requester may release it. Every other
+lookup skips it
+(`src/runtime/AGENTS.md`), so a spawn, extend, release or session directive
+naming it is "not found" until it is granted; the checks that an id is free
+count it (`prte_session_id_in_use()`, `prte_session_alloc_id_in_use()`).
+The early answer goes only to a request from a PMIx client
+(`prte_pmix_server_req_t.answer_when_queued`): `PMIX_SPAWN_ALLOC` reads
+`PMIX_OPERATION_IN_PROGRESS` as the grant (`spawn_alloc_complete()`), so a
+spawn's allocation is still answered when it is granted. See
+[`slurm/AGENTS.md`](slurm/AGENTS.md).
+
+### The time an allocation is for
+
+With no scheduler (`!prte_ras_base.scheduler_owned`), the DVM serves a
+request's `PMIX_ALLOC_TIME` itself: `ras_base_complete_grow_request()` sets
+a NEW's limit to that long from now (`prte_pmix_server_session_set_limit()`,
+the same timer session control uses), and adds an EXTEND's to what the
+limit has left (`prte_pmix_server_session_extend_limit()`): an extension
+extends the limit, it does not replace it, and an allocation with no limit
+keeps none. A RELEASE's `PMIX_ALLOC_TIME` is taken off what the limit has
+left (`ras_base_release_time()`), and `PMIX_ALLOC_TIME_LIMIT`, with an
+EXTEND or a RELEASE, sets the limit from now. A release of time names its
+allocation, and is never a release of the whole of it: one naming no nodes
+changes the time alone. `PMIX_SESSION_EXTEND` and `PMIX_SESSION_REDUCE`
+change the time the same ways. The session is terminated when the limit
+expires, or at once when time is taken or set down to nothing. Nothing on this path read the key before, so an EXTEND asking only
+for time found no node list, grew nothing and answered success.
+
+Who may change a limit depends on who set it. One set by the scheduler, by
+session control, or by a requester who may change the DVM
+(`prte_pmix_server_dvm_permitted()`) carries `PRTE_SESSION_FLAG_LIMIT_HELD`,
+and an owner's EXTEND naming a time is then refused
+(`ras-base:limit-not-permitted`); a limit the owner set on its own request it
+may change. That is judged in `ras_base_prepare_grow()`, before anything
+about the session is changed. A time on a request for the general pool
+(`PMIX_ALLOC_SHARE`) is refused - the pool has no lifetime to limit - and an
+EXTEND that names no nodes, no time and no disposition extends nothing and
+is refused with `PMIX_ERR_BAD_PARAM`, as session control refuses one.
+
+Such an EXTEND is also not a resize: outside elastic mode,
+`prte_ras_base_modify()` refuses an EXTEND only when it names nodes or a
+scheduler serves it, as it does a NEW.
+
+Under a scheduler none of this applies. The scheduler decided the time, and
+tells the DVM with session control; the value in the request is not the
+DVM's to apply.
 
 ### A request's directives arrive from a client and are typed by a client
 
@@ -544,13 +793,11 @@ client's `pmix_info_t[]` straight through, and nothing between there and here
 inspects it. So **never read `value.data.<member>` without first establishing
 the type**. A `PMIX_ALLOC_ID` sent as an integer, taken as `.string`, is a
 wild pointer, and the first `strdup`/`strcmp`/`PMIX_LOAD_NSPACE` of it faults
-the **HNP** — i.e. any process or tool that can connect to the DVM could take
-it down with a one-line allocation request. `ras_base_get_string()` is the
-string reader every directive in `ras_base_allocate.c` goes through, and it
-answers `PMIX_ERR_BAD_PARAM` rather than ignoring a mistyped key, because a
-caller that mistyped one needs to be told and not quietly handed a
-reservation it cannot name. `prte_ras_base_parse_node_list()` does the same
-for `PMIX_ALLOC_NODE_LIST`.
+the **HNP**. `ras_base_get_string()` is the string reader every directive in
+`ras_base_allocate.c` goes through, and it answers `PMIX_ERR_BAD_PARAM`
+rather than ignoring a mistyped key, because a caller that mistyped one
+needs to be told and not quietly handed a reservation it cannot name.
+`prte_ras_base_parse_node_list()` does the same for `PMIX_ALLOC_NODE_LIST`.
 
 `PMIX_ALLOC_INHERITANCE` has **two** legitimate spellings and both must be
 accepted: `PMIX_ALLOC_INHERIT`, the attribute's own type and the one the PMIx
@@ -601,6 +848,48 @@ types; a PMIx older than that refuses the documented spelling.
   The guard lives in `ras_base_send_dvm_shrink`, which is the one place every
   caller passes through.
 
+### Returning a reservation's nodes needs someone to return them to
+
+"Return the nodes to the scheduler" - `PMIX_ALLOC_INHERIT_NONE`/`_CHILD`,
+an explicit release - means shrinking their daemons out of the DVM. That
+takes a scheduler or resource manager holding the allocation, to have them
+back, and an elastic DVM, which can shed a daemon. Without either,
+`prte_ras_base_teardown_reservation()` sends the nodes to the general pool
+instead, whatever it was asked: with no scheduler the nodes are the DVM's
+own, and a reservation's owner is not one who may take nodes out of the
+DVM; a fixed-size DVM cannot, and used to broadcast the shrink anyway. A
+release by node list follows the same rule (`ras_base_find_shrink_targets()`
+takes a node a reservation holds back into the general pool). Taking a node
+out of a DVM with no scheduler is a release of a general-pool node, which
+`ras_base_release_permitted()` holds to `prte_pmix_server_dvm_permitted()`.
+
+### Nothing shrinks the DVM while it is growing
+
+A shrink is broadcast to every daemon, and a daemon that has not reported
+home yet cannot be reached: its campaign would neither complete nor abort,
+and every later job would park at the `LAUNCH_APPS` hold (#2617).
+`prte_ras_base_dvm_is_growing()` says whether any daemon is still joining.
+
+- **A release asked of us** waits for the grow before it does anything:
+  `prte_ras_base_modify()` parks the whole request on
+  `prte_ras_base.deferred_releases`.
+- **Every shrink waits too, whatever decided it**: a scheduler's reduction
+  of a session (`PMIX_SESSION_REDUCE`), a session that ended and gives its
+  nodes back, a release. `ras_base_send_dvm_shrink()` holds one that would
+  go out mid-grow on `prte_ras_base.deferred_shrinks`, campaign and all.
+  Without that, a scheduler that granted a node and at once directed its
+  release - before the daemon the grant called up had started - sent a
+  shrink the new daemon never got. The daemon joined and stayed, and the
+  campaign reported the shrink done after its departure wait.
+- **Both are replayed when the grow drains**
+  (`prte_ras_base_replay_deferred_releases()`, from
+  `prte_plm_base_grow_drain()` on either outcome): held shrinks first, then
+  parked releases. A shrink replayed while another grow has started is held
+  again. On teardown, `prte_ras_base_flush_deferred_releases()` answers the
+  releases and aborts the shrinks.
+- **A held campaign's departure wait has not started**: that begins when
+  the broadcast completes (`shrink_campaign_complete`).
+
 ### Tearing a reservation down releases it — which is why the job side counts
 
 `prte_ras_base_teardown_reservation()` gives the nodes back, drops the owners
@@ -642,9 +931,8 @@ turns it into `PRTE_PROC_STATE_TERMINATED` for a job flagged
 `PRTE_JOB_FLAG_TOOL`, which is what eventually walks the table above.
 Without that the disposition never runs at all, and a grow driven from a
 command line strands its nodes for the life of the DVM: out of the general
-pool, and unreachable through the reservation as well, since
-`prte_session_is_owned_by` will only admit a namespace that no longer
-exists.
+pool, and held by a reservation its owner's later commands can use but
+nothing returns.
 
 Elastic shrink is a two-phase collective: `PMIX_ALLOC_RELEASE` records a
 `prte_shrink_campaign_t`, xcasts the shrink command with a completion
@@ -653,6 +941,27 @@ callback (`shrink_xcast_complete` → thread-shifted
 repair and per-target HNP teardown. Outside `prte_elastic_mode` a release
 that would remove a daemon is refused (see "Only an elastic DVM changes
 size" above).
+
+**The broadcast completing is not the shrink being done.** It means every
+daemon has *received* the shrink. A target lingers after that - until its
+part of the broadcast's acknowledgement is through, and up to the bounded
+departure timer in `prted_comm.c` - and until it exits it still holds its
+node, its PMIx session rendezvous included. A daemon started on the node in
+that window cannot take the rendezvous, and exits ("failed to report
+back"). So `shrink_campaign_complete` does the internal teardown at once,
+but what the campaign *reports* waits in a `ras_base_departure_t` on
+`prte_ras_base.departures`:
+- the modules' `shrink_complete` hook;
+- a torn-down session's `PMIX_SESSION_COMPLETE`, and a reduced one's
+  `PMIX_SESSION_RETURNED`;
+- the requester's phase-two event.
+
+Each target's later comm failure - the "already-departed" echo `errmgr/dvm`
+used only to ignore - calls `prte_ras_base_daemon_departed()`. The reports
+go out when the last target has gone, or after `ras_base_departure_timeout`
+seconds (default 5) for a departure we are never told of. Without this, a
+scheduler re-granting a returned node at once - which a waiting request
+makes it do - always lost the race (openpmix/prrte#2491).
 
 ---
 
@@ -742,11 +1051,11 @@ documented in each component's guide.
   reachable from user input: `--display topo=';'` used to fault the HNP in
   `prte_ras_base_allocate`'s topology dump.
 - **A parser reading an RM's file or env must tolerate malformed input.**
-  These run on the HNP, so a NULL deref on a blank line takes the whole
-  DVM down. `strtok_r` returns NULL for a short line; `fgets` does not
-  guarantee a trailing newline; and every `ctype.h` call needs its
-  argument cast to `unsigned char` (a plain `char` is UB for any byte
-  with the high bit set).
+  These run on the HNP, so a NULL deref on a blank line faults the HNP.
+  `strtok_r` returns NULL for a short line; `fgets` does not guarantee a
+  trailing newline; and every `ctype.h` call needs its argument cast to
+  `unsigned char` (a plain `char` is UB for any byte with the high bit
+  set).
 - Standard PRRTE rules apply: `prte_config.h` first, braces on every
   block, `NULL ==`/constant-on-left, no new warnings,
   `PRTE_ERROR_LOG`/`PRTE_ACTIVATE_JOB_STATE(jdata, PRTE_JOB_STATE_ALLOC_FAILED)`
@@ -792,7 +1101,7 @@ references. Where they land decides whether the tree even builds:
 
 So **every component with a testbuild stub must be in the default
 `--enable-mca-dso` list** in [`config/prte_mca.m4`](../../../config/prte_mca.m4)
-— today `plm-lsf`, `plm-tm`, `ras-lsf`, `ras-flux` and `ras-slurm`
+— today `plm-lsf`, `ras-lsf`, `ras-flux` and `ras-slurm`
 (`ras/slurm` is on the list because it compiles the jansson parser). That
 is also the right layout regardless of the stubs: it keeps a third-party
 dependency out of `libprrte` and therefore out of every PRRTE tool.

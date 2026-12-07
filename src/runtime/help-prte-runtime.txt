@@ -36,18 +36,27 @@ location.
 #
 [prte:session:dir:owner]
 
-PRRTE found an existing directory at the location it uses for its
+PRRTE found an existing directory at a location it uses inside its
 session directory, but that directory belongs to another user:
 
    Directory: %s
    Owner uid: %lu
    Our uid:   %lu
 
-Session directory names are predictable, so a directory with the right
-name and the wrong owner is either left over from another user's job
-or was created to intercept this one. PRRTE will not use it. Remove the
-directory (this may require the system administrator), or point PRRTE
-at a private temporary directory (use "-h" to see the cmd line option).
+PRRTE will not use it. Remove the directory (this may require the
+system administrator), or point PRRTE at a private temporary directory
+(use "-h" to see the cmd line option).
+#
+[prte:session:dir:create]
+
+PRRTE could not create its session directory:
+
+   Path:  %s
+   Error: %s
+
+Check that the temporary directory exists and that this user can write
+to it, or point PRRTE at another temporary directory (use "-h" to see
+the cmd line option).
 #
 [prte:session:dir:writable]
 
@@ -92,6 +101,25 @@ was not found on at least one node:
 
 Please ensure the file has been installed in the correct location on
 every node included in this PRRTE DVM.
+#
+[bootstrap-file-refused]
+
+Bootstrap startup was requested, but a configuration file it reads was
+refused on at least one node:
+
+   node:   %s
+   file:   %s
+   reason: %s
+
+These files name the DVM's key, its controller and its nodes, so they are
+read only if nobody could have written them but root, the user the
+daemon runs as, the members of that user's groups, and the owner of the
+PRRTE library the daemon runs or of a directory above it: a regular
+file, not a symbolic link and with no other names, owned by one of those
+users, that nobody else can write but a group the user is in, in a
+directory held to the same rule (or one with the sticky bit). A daemon
+running as root admits no group write. Correct the file's ownership or
+permissions, or those of its directory, and start the daemon again.
 #
 [bootstrap-missing-field-name]
 
@@ -259,6 +287,53 @@ their processes would be placed and bound against hardware they do not have.
 
 Remove the option and let PRRTE discover each node's hardware for itself.
 #
+[uniform-nodes-cpus-mismatch]
+Two nodes may use different CPUs, although "--uniform-nodes" says that
+every node is the same:
+
+  Node:            %s
+  It may use:      %s
+  Compared with:   %s
+  Which may use:   %s
+
+(CPUs are numbered as the operating system numbers hardware threads.)
+
+"--uniform-nodes" (or the prte_uniform_nodes MCA parameter) asserts that
+every node of the allocation is identical, and PRRTE acts on that rather
+than merely noting it: only one daemon is asked for its hardware, and every
+other node is given what that one reported - including which of its CPUs
+may be used. Identical hardware does not make that true. A cgroup or
+cpuset can confine each node to a different set of CPUs: a Slurm job that
+does not hold whole nodes is confined, under task/cgroup, to the CPUs it
+was given on each one. The first node's processes would be placed and bound
+against CPUs it may not use.
+
+Remove the option and let PRRTE discover each node's CPUs for itself.
+#
+[uniform-nodes-cpus-mismatch-grow]
+A node being added to the DVM may use different CPUs from the DVM's own
+nodes, although "--uniform-nodes" says that every node is the same:
+
+  Node:            %s
+  It may use:      %s
+  Compared with:   %s
+  Which may use:   %s
+
+(CPUs are numbered as the operating system numbers hardware threads.)
+
+"--uniform-nodes" (or the prte_uniform_nodes MCA parameter) asserts that
+every node is identical, and PRRTE acts on that rather than merely noting
+it: the new node would be given the DVM's description of its hardware,
+including which of its CPUs may be used, and its processes placed and bound
+against CPUs it may not use. Identical hardware does not make that true. A
+cgroup or cpuset can confine each node to a different set of CPUs: a Slurm
+job that does not hold whole nodes is confined, under task/cgroup, to the
+CPUs it was given on each one.
+
+The grow that brought the node in has been rolled back and has failed;
+the DVM carries on without it. Add nodes that may use the same CPUs, or
+start the DVM without the option.
+#
 [dvm-key-no-random]
 PRRTE could not obtain random data, which it needs to create the key that
 daemons of a DVM use to prove to one another that they belong to it:
@@ -285,12 +360,8 @@ launcher writes it to the daemon's standard input, and the resource-manager
 launchers (Slurm, LSF, PALS) pass it in the daemon's environment.
 
 If the remote-launch agent in use does not forward standard input to the
-command it runs, it cannot deliver the key. Use an agent that does (ssh,
-rsh and "qrsh -inherit" all do), or launch through the resource manager.
-As a last resort the check can be turned off with
-"--prtemca prte_oob_authenticate 0" - but understand what that means:
-daemons can then no longer tell their own peers from any other process
-that connects to their ports.
+command it runs, it cannot deliver the key. Use an agent that does, over
+an encrypted channel (ssh does), or launch through the resource manager.
 #
 [dvm-key-malformed]
 A PRRTE daemon received a DVM key it cannot use:
@@ -390,3 +461,13 @@ is not a NAME=value assignment:
    Entry:  %s
 
 The job was not started. Give each environment entry as NAME=value.
+#
+[spawn-maxprocs]
+A request to start a job asked for a negative number of processes for
+an application:
+
+   Application:  %s
+   Processes:    %d
+
+The job was not started. Give the number of processes to start, or zero
+to have the mapper decide how many.

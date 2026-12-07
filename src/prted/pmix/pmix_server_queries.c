@@ -122,8 +122,8 @@ static void qrel(void *cbdata)
  * Deferral is per key, not per query and not per request, because the
  * three things a daemon must answer for *itself* can arrive in the same
  * PMIx_Query_info as a key only the master can answer: PMIX_HWLOC_XML_*
- * exports this node's topology, an unqualified PMIX_SERVER_URI is this
- * daemon's own URI, and PMIX_QUERY_LOCAL_PROC_TABLE means the procs this
+ * exports this node's topology, PMIX_SERVER_URI is this daemon's own URI
+ * (the only one it answers), and PMIX_QUERY_LOCAL_PROC_TABLE means the procs this
  * daemon is hosting.  Relaying a whole query would answer those about
  * the master.
  * ==================================================================== */
@@ -267,6 +267,258 @@ static bool query_permitted(prte_pmix_server_op_caddy_t *cd, pmix_query_t *q, pr
     return prte_pmix_server_request_permitted(&cd->proct, q->qualifiers, q->nqual, jdata);
 }
 
+/* ==================================================================== *
+ * Which nodes a query may tell its caller about.
+ *
+ * Every node in the pool came either with the DVM's own allocation, or
+ * with nodes added to the general pool, which anyone may use - those
+ * belong to no reservation, or to the default session - or with a
+ * reservation granted to a user, whose nodes no one else may use. So a
+ * reservation, and the nodes in it, are told only to those who may
+ * use it (prte_pmix_server_session_usable: its owner, its group's members
+ * where the group was named, root, our own user and the scheduler),
+ * whether or not the query names it. Anyone else naming one
+ * is refused with PMIX_ERR_NO_PERMISSIONS.
+ *
+ * Whether a caller may use a session can take a group lookup, so it
+ * is decided once per session for the query (visible_build), not once per
+ * node. Master-only, as the session table is.
+ * ==================================================================== */
+typedef struct {
+    /* ok[i]: the session whose index is i in the session table */
+    bool *ok;
+    int size;
+} prte_query_visible_t;
+
+static bool session_visible(prte_pmix_server_op_caddy_t *cd, pmix_query_t *q,
+                            prte_session_t *session)
+{
+    return (NULL == session || prte_default_session == session ||
+            prte_pmix_server_session_usable(session, &cd->proct, q->qualifiers, q->nqual));
+}
+
+static int visible_build(prte_pmix_server_op_caddy_t *cd, pmix_query_t *q,
+                         prte_query_visible_t *v)
+{
+    pmix_pointer_array_t *sessions;
+    prte_session_t *session;
+    int k, prc;
+
+    v->ok = NULL;
+    v->size = 0;
+    prc = prte_get_allocation_sessions(&sessions);
+    if (PRTE_SUCCESS != prc) {
+        return prc;
+    }
+    if (NULL == sessions || 0 == sessions->size) {
+        return PRTE_SUCCESS;
+    }
+    v->ok = (bool *) calloc((size_t) sessions->size, sizeof(bool));
+    if (NULL == v->ok) {
+        return PRTE_ERR_OUT_OF_RESOURCE;
+    }
+    v->size = sessions->size;
+    for (k = 0; k < sessions->size; k++) {
+        session = (prte_session_t *) pmix_pointer_array_get_item(sessions, k);
+        if (NULL != session) {
+            v->ok[k] = session_visible(cd, q, session);
+        }
+    }
+    return PRTE_SUCCESS;
+}
+
+static bool visible_node(const prte_query_visible_t *v, const prte_node_t *node)
+{
+    prte_session_t *s = node->session;
+
+    if (NULL == s || prte_default_session == s) {
+        return true;
+    }
+    return 0 <= s->index && s->index < v->size && v->ok[s->index];
+}
+
+static void visible_free(prte_query_visible_t *v)
+{
+    free(v->ok);
+    v->ok = NULL;
+    v->size = 0;
+}
+
+/* The nodes allocid names (the whole pool when it names none), as
+ * prte_get_allocated_nodes() gives them, with what the caller may be told
+ * about in *v. PMIX_ERR_NO_PERMISSIONS for an allocation the caller may not
+ * operate on; PRTE_ERR_NOT_AUTHORITATIVE, as a PRRTE code, off the master,
+ * where the caller defers. Any other failure is converted. */
+/* The PUs of a node the DVM can use and allocate, as a hwloc list - what
+ * PMIX_AVAIL_CPUSET reports. This is not node->available: the mappers take
+ * PUs out of that as they bind, so it says what is free at this moment, not
+ * what the node offers. It is worked out the way node->available starts
+ * out, from the topology the node's daemon reported - hwloc's allowed set,
+ * which already leaves out what a cgroup or cpuset denies the daemon -
+ * narrowed by the DVM's own cpu list. NULL when the node has no topology
+ * yet, or the set cannot be rendered; the attribute is then left out. */
+static char *node_avail_cpus(const prte_node_t *node)
+{
+    hwloc_cpuset_t avail;
+    char *str = NULL;
+
+    if (NULL == node->topology || NULL == node->topology->topo) {
+        return NULL;
+    }
+    avail = prte_hwloc_base_filter_cpus(node->topology->topo);
+    if (NULL == avail) {
+        return NULL;
+    }
+    if (0 > hwloc_bitmap_list_asprintf(&str, avail)) {
+        str = NULL;
+    }
+    hwloc_bitmap_free(avail);
+    return str;
+}
+
+/* How a node differs from the topology it shares - what PMIX_TOPOLOGY_DIFF
+ * reports, as hwloc's diff XML. Nodes whose hardware has the same structure
+ * share one topology, and what tells them apart (a memory size, say) is kept
+ * as the node's diff; without it a reader would take the first such node's
+ * attributes for all of them. NULL when the node has no diff, which says it
+ * is identical to the topology its index names. */
+static char *node_topo_diff(const prte_node_t *node)
+{
+    char *xml = NULL, *str = NULL, refname[32];
+    int len;
+
+    if (NULL == node->topodiff || NULL == node->topology || NULL == node->topology->topo) {
+        return NULL;
+    }
+    /* the reference name only labels the diff - the reader matches it to a
+     * topology by the node's PMIX_TOPOLOGY_INDEX */
+    snprintf(refname, sizeof(refname), "%d", node->topology->index);
+    if (0 != hwloc_topology_diff_export_xmlbuffer(node->topodiff, refname, &xml, &len)) {
+        /* leaving it out would say the node is identical to its topology,
+         * which it is not - so say why it is missing */
+        pmix_output(0, "%s could not export the topology differences of node %s",
+                    PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), node->name);
+        return NULL;
+    }
+    str = strdup(xml);
+    hwloc_free_xmlbuffer(node->topology->topo, xml);
+    return str;
+}
+
+/* Is topology "index" the topology of any node in this answer? */
+static bool topo_in_use(pmix_pointer_array_t *nodes, const prte_query_visible_t *visible,
+                        int index)
+{
+    prte_node_t *node;
+    int k;
+
+    for (k = 0; k < nodes->size; k++) {
+        node = (prte_node_t *) pmix_pointer_array_get_item(nodes, k);
+        if (NULL == node || !visible_node(visible, node) ||
+            PRTE_NODE_STATE_DOWN == node->state ||
+            PRTE_NODE_STATE_NOT_INCLUDED == node->state) {
+            continue;
+        }
+        if (NULL != node->topology && index == node->topology->index) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static int visible_alloc_nodes(prte_pmix_server_op_caddy_t *cd, pmix_query_t *q,
+                               const char *allocid, pmix_pointer_array_t **nodes,
+                               prte_query_visible_t *v, pmix_status_t *ret)
+{
+    prte_session_t *session;
+    int prc;
+
+    v->ok = NULL;
+    v->size = 0;
+    prc = prte_get_allocated_nodes(allocid, nodes);
+    if (PRTE_SUCCESS != prc) {
+        if (PRTE_ERR_NOT_AUTHORITATIVE != prc) {
+            *ret = prte_pmix_convert_rc(prc);
+        }
+        return prc;
+    }
+    if (NULL != allocid) {
+        prc = prte_get_allocation_session(allocid, &session);
+        if (PRTE_SUCCESS != prc) {
+            *ret = prte_pmix_convert_rc(prc);
+            return prc;
+        }
+        if (!session_visible(cd, q, session)) {
+            *ret = PMIX_ERR_NO_PERMISSIONS;
+            return PRTE_ERR_PERM;
+        }
+    }
+    prc = visible_build(cd, q, v);
+    if (PRTE_SUCCESS != prc) {
+        *ret = prte_pmix_convert_rc(prc);
+    }
+    return prc;
+}
+
+/* Queries for the allocation that reach the master before the DVM has
+ * first started. Until then its nodes are not all known - the system
+ * controller attaches to its scheduler while its PMIx server starts,
+ * well before the allocation is read - so an answer then would describe
+ * nodes without their slots, or none at all. They are held, and answered
+ * once the DVM is first ready (prte_pmix_server_release_early_queries).
+ * Only the DVM's progress thread touches the list. */
+typedef struct {
+    pmix_list_item_t super;
+    prte_pmix_server_op_caddy_t *cd;
+} prte_early_query_t;
+static PMIX_CLASS_INSTANCE(prte_early_query_t, pmix_list_item_t, NULL, NULL);
+static pmix_list_t early_queries = PMIX_LIST_STATIC_INIT(early_queries);
+
+static void _query(int sd, short args, void *cbdata);
+
+/* does the request ask for the allocation's nodes? */
+static bool asks_for_allocation(prte_pmix_server_op_caddy_t *cd)
+{
+    size_t m, n;
+
+    for (m = 0; m < cd->nqueries; m++) {
+        for (n = 0; NULL != cd->queries[m].keys && NULL != cd->queries[m].keys[n]; n++) {
+            if (PMIx_Check_key(cd->queries[m].keys[n], PMIX_QUERY_ALLOCATION)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/* The DVM is going without ever having started: answer the held
+ * queries, which otherwise would wait for an answer that never comes */
+void prte_pmix_server_drop_early_queries(void)
+{
+    prte_early_query_t *eq;
+
+    while (NULL != (eq = (prte_early_query_t *) pmix_list_remove_first(&early_queries))) {
+        eq->cd->infocbfunc(PMIX_ERR_UNREACH, NULL, 0, eq->cd->cbdata, NULL, NULL);
+        PMIX_RELEASE(eq->cd);
+        PMIX_RELEASE(eq);
+    }
+}
+
+void prte_pmix_server_release_early_queries(void)
+{
+    prte_early_query_t *eq;
+
+    while (NULL != (eq = (prte_early_query_t *) pmix_list_remove_first(&early_queries))) {
+        pmix_output_verbose(2, prte_pmix_server_globals.output,
+                            "%s answering a query held until the DVM was ready",
+                            PRTE_NAME_PRINT(PRTE_PROC_MY_NAME));
+        prte_event_set(prte_event_base, &(eq->cd->ev), -1, PRTE_EV_WRITE, _query, eq->cd);
+        PMIX_POST_OBJECT(eq->cd);
+        prte_event_active(&(eq->cd->ev), PRTE_EV_WRITE, 1);
+        PMIX_RELEASE(eq);
+    }
+}
+
 static void _query(int sd, short args, void *cbdata)
 {
     prte_pmix_server_op_caddy_t *cd = (prte_pmix_server_op_caddy_t *) cbdata;
@@ -285,11 +537,15 @@ static void _query(int sd, short args, void *cbdata)
     size_t ndq = 0, nq_alloc = 0;
     uint32_t key, nodeid, sessionid = UINT32_MAX, nslots;
     char **nspaces, *hostname, *uri;
+    char *hostbuf = NULL; /* our copy of a PMIX_HOSTNAME qualifier, in our form */
     char *cmdline;
     const char *allocid;
 #ifdef PMIX_ALLOC_PROPERTY
     const char *allocprop;
 #endif
+    /* what the caller may be told about, for the arm answering a key -
+     * built by visible_alloc_nodes() and freed when the key is done */
+    prte_query_visible_t visible = {NULL, 0};
     char **ans, *tmp;
     size_t nkeys = 0;
     char *psetname;
@@ -315,6 +571,18 @@ static void _query(int sd, short args, void *cbdata)
     PRTE_HIDE_UNUSED_PARAMS(sd, args);
 
     PMIX_ACQUIRE_OBJECT(cd);
+
+    /* the allocation is not known until the DVM has first started */
+    if (PRTE_PROC_IS_MASTER && !prte_dvm_started && asks_for_allocation(cd)) {
+        prte_early_query_t *eq = PMIX_NEW(prte_early_query_t);
+
+        pmix_output_verbose(2, prte_pmix_server_globals.output,
+                            "%s holding a query for the allocation until the DVM is ready",
+                            PRTE_NAME_PRINT(PRTE_PROC_MY_NAME));
+        eq->cd = cd;
+        pmix_list_append(&early_queries, &eq->super);
+        return;
+    }
 
     pmix_output_verbose(2, prte_pmix_server_globals.output,
                         "%s processing query",
@@ -345,6 +613,8 @@ static void _query(int sd, short args, void *cbdata)
         q = &cd->queries[m];
         defer_query = false;
         hostname = NULL;
+        free(hostbuf);
+        hostbuf = NULL;
         nodeid = UINT32_MAX;
         /* every qualifier is scoped to the query that carried it, and this
          * one was the exception: initialized once at its declaration, a
@@ -468,6 +738,19 @@ static void _query(int sd, short args, void *cbdata)
                         ret = PMIX_ERR_BAD_PARAM;
                         goto done;
                     }
+                    /* a client's name for a host enters here, and is
+                     * compared with node names that have already lost
+                     * their domain - so it loses it too.  The qualifier is
+                     * the client's, and a deferred key relays it as given,
+                     * so work on a copy. */
+                    free(hostbuf);
+                    hostbuf = strdup(hostname);
+                    if (NULL == hostbuf) {
+                        ret = PMIX_ERR_NOMEM;
+                        goto done;
+                    }
+                    prte_hostname_strip_domain(hostbuf);
+                    hostname = hostbuf;
 
                 } else if (PMIX_CHECK_KEY(&q->qualifiers[n], PMIX_NODEID)) {
                     rc = PMIx_Value_get_number(&q->qualifiers[n].value, &nodeid, PMIX_UINT32);
@@ -714,6 +997,7 @@ static void _query(int sd, short args, void *cbdata)
                 PMIx_Argv_append_nosize(&ans, PMIX_MAPBY);
                 PMIx_Argv_append_nosize(&ans, PMIX_RANKBY);
                 PMIx_Argv_append_nosize(&ans, PMIX_BINDTO);
+                PMIx_Argv_append_nosize(&ans, PMIX_MEMBIND);
                 PMIx_Argv_append_nosize(&ans, PMIX_COSPAWN_APP);
                 /* create the return kv */
                 tmp = PMIx_Argv_join(ans, ',');
@@ -838,9 +1122,20 @@ static void _query(int sd, short args, void *cbdata)
                         goto done;
                     }
                 }
+                /* Only our own server is ours to describe. A PMIx server
+                 * takes connections from its own node, over its local
+                 * socket, so another node's address is of no use to the
+                 * tool asking - and we no longer collect them */
+                if (!PMIX_CHECK_PROCID(&proct->name, PRTE_PROC_MY_NAME)) {
+                    ret = PMIX_ERR_NOT_SUPPORTED;
+                    goto done;
+                }
                 /* get the server uri value - we can block here as we are in
-                 * an PRTE progress thread */
-                PRTE_MODEX_RECV_VALUE_OPTIONAL(rc, PMIX_SERVER_URI, &proct->name,
+                 * an PRTE progress thread. PMIX_MYSERVER_URI is the URI a
+                 * tool of this PMIx release connects to: the local socket's.
+                 * PMIX_SERVER_URI is the TCP one when the server also takes
+                 * peers of earlier releases */
+                PRTE_MODEX_RECV_VALUE_OPTIONAL(rc, PMIX_MYSERVER_URI, &proct->name,
                                                (char **) &uri, PMIX_STRING);
                 if (PMIX_SUCCESS != rc) {
                     /* the macro yields a PMIx status - it is already in the
@@ -1146,21 +1441,28 @@ static void _query(int sd, short args, void *cbdata)
                 void *nodelist, *nodeinfolist;
                 char *str;
                 prte_topology_t *topo;
-                int len;
 
-                /* slot counts and node state live only on the master */
-                prc = prte_get_allocated_nodes(allocid, &alloc_nodes);
+                /* slot counts and node state live only on the master; and
+                 * only the nodes the caller may use are told to it */
+                prc = visible_alloc_nodes(cd, q, allocid, &alloc_nodes, &visible, &ret);
                 if (PRTE_ERR_NOT_AUTHORITATIVE == prc) {
                     goto defer;
                 }
                 if (PRTE_SUCCESS != prc) {
-                    ret = prte_pmix_convert_rc(prc);
                     goto done;
                 }
                 PMIX_INFO_LIST_START(nodelist);
                 for (k=0; k < alloc_nodes->size; k++) {
                     node = (prte_node_t*)pmix_pointer_array_get_item(alloc_nodes, k);
-                    if (NULL == node) {
+                    if (NULL == node || !visible_node(&visible, node)) {
+                        continue;
+                    }
+                    // ignore nodes that are down
+                    if (PRTE_NODE_STATE_DOWN == node->state) {
+                        continue;
+                    }
+                    // ignore nodes the scheduler has taken back
+                    if (PRTE_NODE_STATE_NOT_INCLUDED == node->state) {
                         continue;
                     }
                     PMIX_INFO_LIST_START(nodeinfolist);
@@ -1180,6 +1482,18 @@ static void _query(int sd, short args, void *cbdata)
                         PMIX_INFO_LIST_ADD(rc, nodeinfolist, PMIX_TOPOLOGY_INDEX,
                                            &node->topology->index, PMIX_INT);
                     }
+                    /* the PUs the node offers, and how it differs from
+                     * the topology it shares */
+                    str = node_avail_cpus(node);
+                    if (NULL != str) {
+                        PMIX_INFO_LIST_ADD(rc, nodeinfolist, PMIX_AVAIL_CPUSET, str, PMIX_STRING);
+                        free(str);
+                    }
+                    str = node_topo_diff(node);
+                    if (NULL != str) {
+                        PMIX_INFO_LIST_ADD(rc, nodeinfolist, PMIX_TOPOLOGY_DIFF, str, PMIX_STRING);
+                        free(str);
+                    }
                     /* convert to array.  The list remembers the first add
                      * that failed and the conversion is where it says so -
                      * so this is the one status in the node loop that has to
@@ -1197,18 +1511,36 @@ static void _query(int sd, short args, void *cbdata)
                     PMIX_INFO_LIST_ADD(rc, nodelist, PMIX_NODE_INFO, &dry, PMIX_DATA_ARRAY);
                     PMIX_DATA_ARRAY_DESTRUCT(&dry);
                 }
-                /* add topology info */
+                /* add the topologies of the nodes listed, each with the
+                 * index the nodes name it by - so the reader matches them
+                 * by that index and not by their order here, and a topology
+                 * no listed node has is not sent at all */
                 for (k=0; k < prte_node_topologies->size; k++) {
+                    void *topolist;
+                    pmix_topology_t ptopo;
+
                     topo = (prte_topology_t*)pmix_pointer_array_get_item(prte_node_topologies, k);
-                    if (NULL == topo) {
+                    if (NULL == topo || NULL == topo->topo ||
+                        !topo_in_use(alloc_nodes, &visible, topo->index)) {
                         continue;
                     }
-                    /* convert the topology to XML representation */
-                    if (0 != hwloc_topology_export_xmlbuffer(topo->topo, &str, &len, 0)) {
-                        continue;
+                    ptopo.source = "hwloc";
+                    ptopo.topology = topo->topo;
+                    PMIX_INFO_LIST_START(topolist);
+                    PMIX_INFO_LIST_ADD(rc, topolist, PMIX_TOPOLOGY_INDEX, &topo->index, PMIX_INT);
+                    PMIX_INFO_LIST_ADD(rc, topolist, PMIX_TOPOLOGY2, &ptopo, PMIX_TOPO);
+                    /* as for a node: the conversion reports any add that
+                     * failed, and an entry without its topology must not be
+                     * passed off as one */
+                    PMIX_INFO_LIST_CONVERT(rc, topolist, &dry);
+                    PMIX_INFO_LIST_RELEASE(topolist);
+                    if (PMIX_SUCCESS != rc) {
+                        PMIX_ERROR_LOG(rc);
+                        PMIX_INFO_LIST_RELEASE(nodelist);
+                        goto done;
                     }
-                    PMIX_INFO_LIST_ADD(rc, nodelist, PMIX_HWLOC_XML_V2, str, PMIX_STRING);
-                    hwloc_free_xmlbuffer(topo->topo, str);
+                    PMIX_INFO_LIST_ADD(rc, nodelist, PMIX_TOPOLOGY_INFO, &dry, PMIX_DATA_ARRAY);
+                    PMIX_DATA_ARRAY_DESTRUCT(&dry);
                 }
                 /* convert list to array */
                 PMIX_INFO_LIST_CONVERT(rc, nodelist, &dry);
@@ -1244,6 +1576,13 @@ static void _query(int sd, short args, void *cbdata)
                     for (k = 0; k < alloc_sessions->size; k++) {
                         session = (prte_session_t *) pmix_pointer_array_get_item(alloc_sessions, k);
                         if (NULL == session || NULL == session->alloc_refid) {
+                            continue;
+                        }
+                        /* the general pool, which everyone uses, and of
+                         * the reservations only those the requester may
+                         * operate on - its own, its group's, or any for
+                         * root, our own user and the scheduler */
+                        if (!session_visible(cd, q, session)) {
                             continue;
                         }
                         PMIX_INFO_LIST_ADD(rc, alloclist, PMIX_ALLOC_ID, session->alloc_refid, PMIX_STRING);
@@ -1283,18 +1622,81 @@ static void _query(int sd, short args, void *cbdata)
                     ret = prte_pmix_convert_rc(prc);
                     goto done;
                 }
+                /* an allocation's properties are told to those who may
+                 * use it - as PMIX_QUERY_ALLOC_IDS lists it to them */
+                if (!session_visible(cd, q, session)) {
+                    ret = PMIX_ERR_NO_PERMISSIONS;
+                    goto done;
+                }
                 PMIX_INFO_LIST_START(proplist);
                 rc = PMIX_SUCCESS;
                 /* a named property selects it; naming none returns all */
                 if (NULL == allocprop || PMIx_Check_key(allocprop, PMIX_ALLOC_RELEASABLE)) {
-                    /* If we added the session dynamically to extend the DVM, we can release it fully */
-                    releasable = PRTE_FLAG_TEST(session, PRTE_SESSION_FLAG_DYNAMIC);
+                    /* If we added the session dynamically to extend the DVM, we
+                     * can release it fully - once it is granted: a pending one
+                     * is cancelled (PMIX_ALLOC_REQ_CANCEL), not released */
+                    releasable = PRTE_FLAG_TEST(session, PRTE_SESSION_FLAG_DYNAMIC) &&
+                                 !PRTE_FLAG_TEST(session, PRTE_SESSION_FLAG_PENDING);
                     PMIX_INFO_LIST_ADD(rc, proplist, PMIX_ALLOC_RELEASABLE, &releasable, PMIX_BOOL);
+                }
+                /* Whether the scheduler has granted it yet: in progress while
+                 * it is queued (PRTE_SESSION_FLAG_PENDING), success once it
+                 * is granted. A pending allocation holds no nodes, so this is
+                 * what tells one apart from an allocation that has been
+                 * granted and emptied. */
+                if (PMIX_SUCCESS == rc &&
+                    (NULL == allocprop || PMIx_Check_key(allocprop, PMIX_ALLOC_STATUS))) {
+                    pmix_status_t astatus = PRTE_FLAG_TEST(session, PRTE_SESSION_FLAG_PENDING)
+                                                ? PMIX_OPERATION_IN_PROGRESS : PMIX_SUCCESS;
+                    PMIX_INFO_LIST_ADD(rc, proplist, PMIX_ALLOC_STATUS, &astatus, PMIX_STATUS);
                 }
                 if (PMIX_SUCCESS == rc &&
                     (NULL == allocprop || PMIx_Check_key(allocprop, PMIX_ALLOC_SEQUENCE))) {
                     PMIX_INFO_LIST_ADD(rc, proplist, PMIX_ALLOC_SEQUENCE,
                                        &session->acquisition, PMIX_UINT32);
+                }
+                /* when the scheduler granted it, where we know */
+                if (PMIX_SUCCESS == rc && 0 != session->granted.tv_sec &&
+                    (NULL == allocprop || PMIx_Check_key(allocprop, PMIX_ALLOC_GRANT_TIME))) {
+                    PMIX_INFO_LIST_ADD(rc, proplist, PMIX_ALLOC_GRANT_TIME,
+                                       &session->granted, PMIX_TIMEVAL);
+                }
+                /* when we received the request, on the grant time's clock */
+                if (PMIX_SUCCESS == rc && 0 != session->submitted.tv_sec &&
+                    (NULL == allocprop || PMIx_Check_key(allocprop, PMIX_ALLOC_SUBMIT_TIME))) {
+                    PMIX_INFO_LIST_ADD(rc, proplist, PMIX_ALLOC_SUBMIT_TIME,
+                                       &session->submitted, PMIX_TIMEVAL);
+                }
+                /* What lets a user tell its allocations apart: the
+                 * PMIX_ALLOC_REQ_ID it was requested under, the process that
+                 * requested it and that process's command line, and whose
+                 * it is. Each only where it is known. */
+                if (PMIX_SUCCESS == rc && NULL != session->user_refid &&
+                    (NULL == allocprop || PMIx_Check_key(allocprop, PMIX_ALLOC_REQ_ID))) {
+                    PMIX_INFO_LIST_ADD(rc, proplist, PMIX_ALLOC_REQ_ID,
+                                       session->user_refid, PMIX_STRING);
+                }
+                if (PMIX_SUCCESS == rc && '\0' != session->requested_by.nspace[0] &&
+                    (NULL == allocprop || PMIx_Check_key(allocprop, PMIX_REQUESTOR))) {
+                    PMIX_INFO_LIST_ADD(rc, proplist, PMIX_REQUESTOR,
+                                       &session->requested_by, PMIX_PROC);
+                }
+                if (PMIX_SUCCESS == rc && NULL != session->requested_cmd &&
+                    (NULL == allocprop || PMIx_Check_key(allocprop, PMIX_CMD_LINE))) {
+                    PMIX_INFO_LIST_ADD(rc, proplist, PMIX_CMD_LINE,
+                                       session->requested_cmd, PMIX_STRING);
+                }
+                if (PMIX_SUCCESS == rc && PRTE_INVALID_UID != session->owner_uid &&
+                    (NULL == allocprop || PMIx_Check_key(allocprop, PMIX_USERID))) {
+                    uint32_t ouid = (uint32_t) session->owner_uid;
+
+                    PMIX_INFO_LIST_ADD(rc, proplist, PMIX_USERID, &ouid, PMIX_UINT32);
+                }
+                if (PMIX_SUCCESS == rc && PRTE_INVALID_GID != session->owner_gid &&
+                    (NULL == allocprop || PMIx_Check_key(allocprop, PMIX_GRPID))) {
+                    uint32_t ogid = (uint32_t) session->owner_gid;
+
+                    PMIX_INFO_LIST_ADD(rc, proplist, PMIX_GRPID, &ogid, PMIX_UINT32);
                 }
                 if (PMIX_SUCCESS != rc) {
                     PMIX_ERROR_LOG(rc);
@@ -1324,19 +1726,23 @@ static void _query(int sd, short args, void *cbdata)
                  * otherwise the total across the allocation
                  */
                 /* every arm below reads node->slots, which the nidmap does
-                 * not ship - so settle authority once, before any of them */
-                prc = prte_get_allocated_nodes(allocid, &alloc_nodes);
+                 * not ship - so settle authority once, before any of them.
+                 * Only the nodes the caller may use are counted, or named */
+                prc = visible_alloc_nodes(cd, q, allocid, &alloc_nodes, &visible, &ret);
                 if (PRTE_ERR_NOT_AUTHORITATIVE == prc) {
                     goto defer;
                 }
                 if (PRTE_SUCCESS != prc) {
-                    ret = prte_pmix_convert_rc(prc);
                     goto done;
                 }
                 if (NULL != hostname) {
                     node = prte_node_match(NULL, hostname);
                     if (NULL == node) {
                         ret = PMIX_ERR_NOT_FOUND;
+                        goto done;
+                    }
+                    if (!visible_node(&visible, node)) {
+                        ret = PMIX_ERR_NO_PERMISSIONS;
                         goto done;
                     }
                     nslots = (uint32_t) node->slots;
@@ -1353,12 +1759,16 @@ static void _query(int sd, short args, void *cbdata)
                         ret = PMIX_ERR_NOT_FOUND;
                         goto done;
                     }
+                    if (!visible_node(&visible, node)) {
+                        ret = PMIX_ERR_NO_PERMISSIONS;
+                        goto done;
+                    }
                     nslots = (uint32_t) node->slots;
                 } else {
                     nslots = 0;
                     for (k = 0; k < alloc_nodes->size; k++) {
                         node = (prte_node_t *) pmix_pointer_array_get_item(alloc_nodes, k);
-                        if (NULL == node) {
+                        if (NULL == node || !visible_node(&visible, node)) {
                             continue;
                         }
                         nslots += (uint32_t) node->slots;
@@ -1379,18 +1789,19 @@ static void _query(int sd, short args, void *cbdata)
                 /* slots, slots_inuse, slots_max and node state are all
                  * master-only - a daemon would report every node as empty
                  * and every filter as inert */
-                prc = prte_get_allocated_nodes(NULL, &alloc_nodes);
+                /* and a node in a reservation the caller may not use has no
+                 * slot available to it */
+                prc = visible_alloc_nodes(cd, q, NULL, &alloc_nodes, &visible, &ret);
                 if (PRTE_ERR_NOT_AUTHORITATIVE == prc) {
                     goto defer;
                 }
                 if (PRTE_SUCCESS != prc) {
-                    ret = prte_pmix_convert_rc(prc);
                     goto done;
                 }
                 nslots = 0;
                 for (k=0; k < alloc_nodes->size; k++) {
                     node = (prte_node_t*)pmix_pointer_array_get_item(alloc_nodes, k);
-                    if (NULL == node) {
+                    if (NULL == node || !visible_node(&visible, node)) {
                         continue;
                     }
                     /* ignore nodes that are non-usable */
@@ -1399,6 +1810,10 @@ static void _query(int sd, short args, void *cbdata)
                     }
                     // ignore nodes that are down
                     if (PRTE_NODE_STATE_DOWN == node->state) {
+                        continue;
+                    }
+                    // ignore nodes the scheduler has taken back
+                    if (PRTE_NODE_STATE_NOT_INCLUDED == node->state) {
                         continue;
                     }
                     // ignore nodes that are at/above max
@@ -1607,9 +2022,11 @@ static void _query(int sd, short args, void *cbdata)
                 ret = PMIX_ERR_NOT_SUPPORTED;
                 goto done;
             }
+            visible_free(&visible);
             continue;
 
         defer:
+            visible_free(&visible);
             /* this key wants state only the master holds - see the block
              * comment above query_complete().  The array was sized to hold
              * every key, so this cannot overrun. */
@@ -1621,6 +2038,8 @@ static void _query(int sd, short args, void *cbdata)
     }     // for
 
 done:
+    visible_free(&visible);
+    free(hostbuf);
     if (0 < ndq) {
         if (PMIX_SUCCESS == ret) {
             rc = relay_query(cd, results, nkeys, dq, ndq);
@@ -1781,16 +2200,13 @@ void pmix_server_query_request(int status, pmix_proc_t *sender,
         rc = PMIX_ERR_BAD_PARAM;
         goto error;
     }
-    /* The count arrives off the wire in a size_t, and PMIX_QUERY_CREATE
-     * multiplies it by sizeof(pmix_query_t) with no overflow guard and then
-     * constructs every element it claimed - so a count large enough to wrap
-     * that product yields a short allocation whose constructor loop runs
-     * straight off the end, before the unpack below gets a chance to screen
-     * anything.  Require the count to survive the round trip through the
-     * int32_t the unpack consumes it as, which bounds it well clear of the
-     * wrap.  PMIx screens its own client-facing query the same way. */
-    cnt = (int32_t) nqueries;
-    if (0 > cnt || (size_t) cnt != nqueries) {
+    /* The count arrives off the wire in a size_t, and the unpack below
+     * consumes it as an int32_t - so one the unpack cannot hold, or one
+     * larger than the message could carry, cannot describe this buffer, and
+     * is refused before PMIX_QUERY_CREATE allocates and constructs that many
+     * elements.  (The allocation itself cannot wrap: PMIx allocates with
+     * calloc, which refuses a product that overflows.) */
+    if (!prte_pmix_count_fits(buffer, nqueries)) {
         rc = PMIX_ERR_BAD_PARAM;
         goto error;
     }
@@ -1906,6 +2322,13 @@ void pmix_server_query_resp(int status, pmix_proc_t *sender,
     cnt = 1;
     rc = PMIx_Data_unpack(NULL, buffer, &ninfo, &cnt, PMIX_SIZE);
     if (PMIX_SUCCESS != rc) {
+        PMIX_ERROR_LOG(rc);
+        ret = rc;
+        ninfo = 0;
+        goto complete;
+    }
+    if (!prte_pmix_count_fits(buffer, ninfo)) {
+        rc = PMIX_ERR_BAD_PARAM;
         PMIX_ERROR_LOG(rc);
         ret = rc;
         ninfo = 0;

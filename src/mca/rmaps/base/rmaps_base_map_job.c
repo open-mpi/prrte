@@ -348,7 +348,7 @@ int prte_rmaps_base_resolve_app_options(prte_job_t *jdata,
             if (2 != PMIx_Argv_count(pk) ||
                 !ppr_count(pk[0], &opts->pprn) ||
                 !ppr_object(pk[1], &opts->maptype, &opts->mapdepth, &opts->map_device)) {
-                prte_show_help(PRTE_JOB_NSPACE(jdata), "help-prte-rmaps-ppr.txt", "invalid-ppr", true, str);
+                prte_show_help_job(jdata, "help-prte-rmaps-ppr.txt", "invalid-ppr", true, str);
                 PMIx_Argv_free(pk);
                 free(str);
                 return PRTE_ERR_SILENT;
@@ -408,6 +408,12 @@ int prte_rmaps_base_resolve_app_options(prte_job_t *jdata,
     u16 = 0;
     if (prte_get_attribute(&app->attributes, PRTE_APP_MAP_NDEV, (void **) &u16ptr, PMIX_UINT16)) {
         opts->map_ndev = u16;
+    }
+
+    /* 10a. PRTE_APP_MAP_NIC → opts->map_nic */
+    u16 = 0;
+    if (prte_get_attribute(&app->attributes, PRTE_APP_MAP_NIC, (void **) &u16ptr, PMIX_UINT16)) {
+        opts->map_nic = u16;
     }
 
     /* 11. PRTE_APP_BINDING_LIMIT → opts->limit */
@@ -607,11 +613,11 @@ static void report_no_mapper(prte_job_t *jdata, prte_app_context_t *app,
     if (1 < pmix_list_get_size(&prte_rmaps_base.selected_modules)) {
         /* the full set is loaded, so the request is simply not one any of
          * them implements */
-        prte_show_help(PRTE_JOB_NSPACE(jdata), "help-prte-rmaps-base.txt", "failed-map", true,
-                       PRTE_ERROR_NAME(rc),
-                       (NULL == app) ? "N/A" : app->app, nprocs,
-                       prte_rmaps_base_print_mapping(opts->map),
-                       prte_hwloc_base_print_binding(opts->bind));
+        prte_show_help_job(jdata, "help-prte-rmaps-base.txt", "failed-map", true,
+                           PRTE_ERROR_NAME(rc),
+                           (NULL == app) ? "N/A" : app->app, nprocs,
+                           prte_rmaps_base_print_mapping(opts->map),
+                           prte_hwloc_base_print_binding(opts->bind));
         return;
     }
 
@@ -620,12 +626,47 @@ static void report_no_mapper(prte_job_t *jdata, prte_app_context_t *app,
         PMIx_Argv_append_nosize(&names, mod->component->pmix_mca_component_name);
     }
     loaded = (NULL == names) ? strdup("none") : PMIx_Argv_join(names, ',');
-    prte_show_help(PRTE_JOB_NSPACE(jdata), "help-prte-rmaps-base.txt", "mapper-restricted", true,
-                   prte_rmaps_base_print_mapping(opts->map),
-                   prte_hwloc_base_print_binding(opts->bind),
-                   (NULL == app) ? "N/A" : app->app, loaded);
+    prte_show_help_job(jdata, "help-prte-rmaps-base.txt", "mapper-restricted", true,
+                       prte_rmaps_base_print_mapping(opts->map),
+                       prte_hwloc_base_print_binding(opts->bind),
+                       (NULL == app) ? "N/A" : app->app, loaded);
     free(loaded);
     PMIx_Argv_free(names);
+}
+
+/* A memory binding by attribute is computed from the cpuset the mapper gave
+ * each process, whether its binding policy was asked for or derived. A
+ * process left without one - "--bind-to none", or a node the default
+ * binding was dropped on because it is oversubscribed - cannot have it.
+ * Say so here, once per app and on the HNP, rather than leave each daemon
+ * to skip it without a word: the daemons skip it on the same test (an
+ * empty proc->cpuset). */
+static void warn_membind_unbound(prte_job_t *jdata)
+{
+    prte_app_context_t *app;
+    prte_hwloc_base_memattr_t memattr;
+    int n, nunbound;
+    char nbuf[32], tbuf[32];
+
+    for (n = 0; n < jdata->apps->size; n++) {
+        app = (prte_app_context_t *) pmix_pointer_array_get_item(jdata->apps, n);
+        if (NULL == app) {
+            continue;
+        }
+        memattr = prte_hwloc_base_membind_resolve(jdata, app);
+        if (PRTE_HWLOC_BASE_MEMATTR_DISABLED == memattr) {
+            continue;
+        }
+        nunbound = prte_hwloc_base_membind_count_unbound(jdata, app->idx);
+        if (0 == nunbound) {
+            continue;
+        }
+        snprintf(nbuf, sizeof(nbuf), "%d", nunbound);
+        snprintf(tbuf, sizeof(tbuf), "%lu", (unsigned long) app->num_procs);
+        prte_show_help_job(jdata, "help-prte-rmaps-base.txt",
+                           "membind-unbound", true,
+                           prte_hwloc_base_print_membind(memattr), app->app, nbuf, tbuf);
+    }
 }
 
 void prte_rmaps_base_map_job(int fd, short args, void *cbdata)
@@ -636,12 +677,14 @@ void prte_rmaps_base_map_job(int fd, short args, void *cbdata)
     pmix_proc_t *pptr;
     int rc = PRTE_SUCCESS;
     int n;
+    uint64_t total_procs;
     bool did_map, pernode = false;
     bool bind_inherited = false;
     prte_rmaps_base_selected_module_t *mod;
     prte_job_t *parent = NULL;
     prte_job_t *iof_parent = NULL;
     bool iof_declined = false;
+    bool fwd_inherit;
     prte_app_context_t *app;
     bool inherit = false;
     pmix_proc_t *nptr = NULL, *target_proc;
@@ -679,15 +722,15 @@ void prte_rmaps_base_map_job(int fd, short args, void *cbdata)
     /* the map has to exist before the first "goto cleanup" can run: the
      * cleanup label walks jdata->map->nodes to reset the flags this map
      * set, and a job that arrives here without a map - every job that has
-     * not been mapped before - would take the HNP down inside its own
+     * not been mapped before - would dereference a NULL map inside its own
      * error handler */
     if (NULL == jdata->map) {
         jdata->map = PMIX_NEW(prte_job_map_t);
     }
     schizo = (prte_schizo_base_module_t*)jdata->schizo;
     if (NULL == schizo) {
-        prte_show_help(PRTE_JOB_NSPACE(jdata), "help-prte-rmaps-base.txt", "missing-personality", true,
-                       PRTE_JOBID_PRINT(jdata->nspace));
+        prte_show_help_job(jdata, "help-prte-rmaps-base.txt", "missing-personality", true,
+                           PRTE_JOBID_PRINT(jdata->nspace));
         PRTE_ACTIVATE_JOB_STATE(jdata, PRTE_JOB_STATE_MAP_FAILED);
         goto cleanup;
     }
@@ -893,7 +936,7 @@ void prte_rmaps_base_map_job(int fd, short args, void *cbdata)
                 inherit = true;
                 // if they didn't specifically direct it not inherit, then pass this on to the child
                 if (!PRTE_ATTR_IS_TRUE(&jdata->attributes, PRTE_JOB_NOINHERIT)) {
-                    prte_set_bool_attribute(&jdata->attributes, PRTE_ATTR_GLOBAL, PRTE_JOB_INHERIT, true);
+                    prte_set_bool_attribute(&jdata->attributes, PRTE_JOB_INHERIT, PRTE_ATTR_GLOBAL, true);
                 }
 
             } else if (PRTE_ATTR_IS_TRUE(&parent->attributes, PRTE_JOB_NOINHERIT)) {
@@ -1153,7 +1196,14 @@ void prte_rmaps_base_map_job(int fd, short args, void *cbdata)
     }
 
     // forward the environment if requested to do so
+    fwd_inherit = (NULL != parent && !PRTE_ATTR_IS_TRUE(&jdata->attributes, PRTE_JOB_NOINHERIT));
     astate = prte_get_bool_attribute(&jdata->attributes, PRTE_JOB_FWD_ENVIRONMENT);
+    if (PRTE_ATTR_NOT_SET == astate &&
+        (!fwd_inherit ||
+         PRTE_ATTR_NOT_SET == prte_get_bool_attribute(&parent->attributes, PRTE_JOB_FWD_ENVIRONMENT))) {
+        /* nobody has said - take the default */
+        astate = prte_fwd_environment ? PRTE_ATTR_TRUE : PRTE_ATTR_FALSE;
+    }
     if (PRTE_ATTR_NOT_SET != astate) {
         if (PRTE_ATTR_TRUE == astate) {
             // forward the environment
@@ -1167,8 +1217,9 @@ void prte_rmaps_base_map_job(int fd, short args, void *cbdata)
                 app->env = env;
             }
         }
-    } else if (NULL != parent) {
-        /* we always inherit a parent's fwd environment directive unless the job assigned it */
+    } else if (fwd_inherit) {
+        /* we always inherit a parent's fwd environment directive unless the job assigned it
+         * or refused inheritance */
         astate = prte_get_bool_attribute(&parent->attributes, PRTE_JOB_FWD_ENVIRONMENT);
         if (PRTE_ATTR_NOT_SET != astate) {
             if (PRTE_ATTR_TRUE == astate) {
@@ -1198,6 +1249,10 @@ void prte_rmaps_base_map_job(int fd, short args, void *cbdata)
         if (prte_get_attribute(&jdata->attributes, PRTE_JOB_MAP_NDEV, (void**)&ndptr, PMIX_UINT16)) {
             options.map_ndev = nd;
         }
+        nd = 0;
+        if (prte_get_attribute(&jdata->attributes, PRTE_JOB_MAP_NIC, (void**)&ndptr, PMIX_UINT16)) {
+            options.map_nic = nd;
+        }
     }
     if (prte_get_attribute(&jdata->attributes, PRTE_JOB_PES_PER_PROC, (void **) &u16ptr, PMIX_UINT16)) {
         options.cpus_per_rank = u16;
@@ -1217,7 +1272,7 @@ void prte_rmaps_base_map_job(int fd, short args, void *cbdata)
         ck = PMIx_Argv_split(tmp, ':');
         if (2 != PMIx_Argv_count(ck)) {
             /* must provide a specification */
-            prte_show_help(PRTE_JOB_NSPACE(jdata), "help-prte-rmaps-ppr.txt", "invalid-ppr", true, tmp);
+            prte_show_help_job(jdata, "help-prte-rmaps-ppr.txt", "invalid-ppr", true, tmp);
             PMIx_Argv_free(ck);
             free(tmp);
             jdata->exit_code = PRTE_ERR_BAD_PARAM;
@@ -1226,7 +1281,7 @@ void prte_rmaps_base_map_job(int fd, short args, void *cbdata)
         }
         /* compute the #procs per resource */
         if (!ppr_count(ck[0], &options.pprn)) {
-            prte_show_help(PRTE_JOB_NSPACE(jdata), "help-prte-rmaps-ppr.txt", "invalid-ppr", true, tmp);
+            prte_show_help_job(jdata, "help-prte-rmaps-ppr.txt", "invalid-ppr", true, tmp);
             free(tmp);
             PMIx_Argv_free(ck);
             jdata->exit_code = PRTE_ERR_SILENT;
@@ -1235,8 +1290,8 @@ void prte_rmaps_base_map_job(int fd, short args, void *cbdata)
         }
         if (!ppr_object(ck[1], &options.maptype, &options.mapdepth, &options.map_device)) {
             /* unknown spec */
-            prte_show_help(PRTE_JOB_NSPACE(jdata), "help-prte-rmaps-ppr.txt", "unrecognized-ppr-option", true,
-                           ck[1], tmp);
+            prte_show_help_job(jdata, "help-prte-rmaps-ppr.txt", "unrecognized-ppr-option", true,
+                               ck[1], tmp);
             free(tmp);
             PMIx_Argv_free(ck);
             jdata->exit_code = PRTE_ERR_BAD_PARAM;
@@ -1247,14 +1302,17 @@ void prte_rmaps_base_map_job(int fd, short args, void *cbdata)
         PMIx_Argv_free(ck);
     }
 
-    /* add up all the expected procs */
+    /* add up all the expected procs - in 64 bits, because each app's count
+     * is an int32 and options.nprocs is an int, so the sum across apps can
+     * overflow it */
+    total_procs = 0;
     for (n = 0; n < jdata->apps->size; n++) {
         app = (prte_app_context_t *) pmix_pointer_array_get_item(jdata->apps, n);
         if (NULL == app) {
             continue;
         }
         if (0 < app->num_procs) {
-            options.nprocs += app->num_procs;
+            total_procs += (uint64_t) app->num_procs;
             continue;
         }
         PRTE_FLAG_SET(app, PRTE_APP_FLAG_COMPUTED);
@@ -1309,8 +1367,20 @@ void prte_rmaps_base_map_job(int fd, short args, void *cbdata)
             }
             PMIX_LIST_DESTRUCT(&nodes);
         }
-        options.nprocs += app->num_procs;
+        total_procs += (uint64_t) app->num_procs;
     }
+    if ((uint64_t) INT32_MAX < total_procs) {
+        char *req = NULL;
+
+        pmix_asprintf(&req, "%llu", (unsigned long long) total_procs);
+        prte_show_help_job(jdata, "help-prte-rmaps-base.txt",
+                           "job-procs-overflow", true, req, INT32_MAX);
+        free(req);
+        jdata->exit_code = PRTE_ERR_BAD_PARAM;
+        PRTE_ACTIVATE_JOB_STATE(jdata, PRTE_JOB_STATE_MAP_FAILED);
+        goto cleanup;
+    }
+    options.nprocs += (int) total_procs;
 
     /* check for oversubscribe directives */
     if (!(PRTE_MAPPING_SUBSCRIBE_GIVEN & PRTE_GET_MAPPING_DIRECTIVE(jdata->map->mapping))) {
@@ -1400,9 +1470,9 @@ ranking:
                 !options.use_hwthreads) {
                 /* we cannot support this operation as there is only one
                  * cpu in a core */
-                prte_show_help(PRTE_JOB_NSPACE(jdata), "help-prte-rmaps-base.txt", "mapping-too-low", true,
-                               options.cpus_per_rank, 1,
-                               prte_rmaps_base_print_mapping(options.map));
+                prte_show_help_job(jdata, "help-prte-rmaps-base.txt", "mapping-too-low", true,
+                                   options.cpus_per_rank, 1,
+                                   prte_rmaps_base_print_mapping(options.map));
                 jdata->exit_code = PRTE_ERR_SILENT;
                 PRTE_ACTIVATE_JOB_STATE(jdata, PRTE_JOB_STATE_MAP_FAILED);
                 goto cleanup;
@@ -1414,9 +1484,9 @@ ranking:
             if (1 < options.cpus_per_rank) {
                 /* we cannot support this operation as there is only one
                  * cpu in a core */
-                prte_show_help(PRTE_JOB_NSPACE(jdata), "help-prte-rmaps-base.txt", "mapping-too-low", true,
-                               options.cpus_per_rank, 1,
-                               prte_rmaps_base_print_mapping(options.map));
+                prte_show_help_job(jdata, "help-prte-rmaps-base.txt", "mapping-too-low", true,
+                                   options.cpus_per_rank, 1,
+                                   prte_rmaps_base_print_mapping(options.map));
                 jdata->exit_code = PRTE_ERR_SILENT;
                 PRTE_ACTIVATE_JOB_STATE(jdata, PRTE_JOB_STATE_MAP_FAILED);
                 goto cleanup;
@@ -1474,9 +1544,9 @@ ranking:
         PRTE_MAPPING_PPR != options.map) {
         if (options.map < PRTE_MAPPING_BYNUMA ||
             options.map > PRTE_MAPPING_BYHWTHREAD) {
-            prte_show_help(PRTE_JOB_NSPACE(jdata), "help-prte-rmaps-base.txt", "must-map-by-obj",
-                           true, prte_rmaps_base_print_mapping(options.map),
-                           prte_rmaps_base_print_ranking(options.rank));
+            prte_show_help_job(jdata, "help-prte-rmaps-base.txt", "must-map-by-obj",
+                               true, prte_rmaps_base_print_mapping(options.map),
+                               prte_rmaps_base_print_ranking(options.rank));
             jdata->exit_code = PRTE_ERR_SILENT;
             PRTE_ACTIVATE_JOB_STATE(jdata, PRTE_JOB_STATE_MAP_FAILED);
             goto cleanup;
@@ -1521,9 +1591,9 @@ ranking:
         PRTE_BIND_TO_NONE != options.bind) {
         /* we cannot bind to objects higher in the
          * topology than where we mapped */
-        prte_show_help(PRTE_JOB_NSPACE(jdata), "help-prte-hwloc-base.txt", "bind-upwards", true,
-                       prte_rmaps_base_print_mapping(options.map),
-                       prte_hwloc_base_print_binding(options.bind));
+        prte_show_help_job(jdata, "help-prte-hwloc-base.txt", "bind-upwards", true,
+                           prte_rmaps_base_print_mapping(options.map),
+                           prte_hwloc_base_print_binding(options.bind));
         /* the message is out - rc still holds the SUCCESS of the last call
          * that ran, so do not pass it off as this failure's code */
         jdata->exit_code = PRTE_ERR_SILENT;
@@ -1567,8 +1637,8 @@ ranking:
         if (PRTE_BINDING_POLICY_IS_SET(jdata->map->binding)) {
             if (PRTE_BIND_TO_CORE != options.bind &&
                 PRTE_BIND_TO_HWTHREAD != options.bind) {
-                prte_show_help(PRTE_JOB_NSPACE(jdata), "help-prte-rmaps-base.txt", "unsupported-combination", true,
-                               "binding", prte_hwloc_base_print_binding(options.bind));
+                prte_show_help_job(jdata, "help-prte-rmaps-base.txt", "unsupported-combination",
+                                   true, "binding", prte_hwloc_base_print_binding(options.bind));
                 PRTE_ERROR_LOG(PRTE_ERR_BAD_PARAM);
                 jdata->exit_code = PRTE_ERR_BAD_PARAM;
                 PRTE_ACTIVATE_JOB_STATE(jdata, PRTE_JOB_STATE_MAP_FAILED);
@@ -1740,6 +1810,7 @@ ranking:
                                                                           : strdup(options.map_interleave);
             app_options.map_shared = options.map_shared;
             app_options.map_ndev = options.map_ndev;
+            app_options.map_nic = options.map_nic;
             app_options.app_idx = n;
             /* where this app's ranks start: the mappers that number their
              * own procs need the cursor the base is threading, or every app
@@ -1773,8 +1844,8 @@ ranking:
                      * launch - say so, exactly as the whole-job dispatch
                      * does, rather than failing the job with no explanation
                      * and no exit code of its own */
-                    prte_show_help(PRTE_JOB_NSPACE(jdata), "help-prte-rmaps-base.txt",
-                                   "cannot-launch", true);
+                    prte_show_help_job(jdata, "help-prte-rmaps-base.txt",
+                                       "cannot-launch", true);
                     jdata->exit_code = rc;
                     PRTE_ACTIVATE_JOB_STATE(jdata, PRTE_JOB_STATE_MAP_FAILED);
                     goto cleanup;
@@ -1809,7 +1880,7 @@ ranking:
         /* the map was done but nothing could be mapped
          * for launch as all the resources were busy
          */
-        prte_show_help(PRTE_JOB_NSPACE(jdata), "help-prte-rmaps-base.txt", "cannot-launch", true);
+        prte_show_help_job(jdata, "help-prte-rmaps-base.txt", "cannot-launch", true);
         jdata->exit_code = rc;
         PRTE_ACTIVATE_JOB_STATE(jdata, PRTE_JOB_STATE_MAP_FAILED);
         goto cleanup;
@@ -1819,12 +1890,12 @@ ranking:
      * the map, then that's an error
      */
     if (!did_map || 0 == jdata->num_procs || 0 == jdata->map->num_nodes) {
-        prte_show_help(PRTE_JOB_NSPACE(jdata), "help-prte-rmaps-base.txt", "failed-map", true,
-                       PRTE_ERROR_NAME(rc),
-                       "N/A",
-                       jdata->num_procs,
-                       prte_rmaps_base_print_mapping(options.map),
-                       prte_hwloc_base_print_binding(options.bind));
+        prte_show_help_job(jdata, "help-prte-rmaps-base.txt", "failed-map", true,
+                           PRTE_ERROR_NAME(rc),
+                           "N/A",
+                           jdata->num_procs,
+                           prte_rmaps_base_print_mapping(options.map),
+                           prte_hwloc_base_print_binding(options.bind));
         jdata->exit_code = -PRTE_JOB_STATE_MAP_FAILED;
         PRTE_ACTIVATE_JOB_STATE(jdata, PRTE_JOB_STATE_MAP_FAILED);
         goto cleanup;
@@ -1843,6 +1914,8 @@ ranking:
             parent->bookmark = jdata->bookmark;
         }
     }
+
+    warn_membind_unbound(jdata);
 
     if (PRTE_ATTR_IS_TRUE(&jdata->attributes, PRTE_JOB_DISPLAY_MAP) ||
         PRTE_ATTR_IS_TRUE(&jdata->attributes, PRTE_JOB_DISPLAY_DEVEL_MAP)) {
@@ -2104,8 +2177,9 @@ static int map_colocate(prte_job_t *jdata,
                     if (nptr->slots < cnt) {
                         // oversubscribed - we can still fit if they allow oversubscription
                         if (PRTE_MAPPING_NO_OVERSUBSCRIBE & PRTE_GET_MAPPING_DIRECTIVE(map->mapping)) {
-                            prte_show_help(PRTE_JOB_NSPACE(jdata), "help-prte-rmaps-base.txt", "prte-rmaps-base:alloc-error", true,
-                                           app->num_procs, app->app);
+                            prte_show_help_job(jdata, "help-prte-rmaps-base.txt",
+                                               "prte-rmaps-base:alloc-error", true, app->num_procs,
+                                               app->app);
                             PRTE_UPDATE_EXIT_STATUS(PRTE_ERROR_DEFAULT_EXIT_CODE);
                             ret = PRTE_ERR_SILENT;
                             goto done;
@@ -2189,8 +2263,9 @@ static int map_colocate(prte_job_t *jdata,
                 if (nptr->slots < cnt) {
                     // oversubscribed - we can still fit if they allow oversubscription
                     if (PRTE_MAPPING_NO_OVERSUBSCRIBE & PRTE_GET_MAPPING_DIRECTIVE(map->mapping)) {
-                        prte_show_help(PRTE_JOB_NSPACE(jdata), "help-prte-rmaps-base.txt", "prte-rmaps-base:alloc-error", true,
-                                       app->num_procs, app->app);
+                        prte_show_help_job(jdata, "help-prte-rmaps-base.txt",
+                                           "prte-rmaps-base:alloc-error", true, app->num_procs,
+                                           app->app);
                         PRTE_UPDATE_EXIT_STATUS(PRTE_ERROR_DEFAULT_EXIT_CODE);
                         ret = PRTE_ERR_SILENT;
                         goto done;

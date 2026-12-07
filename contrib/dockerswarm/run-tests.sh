@@ -1,6 +1,7 @@
 #!/bin/bash
 #
 # Copyright (c) 2026      Nanook Consulting  All rights reserved.
+# Copyright (c) 2026      Barcelona Supercomputing Center (BSC-CNS).
 # $COPYRIGHT$
 #
 # Additional copyrights may follow
@@ -317,9 +318,10 @@ ONT()  { local n=$1; shift; EXEC_TOOL "$n" "$@"; }
 kill_stray() { EXEC_SH "$1" "pkill -9 $PSOPT -x $2 2>/dev/null; true" >/dev/null 2>&1; }
 
 # What must not survive into the next test, on one node.  Each tool has its
-# OWN session-dir prefix -- prte.<pid> for the HNP, prtrn.<pid> for prterun,
-# prted.<pid> for a bootstrapped daemon standing on its own, prun.<pid> for
-# prun itself, and ompi.<pid> for anything run under the ompi personality --
+# OWN session-dir prefix -- prte.XXXXXX for the HNP, prtrn.XXXXXX for
+# prterun, prted.XXXXXX for a bootstrapped daemon standing on its own,
+# prun.XXXXXX for prun itself, and ompi.XXXXXX for anything run under the
+# ompi personality --
 # and every one of them holds a pmix.* server rendezvous file.  A system-level
 # server drops one (pmix.sys.<host>) straight into the tmpdir as well.  Leaving
 # any behind is what makes a later prun report "multiple possible servers ...
@@ -395,6 +397,19 @@ pmix_cap() {
     fi
 }
 
+# Whether the PMIx the swarm is built against defines `$1` - an attribute,
+# where pmix_cap looks for a capability
+pmix_attr() {
+    if [ "$HARNESS_MODE" = cluster ]; then
+        ON 1 "grep -qs $1 '$CLUSTER_PMIX/include/pmix_common.h'" >/dev/null 2>&1
+    else
+        ON 1 "p=\$(sed -n 's|.*--with-pmix=\\([^ ]*\\).*|\\1|p' \
+                      /opt/prte/vpath-linux/.configure-args 2>/dev/null); \
+              [ -n \"\$p\" ] || p=/usr/local; \
+              grep -qs $1 \"\$p/include/pmix_common.h\"" >/dev/null 2>&1
+    fi
+}
+
 # --- bootstrap-DVM helpers --------------------------------------------------
 # A bootstrapped DVM is configured by <sysconfdir>/prte.conf, which lives in the
 # install the swarm shares.  The node containers mount that volume READ-ONLY, so
@@ -453,8 +468,7 @@ bootstrap_start() {
 #
 #   - a mapping request that cannot be satisfied must fail the job and leave
 #     the DVM standing.  A mapper that walks off the end of its node list
-#     takes the HNP down with it, and on a persistent DVM that is every other
-#     user's job too, not just the one that asked.
+#     faults the HNP, so the case checks the DVM still answers afterwards.
 #   - the user-ranked mappers (rankfile, seq) name hosts.  With one node, any
 #     placement is the right placement; the rank -> host assignment only
 #     means something when there is more than one host to get wrong.
@@ -1794,7 +1808,9 @@ test_state() {
         bad "a failed launch agent hung the tool (${dt}s) instead of reporting"
     else
         ok "a failed launch agent terminated the DVM promptly (${dt}s, rc=$rc)"
-        grep -qi 'launch agent\|agent-not-found\|unable to find' "$BOUT" \
+        # plm/ssh says so with its agent-not-found topic, which names the
+        # parameter and says the path "could not be found"
+        grep -qi 'plm_ssh_agent\|launch agent\|agent-not-found\|unable to find' "$BOUT" \
             && ok "and reported the launch-agent failure" \
             || bad "but reported nothing about the agent: $(tr '\n' ' ' < "$BOUT" | tail -c 200)"
     fi
@@ -1882,11 +1898,11 @@ test_state() {
     # processes must decline, leave the targets alone, and still run the job.
     cleanup_swarm
     for n in 1 2; do
-        ON $n 'rm -rf /tmp/statelog /tmp/statelog-victim; mkdir -p /tmp/statelog
-               echo original > /tmp/statelog-victim' >/dev/null 2>&1
+        ON $n 'rm -rf /tmp/statelog /tmp/statelog-target; mkdir -p /tmp/statelog
+               echo original > /tmp/statelog-target' >/dev/null 2>&1
     done
-    RUN 'ln -s /tmp/statelog-victim /tmp/statelog/prtectrlr-$(hostname)-log' >/dev/null 2>&1
-    ON 2 'ln -s /tmp/statelog-victim /tmp/statelog/prted-$(hostname)-log' >/dev/null 2>&1
+    RUN 'ln -s /tmp/statelog-target /tmp/statelog/prtectrlr-$(hostname)-log' >/dev/null 2>&1
+    ON 2 'ln -s /tmp/statelog-target /tmp/statelog/prted-$(hostname)-log' >/dev/null 2>&1
     out=$(RUN 'timeout 90 prterun --prtemca state_base_log_jobstate 1 \
                    --prtemca state_base_log_procstate 1 \
                    --prtemca state_base_log_path /tmp/statelog \
@@ -1895,7 +1911,7 @@ test_state() {
     [ "$n" = 2 ] && ok "the job ran with the state log declined" \
                  || bad "the job did not run: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
     for h in 1 2; do
-        c=$(ON $h 'cat /tmp/statelog-victim' 2>/dev/null)
+        c=$(ON $h 'cat /tmp/statelog-target' 2>/dev/null)
         [ "$c" = original ] \
             && ok "node$h: the symlink's target was left alone" \
             || bad "node$h: the state log was written thru the symlink ($(echo "$c" | wc -l | tr -d ' ') lines)"
@@ -1906,7 +1922,7 @@ test_state() {
             && bad "node$h: a log was written under another name -- the planted link missed" \
             || ok "node$h: no log was written under any other name"
     done
-    for n in 1 2; do ON $n 'rm -rf /tmp/statelog /tmp/statelog-victim' >/dev/null 2>&1; done
+    for n in 1 2; do ON $n 'rm -rf /tmp/statelog /tmp/statelog-target' >/dev/null 2>&1; done
     cleanup_swarm
 }
 
@@ -2302,6 +2318,46 @@ test_runtime() {
         fi
         RUN 'timeout -k 5 30 pterm' >/dev/null 2>&1
     fi
+    cleanup_swarm
+
+    banner "runtime/data_server: a process may have only so many lookups waiting"
+    # A PMIX_WAIT lookup stays parked until a publish answers it, its
+    # timeout runs out or its process ends, so one process using
+    # PMIx_Lookup_nb could park any number.  prte_data_server_max_waiting
+    # (64) bounds it per process: the ones beyond are refused at once with
+    # PMIX_ERR_OUT_OF_RESOURCE, and a publish still answers the ones parked.
+    if ! RUN "test -x $DS"; then
+        skp "dataserver client not installed -- re-run ./build.sh"
+    elif ! prted_dvm_start 'node1:2,node2:2,node3:2'; then
+        bad "could not start a DVM for the waiting-lookup limit test"
+    else
+        PRUN_BG /tmp/ds-manywait.out "--host node3:1 -n 1 $DS manywait prte.test.manywait 70 60"
+        for _ in $(seq 1 20); do
+            RUN 'grep -q "^REFUSED" /tmp/ds-manywait.out 2>/dev/null' && break
+            sleep 1
+        done
+        out=$(RUN 'cat /tmp/ds-manywait.out 2>/dev/null' | tr -d '\r')
+        if ! echo "$out" | grep -q "^REFUSED"; then
+            bad "the waiting lookups never reported: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        else
+            echo "$out" | grep -q "^REFUSED 6$" \
+                && ok "the lookups beyond the limit were refused at once" \
+                || bad "not just the lookups beyond the limit were refused: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+            out=$(PRUN "--host node2:1 -n 1 $DS publish prte.test.manywait here session 5" 2>&1)
+            echo "$out" | grep -q '^PUBLISHED prte.test.manywait' \
+                || bad "the publish never happened: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+            for _ in $(seq 1 20); do
+                RUN 'grep -q "^ANSWERED" /tmp/ds-manywait.out 2>/dev/null' && break
+                sleep 1
+            done
+            out=$(RUN 'cat /tmp/ds-manywait.out 2>/dev/null' | tr -d '\r')
+            echo "$out" | grep -q "^ANSWERED 64 REFUSED 6 OTHER 0$" \
+                && ok "the publish answered every lookup that was waiting" \
+                || bad "the waiting lookups were not all answered: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        fi
+        RUN 'timeout -k 5 30 pterm' >/dev/null 2>&1
+    fi
+    RUN 'rm -f /tmp/ds-manywait.out'
     cleanup_swarm
 
     banner "runtime/data_server: unpublish removes the data"
@@ -3110,6 +3166,46 @@ test_runtime() {
                 && ok "...and it took only that job's data, not the whole store" \
                 || bad "the purge removed data belonging to a job that is still alive: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
         fi
+
+        banner "runtime/data_server: the server's URI file is read only when it is sound"
+        # The file pmix_server_uri names says which server every publish
+        # and lookup goes to, so the master reads it only if it is the file
+        # at that name (not a symbolic link), has one name, cannot be
+        # written by others - nor by its group, unless the DVM's user is
+        # in that group and is not root - and is owned by root or the
+        # DVM's own user.  A DVM is pointed at each variant of the server's
+        # own file in turn; a failed attach fails every request after it,
+        # so a publish says which were read.  The 0644 copy is the control.
+        RUN 'rm -f /tmp/ds-copy.uri /tmp/ds-link.uri /tmp/ds-gw.uri /tmp/ds-hl.uri /tmp/ds-hl2.uri &&
+             cp /tmp/ds-server.uri /tmp/ds-copy.uri && chmod 0644 /tmp/ds-copy.uri &&
+             ln -s /tmp/ds-copy.uri /tmp/ds-link.uri &&
+             cp /tmp/ds-server.uri /tmp/ds-gw.uri && chmod 0664 /tmp/ds-gw.uri &&
+             cp /tmp/ds-server.uri /tmp/ds-hl.uri && chmod 0644 /tmp/ds-hl.uri &&
+             ln /tmp/ds-hl.uri /tmp/ds-hl2.uri' >/dev/null 2>&1
+        # a group-writable copy is the DVM user's own group's: read unless
+        # the DVM runs as root, which takes no group write
+        gw=refused
+        [ "$(RUN 'id -u' | tr -d '\r')" = 0 ] || gw=read
+        for v in copy:read link:refused gw:$gw hl:refused; do
+            f=${v%%:*}; want=${v##*:}
+            if ! dvm_start_uri /tmp/ds-c.uri 'node8:2' "--prtemca pmix_server_uri file:/tmp/ds-$f.uri"; then
+                bad "could not start a DVM pointed at the $f file"
+                continue
+            fi
+            out=$(PRUN_URI /tmp/ds-c.uri "--host node8:1 -n 1 $DS publish prte.test.sound.$f v session 2" 2>&1)
+            if echo "$out" | grep -q "^PUBLISHED prte.test.sound.$f"; then
+                [ "$want" = read ] \
+                    && ok "a sound URI file ($f) is read" \
+                    || bad "a URI file that is not sound ($f) was read"
+            else
+                [ "$want" = refused ] \
+                    && ok "a URI file that is not sound ($f) is refused" \
+                    || bad "a sound URI file ($f) was not read: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+            fi
+            RUN "timeout -k 5 30 pterm --dvm-uri file:/tmp/ds-c.uri" >/dev/null 2>&1
+        done
+        RUN 'rm -f /tmp/ds-copy.uri /tmp/ds-link.uri /tmp/ds-gw.uri /tmp/ds-hl.uri /tmp/ds-hl2.uri' >/dev/null 2>&1
+
         for u in /tmp/ds-b.uri /tmp/ds-a.uri /tmp/ds-server.uri; do
             RUN "timeout -k 5 30 pterm --dvm-uri file:$u" >/dev/null 2>&1
         done
@@ -3293,54 +3389,37 @@ test_pmix() {
             || bad "$who reported $n of 2 survivors as alive: $(echo "$out" | tr '\n' ' ' | tail -c 300)"
     done
 
-    banner "pmix: every daemon serves every node's PMIX_SERVER_URI"
-    # The consumer of this query is a TOOL, not a daemon -- daemons reach
-    # each other over the RML and never form PMIx connections to one another.
-    # A tool asks the DVM "where is the PMIx server on node X?" so it can
-    # connect there directly (examples/tool.c --uri <nodename>).
-    #
-    # This only works because every daemon ships its own server URI to the
-    # master in its PRTED_CALLBACK rollup, and the master then puts the whole
-    # set into the WIREUP xcast alongside the nidmap -- so EVERY daemon can
-    # answer for EVERY node, not just the master.  That uniformity is the
-    # point: a tool must not get a different answer depending on which daemon
-    # it happened to connect to.  Before the collection existed the query was
-    # asking for a key nobody published and answered NOT_FOUND for every node
-    # but the one being asked.  One host cannot show any of this: there is
-    # only one daemon and it is the master.
-    #
-    # Ask a NON-MASTER daemon (a proc on node3) about the others -- that is
-    # the case that needs the xcast rather than just the rollup.  The URIs
-    # must all differ and each must name its own daemon vpid; an
-    # implementation that echoed the local server back would pass a weaker
-    # test.
-    uris=""
-    for target in node1 node2 node4; do
-        out=$(PRUN "--host node3:1 -n 1 $PT serveruri $target" 2>&1)
-        u=$(echo "$out" | grep -m1 '^URI ' | awk '{print $2}' | tr -d '\r')
-        if [ -n "$u" ]; then
-            ok "a non-master daemon served $target's server URI"
-            uris="$uris$u\n"
+    banner "pmix: a daemon reports its own PMIX_SERVER_URI, and no other node's"
+    # A PMIx server takes connections from its own node only, over its local
+    # socket, so another node's server address is of no use to a tool - and
+    # a TCP address, the only kind that crosses nodes, is refused to a tool
+    # of this release. So the DVM no longer collects every daemon's URI: a
+    # daemon answers for its own server, and refuses a query naming another
+    # node with PMIX_ERR_NOT_SUPPORTED. One host cannot show the refusal:
+    # there every node is the local one.
+    out=$(PRUN "--host node3:1 -n 1 $PT serveruri" 2>&1)
+    u0=$(echo "$out" | grep -m1 '^URI ' | awk '{print $2}' | tr -d '\r')
+    [ -n "$u0" ] \
+        && ok "a non-master daemon reports its own server URI" \
+        || bad "a non-master daemon did not report its own server URI: $(echo "$out" | tr '\n' ' ' | tail -c 200)"
+    out=$(PRUN "--host node3:1 -n 1 $PT serveruri node3" 2>&1)
+    u1=$(echo "$out" | grep -m1 '^URI ' | awk '{print $2}' | tr -d '\r')
+    if [ -n "$u1" ] && [ "$u1" = "$u0" ]; then
+        ok "...and the same URI when its own node is named"
+    else
+        bad "naming its own node gave '$u1', not '$u0'"
+    fi
+    for who in node3:node1 node1:node3; do
+        at=${who%%:*}; target=${who##*:}
+        out=$(PRUN "--host $at:1 -n 1 $PT serveruri $target" 2>&1)
+        if echo "$out" | grep -q '^URI '; then
+            bad "the daemon on $at reported $target's server URI"
+        elif echo "$out" | grep -q '^ERR .*PMIX_ERR_NOT_SUPPORTED'; then
+            ok "the daemon on $at refuses $target's server URI as not supported"
         else
-            bad "non-master daemon could not serve $target's server URI: $(echo "$out" | grep -E '^ERR' | tr '\n' ' ' | tail -c 200)"
+            bad "the daemon on $at answered $target's server URI with: $(echo "$out" | grep -E '^ERR' | tr '\n' ' ' | tail -c 200)"
         fi
     done
-    n=$(printf "$uris" | sort -u | grep -c . | tr -d ' ')
-    [ "$n" = 3 ] \
-        && ok "...and the three URIs are distinct (not the local server echoed back)" \
-        || bad "expected 3 distinct server URIs, got $n: $(printf "$uris" | tr '\n' ' ')"
-    # ...and the master must give the same answers
-    out=$(PRUN "--host node1:1 -n 1 $PT serveruri node3" 2>&1)
-    m3=$(echo "$out" | grep -m1 '^URI ' | awk '{print $2}' | tr -d '\r')
-    out=$(PRUN "--host node3:1 -n 1 $PT serveruri node3" 2>&1)
-    d3=$(echo "$out" | grep -m1 '^URI ' | awk '{print $2}' | tr -d '\r')
-    if [ -n "$m3" ] && [ "$m3" = "$d3" ]; then
-        ok "master and a non-master daemon agree on node3's server URI"
-    elif [ -z "$m3" ] || [ -z "$d3" ]; then
-        bad "node3's server URI was missing from one of the two answers (master='$m3' daemon='$d3')"
-    else
-        bad "master and daemon disagree on node3's server URI: '$m3' vs '$d3'"
-    fi
     # An unknown node must be refused with a status that SAYS something --
     # not the generic PMIX_ERROR (-1) that the wrong-direction conversion
     # used to manufacture out of every failure on this path.
@@ -3360,84 +3439,6 @@ test_pmix() {
     n=$(prted_count 1 2 3 4)
     [ "$n" = 0 ] && ok "no daemons survived the pmix-shim teardown" \
                  || bad "$n daemons still running after pterm"
-    cleanup_swarm
-
-    banner "pmix: a served server URI is actually reachable when remote connections are on"
-    # The point of the whole query.  By default the PMIx server listens on
-    # loopback, so what the master hands back is truthful but only usable by
-    # a tool ON that node.  With prte_pmix_remote_connections set, the server
-    # binds a routable interface -- and the URI the master serves for a
-    # REMOTE node must then carry that node's own address, not 127.0.0.1 and
-    # not the master's.  This is what makes the feature worth having, and it
-    # cannot be observed on one host.
-    if ! prted_dvm_start_mca 'node1:1,node2:1,node3:1' '--prtemca pmix_remote_connections 1'; then
-        bad "could not start a DVM with remote connections enabled"
-    else
-        out=$(PRUN "--host node1:1 -n 1 $PT serveruri node2" 2>&1)
-        u=$(echo "$out" | grep -m1 '^URI ' | awk '{print $2}' | tr -d '\r')
-        # Through the transport, not a literal container name: every global
-        # name this harness claims is derived from $PRTE_SWARM (see
-        # docker-compose.yml), so a literal here asks a DIFFERENT swarm - or
-        # nothing at all - for the address, and the case fails against an
-        # unrelated container's IP.  On a cluster it asks the node itself.
-        n2ip=$(NODE_IP 2)
-        if [ -z "$u" ]; then
-            bad "no server URI for node2 with remote connections on: $(echo "$out" | grep -E '^ERR' | tr '\n' ' ' | tail -c 200)"
-        elif echo "$u" | grep -q '127\.0\.0\.1'; then
-            bad "node2's server URI came back as loopback despite remote connections: $u"
-        elif [ -n "$n2ip" ] && echo "$u" | grep -qF "$n2ip"; then
-            ok "node2's server URI names node2's own address ($n2ip)"
-        else
-            bad "node2's server URI does not name node2 ($n2ip): $u"
-        fi
-        RUN 'timeout -k 5 30 pterm' >/dev/null 2>&1
-    fi
-    cleanup_swarm
-
-    banner "pmix: server URIs follow the DVM across a grow and a shrink"
-    # The URIs ride along in the WIREUP xcast that vm_ready() builds, and
-    # vm_ready() runs on VM_READY -- which fires again every time the daemon
-    # set changes.  So a GROW should redistribute the whole set (the new
-    # nodes' URIs to everyone, and everyone's to the new nodes) with no code
-    # of its own.  This case checks that rather than assuming it.
-    #
-    # A SHRINK needs nothing: the query resolves hostname -> node ->
-    # node->daemon, and a shrink NULLs that backpointer, so a departed node
-    # cannot be answered for at all.  The store entry keyed on its (never
-    # reused) vpid is orphaned but unreachable.  Asserted here so that stays
-    # true rather than being an accident of the current teardown order.
-    RUN 'nohup prte --daemonize --prtemca prte_elastic_mode 1 >/tmp/prte.out 2>&1 & sleep 8' >/dev/null
-    if ! RUN 'pgrep -x prte >/dev/null'; then
-        bad "could not start an elastic DVM for the grow/shrink URI test"
-    else
-        out=$(RUN 'timeout 90 elastic grow node2:2,node3:2' 2>&1)
-        if ! echo "$out" | grep -q PMIX_DVM_IS_READY; then
-            bad "grow did not complete -- cannot test URI redistribution"
-        else
-            ok "grew node2+node3"
-            for target in node2 node3; do
-                out=$(RUN "timeout 40 prun --host node1:1 -n 1 $PT serveruri $target" 2>&1)
-                echo "$out" | grep -q '^URI ' \
-                    && ok "a grown node's server URI ($target) is served after the grow" \
-                    || bad "no server URI for grown $target: $(echo "$out" | grep -E '^ERR' | tr '\n' ' ' | tail -c 200)"
-            done
-            out=$(RUN 'timeout 90 elastic shrink node3' 2>&1); sleep 3
-            if ! echo "$out" | grep -q PMIX_DVM_IS_READY; then
-                bad "shrink did not complete -- cannot test the stale URI"
-            else
-                ok "shrank node3"
-                out=$(RUN "timeout 40 prun --host node1:1 -n 1 $PT serveruri node3" 2>&1)
-                echo "$out" | grep -q '^URI ' \
-                    && bad "a shrunk node's server URI is still being served -- stale entry" \
-                    || ok "...and node3's server URI is no longer served"
-                out=$(RUN "timeout 40 prun --host node1:1 -n 1 $PT serveruri node2" 2>&1)
-                echo "$out" | grep -q '^URI ' \
-                    && ok "...while node2's is unaffected" \
-                    || bad "node2's server URI was lost by the shrink"
-            fi
-        fi
-        RUN 'timeout -k 5 30 pterm' >/dev/null 2>&1
-    fi
     cleanup_swarm
 
     banner "pmix: a rank can locate every peer in its job, on any node"
@@ -3828,6 +3829,66 @@ test_prted() {
     fi
     cleanup_swarm
 
+    banner "prted: a job-control signal reaches every target it names, and only those"
+    # PMIX_JOB_CTRL_SIGNAL with several targets used to signal only the job
+    # of the first and report success, and a target naming one rank signalled
+    # the whole of its job.  Each proc traps SIGUSR1 and leaves a marker named
+    # for its job and rank, so which procs got the signal is plain - a signal
+    # that killed would end the rest of the job with it.  A fourth job, never
+    # named, must get nothing.
+    for n in 1 2; do kill_stray "$n" sleep; done
+    # five procs on node2: the four jobs' and nothing else, so it needs
+    # five slots there
+    if ! RUN "test -x $ROLETOOL"; then
+        skp "roletool not installed -- re-run ./build.sh"
+    elif ! prted_dvm_start 'node1:4,node2:8'; then
+        bad "could not start a DVM for the multi-target signal test"
+    else
+        uri=$(RUN "head -1 $PRTED_URI" 2>/dev/null | tr -d '\r\n')
+        ON 2 'rm -f /tmp/sigmark.*; printf "#!/bin/sh\necho NS=\$PMIX_NAMESPACE RANK=\$PMIX_RANK\ntrap \"touch /tmp/sigmark.\$PMIX_NAMESPACE.\$PMIX_RANK\" USR1\nwhile :; do sleep 1; done\n" > /tmp/sigtgt.sh && chmod +x /tmp/sigtgt.sh'
+        PRUN_BG /tmp/sigA.out '--host node2:1 -n 1 /tmp/sigtgt.sh'
+        PRUN_BG /tmp/sigB.out '--host node2:1 -n 1 /tmp/sigtgt.sh'
+        PRUN_BG /tmp/sigC.out '--host node2:2 -n 2 /tmp/sigtgt.sh'
+        PRUN_BG /tmp/sigD.out '--host node2:1 -n 1 /tmp/sigtgt.sh'
+        sleep 10
+        nsA=$(RUN 'sed -n "s/^NS=\([^ ]*\) .*/\1/p" /tmp/sigA.out' | tr -d '\r' | head -1)
+        nsB=$(RUN 'sed -n "s/^NS=\([^ ]*\) .*/\1/p" /tmp/sigB.out' | tr -d '\r' | head -1)
+        nsC=$(RUN 'sed -n "s/^NS=\([^ ]*\) .*/\1/p" /tmp/sigC.out' | tr -d '\r' | head -1)
+        nsD=$(RUN 'sed -n "s/^NS=\([^ ]*\) .*/\1/p" /tmp/sigD.out' | tr -d '\r' | head -1)
+        n=$(ON 2 'pgrep -c -f /tmp/sigtgt.sh' 2>/dev/null | tr -d ' \r')
+        if [ -z "$nsA" ] || [ -z "$nsB" ] || [ -z "$nsC" ] || [ -z "$nsD" ] || [ "$n" != 5 ]; then
+            bad "could not get four jobs running on node2 (saw $n procs; A=$nsA B=$nsB C=$nsC D=$nsD)"
+        else
+            out=$(RUN "timeout 60 $ROLETOOL '$uri' signal 10 '$nsA:*' '$nsB:*'" 2>&1)
+            sleep 4
+            marks=$(ON 2 'ls /tmp/sigmark.* 2>/dev/null' | tr -d '\r' | sed 's|/tmp/sigmark\.||' | sort | tr '\n' ' ')
+            expect=$(printf '%s\n' "$nsA.0" "$nsB.0" | sort | tr '\n' ' ')
+            if ! echo "$out" | grep -q "ROLE SIGNAL PMIX_SUCCESS"; then
+                bad "the two-job signal failed: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+            elif [ "$marks" = "$expect" ]; then
+                ok "a signal naming two jobs reached both, and no other"
+            else
+                bad "a signal naming two jobs reached [$marks]; expected [$expect]"
+            fi
+            ON 2 'rm -f /tmp/sigmark.*'
+            out=$(RUN "timeout 60 $ROLETOOL '$uri' signal 10 '$nsC:1'" 2>&1)
+            sleep 4
+            marks=$(ON 2 'ls /tmp/sigmark.* 2>/dev/null' | tr -d '\r' | sed 's|/tmp/sigmark\.||' | tr '\n' ' ')
+            if ! echo "$out" | grep -q "ROLE SIGNAL PMIX_SUCCESS"; then
+                bad "the one-rank signal failed: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+            elif [ "$marks" = "$nsC.1 " ]; then
+                ok "a signal naming one rank reached that rank only"
+            else
+                bad "a signal naming rank 1 of a job reached [$marks]; expected [$nsC.1]"
+            fi
+        fi
+        ON 2 'pkill -f /tmp/sigtgt.sh; true'
+        RUN 'timeout -k 5 30 pterm' >/dev/null 2>&1
+    fi
+    ON 2 'rm -f /tmp/sigtgt.sh /tmp/sigmark.*; true'
+    RUN 'rm -f /tmp/sigA.out /tmp/sigB.out /tmp/sigC.out /tmp/sigD.out'
+    cleanup_swarm
+
     banner "prted: a tool attached to a NON-MASTER daemon completes its job"
     # A prun started on a compute node of a persistent DVM, with no --dvm-uri,
     # finds its LOCAL daemon's rendezvous file and attaches there instead of to
@@ -3919,25 +3980,116 @@ test_prted() {
                 && ok "300 lines from 6 ranks reached the tool, each exactly once" \
                 || bad "relayed output was lost or duplicated (got $n lines, per-line counts '$u'; expected 300 and '6 ')"
 
-            # The relayed copy must not be EMITTED where it lands.  Every
-            # daemon registers the job's namespace with the same output
-            # directives, so a daemon handed another node's output writes its
-            # own copy of that rank's file unless the delivery says not to --
-            # and node3 hosts none of these ranks, so any file appearing there
-            # is a duplicate of one node1 or node2 already wrote.  Measured,
-            # not assumed: flipping the PMIX_IOF_LOCAL_OUTPUT directive to
-            # true puts a full set here.
+            # Who writes the output files.  Every daemon registers the job's
+            # namespace with the same output directives.  With a PMIx that
+            # has PMIX_IOF_FILE_WRITER the launcher writes them, as the
+            # user, on its own node - it is sent every rank's output anyway -
+            # and no daemon writes one: so node3, where prun runs, has both
+            # ranks' files and the hosting daemons none.  With an older PMIx
+            # each hosting daemon writes its own ranks' files, and the
+            # relayed copy must not be EMITTED where it lands: node3 hosts
+            # none of these ranks, so any file there is a duplicate of one
+            # node1 or node2 already wrote (flipping the PMIX_IOF_LOCAL_OUTPUT
+            # directive to true puts a full set there).
             for i in 1 2 3; do ON $i 'rm -rf /tmp/relayout; mkdir -p /tmp/relayout' >/dev/null 2>&1; done
             ONT 3 'timeout -k 5 45 prun --output file=/tmp/relayout/out --host node1:1,node2:1 -n 2 --map-by node hostname' >/dev/null 2>&1
             n=$(ON 3 'find /tmp/relayout -type f 2>/dev/null | wc -l' | tr -d ' \r')
             m=$(ON 2 'find /tmp/relayout -type f 2>/dev/null | wc -l' | tr -d ' \r')
-            [ "$n" = 0 ] \
-                && ok "the tool's daemon wrote no output files for ranks it does not host" \
-                || bad "relayed output was emitted on the tool's node too ($n files); two daemons are writing one --output file"
-            [ "$m" = 1 ] \
-                && ok "...and the daemon that does host a rank still wrote its file" \
-                || bad "output-to-file broke on the hosting daemon ($m files, expected 1)"
+            l=$(ON 1 'find /tmp/relayout -type f 2>/dev/null | wc -l' | tr -d ' \r')
+            if pmix_attr PMIX_IOF_FILE_WRITER; then
+                [ "$n" = 2 ] \
+                    && ok "the launcher wrote both ranks' output files on its own node" \
+                    || bad "the launcher wrote $n output files on its node, expected 2"
+                [ "$m" = 0 ] && [ "$l" = 0 ] \
+                    && ok "...and no hosting daemon wrote one" \
+                    || bad "hosting daemons wrote output files the launcher writes ($l on node1, $m on node2)"
+            else
+                [ "$n" = 0 ] \
+                    && ok "the tool's daemon wrote no output files for ranks it does not host" \
+                    || bad "relayed output was emitted on the tool's node too ($n files); two daemons are writing one --output file"
+                [ "$m" = 1 ] \
+                    && ok "...and the daemon that does host a rank still wrote its file" \
+                    || bad "output-to-file broke on the hosting daemon ($m files, expected 1)"
+            fi
+
+            # What the master writes about a job ITSELF - the map, the
+            # allocation, a donotlaunch job's bindings - does not come
+            # through a daemon's read handler or the forwarded path above.
+            # It goes through prte_iof_base_output, which handed it to the
+            # master's own PMIx server and nothing else, so a tool on a
+            # non-master daemon printed its job's output and none of the
+            # displays it had asked for.  The iof module's relay entry now
+            # sends it the same copy job output gets.  Each display has to
+            # arrive exactly once: nothing but the relay delivers it to
+            # node3, and a relay that also went to the master's own server
+            # would print it twice on node1.
+            out=$(ONT 3 'timeout -k 5 45 prun --display map --host node1:1,node2:1 -n 2 --map-by node hostname 2>&1')
+            n=$(echo "$out" | grep -c 'JOB MAP')
+            [ "$n" = 1 ] \
+                && ok "--display map reached a tool on a non-master daemon, once" \
+                || bad "a tool on node3 got $n job maps, expected 1: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+            out=$(ONT 3 'timeout -k 5 45 prun --display allocation --host node1:1,node2:1 -n 2 --map-by node hostname 2>&1')
+            n=$(echo "$out" | grep -c 'ALLOCATED NODES')
+            [ "$n" = 1 ] \
+                && ok "...and so did --display allocation" \
+                || bad "a tool on node3 got $n allocation displays, expected 1: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+            out=$(ONT 3 'timeout -k 5 45 prun --rtos donotlaunch --display bindings --host node1:1,node2:1 -n 2 --map-by node hostname 2>&1')
+            n=$(echo "$out" | grep -cE '^Proc .* Node node[12] (bound to|is UNBOUND)')
+            [ "$n" = 2 ] \
+                && ok "...and a donotlaunch job's bindings, one line per rank" \
+                || bad "a tool on node3 got $n binding lines for 2 ranks: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+            out=$(ONT 1 'timeout -k 5 45 prun --display map --host node1:1,node2:1 -n 2 --map-by node hostname 2>&1')
+            n=$(echo "$out" | grep -c 'JOB MAP')
+            [ "$n" = 1 ] \
+                && ok "...while a tool on the master's own node still gets the map once" \
+                || bad "a tool on node1 got $n job maps, expected 1: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
         fi
+        RUN 'timeout -k 5 30 pterm' >/dev/null 2>&1
+    fi
+    cleanup_swarm
+
+    banner "prted: a tool may not add a rank to an application job"
+    # A tool started by one of a job's own processes inherits the job's PMIx
+    # identity, and PMIx lets it claim an unused rank of that job. Attached
+    # through a non-master daemon, the attach reaches the master as
+    # PRTE_PLM_TOOL_ATTACHED_CMD, which used to add the rank to the job. A
+    # tool's departure retires its rank only in a tool's namespace, so the job
+    # could never complete and prun waited for the life of the DVM. The master
+    # now refuses the attach with PMIX_ERR_EXISTS - asserted exactly, since a
+    # tool that cannot connect at all would also fail to initialize. A PMIx
+    # that takes a tool only on a rank its host registered refuses this one
+    # first, PMIX_ERR_NOT_FOUND, never asking PRRTE - as specific a refusal. The job
+    # runs on node2 so that the tool attaches through node2's daemon rather
+    # than the master's. The second case is the attach that must still work:
+    # a tool taking the rank its job script already has, as a prun started
+    # from a job script does. The job's process is a shell, which holds no
+    # PMIx connection; were the rank connected, PMIx would refuse the tool
+    # itself and connect it under a fresh name, never asking PRRTE. So the
+    # case checks that the tool kept the job's name.
+    if ! RUN "test -x $ROLETOOL"; then
+        skp "roletool not installed -- re-run ./build.sh"
+    elif ! prted_dvm_start 'node1:2,node2:2'; then
+        bad "could not start a DVM for the tool-rank test"
+    else
+        out=$(RUN "timeout -k 5 30 prun --dvm-uri file:$PRTED_URI --host node2:1 -n 1 sh -c 'timeout 20 $ROLETOOL - claim \$PMIX_NAMESPACE 7; true' 2>&1; echo RC=\$?")
+        echo "$out" | grep -qE 'ROLE INIT PMIX_ERR_(EXISTS|NOT_FOUND)' \
+            && ok "a tool naming an unused rank of an application job was refused" \
+            || bad "a tool naming an unused rank of an application job was not refused: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        echo "$out" | grep -q 'RC=0' \
+            && ok "...and the job completed" \
+            || bad "...but the job never completed: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        out=$(RUN "timeout -k 5 30 prun --dvm-uri file:$PRTED_URI --host node2:1 -n 1 sh -c 'echo JOB \$PMIX_NAMESPACE \$PMIX_RANK; timeout 20 $ROLETOOL - claim \$PMIX_NAMESPACE \$PMIX_RANK; true' 2>&1; echo RC=\$?")
+        job=$(echo "$out" | tr -d '\r' | sed -n 's/^JOB //p')
+        name=$(echo "$out" | tr -d '\r' | sed -n 's/^ROLE NAME //p')
+        echo "$out" | grep -q 'ROLE INIT PMIX_SUCCESS' \
+            && ok "a tool taking the rank its job script has still attaches" \
+            || bad "a tool taking the rank its job script has was refused: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        [ -n "$job" ] && [ "$job" = "$name" ] \
+            && ok "...under the job's own name" \
+            || bad "...but not under the job's name ('$job' vs '$name'), so PRRTE was never asked"
+        echo "$out" | grep -q 'RC=0' \
+            && ok "...and that job completed" \
+            || bad "...but that job never completed: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
         RUN 'timeout -k 5 30 pterm' >/dev/null 2>&1
     fi
     cleanup_swarm
@@ -4209,6 +4361,28 @@ test_session() {
             fi
         fi
 
+        banner "session: a fixed-size DVM keeps the nodes a session gives back"
+        # A disposition of "none" returns a session's nodes to the scheduler
+        # when it ends - which is a shrink. This DVM has no scheduler and is
+        # not elastic, so it can do neither: the nodes go back to its
+        # general pool, daemons and all, for the next job to use.
+        out=$(RUN "timeout 60 $SESSCTL instantiate 4290 --hosts node2:2 --inherit none" 2>&1)
+        if ! echo "$out" | grep -q PMIX_SUCCESS; then
+            bad "could not instantiate session 4290: $(echo "$out" | tr '\n' ' ' | tail -c 200)"
+        else
+            out=$(RUN "timeout 60 $SESSCTL terminate 4290" 2>&1)
+            echo "$out" | grep -q PMIX_SUCCESS \
+                || bad "could not terminate session 4290: $(echo "$out" | tr '\n' ' ' | tail -c 200)"
+            sleep 3
+            [ "$(prted_count 2)" = 1 ] \
+                && ok "the node a session gave back kept its daemon" \
+                || bad "the DVM shed the daemon of a node its session gave back"
+            out=$(PRUN '--host node2:2 -n 2 hostname' 2>&1)
+            [ "$(echo "$out" | grep -c '^node2$')" = 2 ] \
+                && ok "...and the node is back in the general pool" \
+                || bad "the node a session gave back is not usable: $(echo "$out" | tr '\n' ' ' | tail -c 200)"
+        fi
+
         banner "session: an unknown session and a conflicting request are refused"
         out=$(RUN "timeout 60 $SESSCTL pause 9999" 2>&1)
         echo "$out" | grep -q PMIX_ERR_NOT_FOUND \
@@ -4234,15 +4408,513 @@ test_session() {
 #     the session, the allocation and the job the new one is connected to
 #   * a process set over procs of root's job
 #   * the scheduler role, which decides every session
-#   * a new session, which takes nodes out of the general pool
+#   * a directive to instantiate or extend a session - the scheduler's
+#     to give - even from the user the session is for
 #
 # and root's own scheduler, once it has gone, must not keep the DVM
 # deferring to it.  A DVM started naming that user - --rtos users= and
 # prte_pmix_scheduler_uids - lets it create a session and be the scheduler.
 ########################################################################
 ROLETOOL=/opt/prte/prte/bin/roletool
+########################################################################
+# ras/pmix: a DVM seeded from a hostfile, allocated by a scheduler
+########################################################################
+# A DVM pointed at a PMIx scheduler (--scheduler, which selects ras/pmix)
+# ordinarily starts on its head node alone: the scheduler hands out nodes by
+# instantiating sessions, and nothing reads a hostfile.  ras_pmix_seed_pool
+# starts it on the hostfile's nodes instead, as the scheduler's to allocate -
+# the arrangement a developer needs to try a scheduler on a handful of
+# machines, and the only way this harness gets a multi-node DVM that a
+# scheduler owns.
+#
+# The scheduler is DynaSched's dsched, which build.sh builds when DSCHED_SRC
+# names a checkout; without it the phase skips.  It runs twice, once with
+# dsched started first (PRRTE attaches to it as it starts) and once with
+# PRRTE started first (dsched attaches to PRRTE), because the two orders reach
+# the inventory by different paths.  Each run then drives the one exchange
+# nothing else here can: a release of PART of a session, passed through
+# PRRTE to the scheduler.  PRRTE shrinks the node out of the DVM and reports
+# it back (PMIX_SESSION_RETURNED), and only then may the scheduler grant it
+# again - here to a request that was waiting for it, which grows the DVM back
+# onto the node.
+SEED_DIR=/tmp/seedpool
+
+# the PMIX_ALLOC_ID / node list an "elastic new" was answered with, from its
+# output file on the head node - empty until it has been answered
+seed_answer() {
+    RUN "sed -n 's/^>>> ALLOC_ID //p' $SEED_DIR/$1.out 2>/dev/null" | tr -d '\r' | head -1
+}
+seed_nodes() {
+    RUN "sed -n 's/.* pmix\.alloc\.nlist = //p' $SEED_DIR/$1.out 2>/dev/null" | tr -d '\r' | head -1
+}
+# wait up to $2 seconds for request $1 to be answered; echo its alloc id
+seed_wait() {
+    local id=""
+    for _ in $(seq 1 "$2"); do
+        id=$(seed_answer "$1")
+        [ -n "$id" ] && break
+        sleep 1
+    done
+    echo "$id"
+}
+
+test_seed_pool() {
+    local order dsenv prteargs uri aid anodes rel wid wnodes c n ok_pool out
+
+    banner "ras/pmix: a seeded DVM is the scheduler's to allocate, and takes a partial return back"
+    if ! RUN 'command -v dsched' >/dev/null 2>&1; then
+        skp "seed pool: DynaSched is not installed -- re-run ./build.sh with DSCHED_SRC=<checkout>"
+        return 0
+    fi
+    if ! pmix_attr PMIX_SESSION_RETURNED; then
+        skp "seed pool: this PMIx has no PMIX_SESSION_RETURNED, so a partial return cannot be reported"
+        return 0
+    fi
+
+    # dsched refuses to run as root unless told twice, like PRRTE
+    dsenv="DSCHED_ALLOW_RUN_AS_ROOT=1 DSCHED_ALLOW_RUN_AS_ROOT_CONFIRM=1"
+    # what a scheduler-owned DVM needs (see DynaSched's "Running DynaSched
+    # with PRRTE"), plus the seed
+    prteargs="--daemonize --system-server --scheduler system --report-uri $PRTED_URI \
+              --hostfile $SEED_DIR/hosts --prtemca pmix_system_controller 1 \
+              --prtemca prte_elastic_mode 1 --prtemca ras_pmix_seed_pool 1"
+
+    for order in dsched-first prrte-first; do
+        cleanup_swarm
+        kill_stray 1 dsched
+        kill_stray 1 elastic
+        RUN "rm -rf $SEED_DIR $PRTED_URI; mkdir -p $SEED_DIR; \
+             printf 'node1 slots=2\nnode2 slots=2\nnode3 slots=2\nnode4 slots=2\n' > $SEED_DIR/hosts" \
+            >/dev/null 2>&1
+
+        if [ "$order" = dsched-first ]; then
+            RUN_BG "$SEED_DIR/ds.out" "env $dsenv dsched -v"
+            sleep 2
+            RUN "timeout -k 5 60 prte $prteargs" >/dev/null 2>&1
+        else
+            RUN "timeout -k 5 60 prte $prteargs" >/dev/null 2>&1
+            sleep 4
+            RUN_BG "$SEED_DIR/ds.out" "env $dsenv dsched -v --controller file:$PRTED_URI"
+        fi
+        ok_pool=0
+        for _ in $(seq 1 20); do
+            RUN "grep -q 'node pool: 4 nodes, 8 slots, from the system controller' $SEED_DIR/ds.out" \
+                >/dev/null 2>&1 && { ok_pool=1; break; }
+            sleep 1
+        done
+        if [ "$ok_pool" = 1 ]; then
+            ok "$order: the scheduler took the four seeded nodes as its pool"
+        else
+            bad "$order: the scheduler did not take the seeded pool: $(RUN "grep -i 'pool\|error' $SEED_DIR/ds.out" 2>&1 | tr '\n' ' ' | tail -c 250)"
+            continue
+        fi
+        c=$(prted_count 2 3 4)
+        [ "$c" = 3 ] && ok "$order: the DVM came up on every seeded node" \
+                     || bad "$order: daemons on $c of node2-4, expected all three"
+        uri=$(RUN "head -1 $PRTED_URI" 2>/dev/null | tr -d '\r\n')
+
+        # H holds one node, A two; that leaves one free, so W - asking for
+        # two - has to wait for the node A gives back
+        RUN_BG "$SEED_DIR/h.out" "env PRTE_DVM_URI='$uri' elastic new 1 --req-id h --no-wait --hold 120"
+        [ -n "$(seed_wait h 20)" ] || { bad "$order: the first grant (H) was not answered"; continue; }
+        RUN_BG "$SEED_DIR/a.out" "env PRTE_DVM_URI='$uri' elastic new 2 --req-id a --no-wait --hold 120"
+        aid=$(seed_wait a 20)
+        anodes=$(seed_nodes a)
+        if [ -z "$aid" ] || [ -z "$anodes" ]; then
+            bad "$order: the second grant (A) was not answered with its id and nodes: $(RUN "cat $SEED_DIR/a.out" 2>&1 | tr '\n' ' ' | tail -c 250)"
+            continue
+        fi
+        ok "$order: the scheduler granted $anodes as $aid"
+        RUN_BG "$SEED_DIR/w.out" "env PRTE_DVM_URI='$uri' elastic new 2 --req-id w --no-wait --hold 60"
+        sleep 3
+        [ -z "$(seed_answer w)" ] && ok "$order: a request for more than is free waits" \
+                                  || bad "$order: W was granted with only one node free"
+
+        # give back one of A's nodes - not the head node, which a release
+        # never shrinks out
+        rel=$(echo "$anodes" | tr ',' '\n' | grep -vx node1 | tail -1)
+        out=$(RUN "timeout 60 env PRTE_DVM_URI='$uri' elastic release-id $aid --nodes $rel --req-id r --no-wait" 2>&1)
+        echo "$out" | grep -q "PHASE 1.*SUCCESS" \
+            && ok "$order: the release of $rel from $aid was accepted" \
+            || bad "$order: the release of $rel was not accepted: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+
+        wid=$(seed_wait w 30)
+        n=$(RUN "grep -c 'gave back 1 of its nodes' $SEED_DIR/ds.out" 2>/dev/null | tr -d '\r')
+        [ "${n:-0}" -ge 1 ] && ok "$order: PRRTE reported $rel returned, and the scheduler freed it" \
+                            || bad "$order: the scheduler never heard $rel was given back"
+        wnodes=$(seed_nodes w)
+        if [ -n "$wid" ] && echo ",$wnodes," | grep -q ",$rel,"; then
+            ok "$order: the waiting request was granted the returned node ($wnodes)"
+        else
+            bad "$order: W was not granted $rel (id '$wid', nodes '$wnodes')"
+        fi
+        # the shrink took the node's daemon away; W's grant brought it back.
+        # A daemon counted there could be the old one on its way out, so a job
+        # is run on the node, in W's allocation, to show the new one joined
+        c=""
+        for _ in $(seq 1 15); do
+            c=$(RUN "timeout 20 prun --dvm-uri file:$PRTED_URI --alloc-id $wid -n 1 --host $rel hostname" \
+                    2>/dev/null | tr -d '\r' | tail -1)
+            [ "$c" = "$rel" ] && break
+            sleep 1
+        done
+        [ "$c" = "$rel" ] && ok "$order: the DVM grew back onto $rel, and a job ran there" \
+                          || bad "$order: no job ran on $rel after it was granted again ('$c')"
+        # A still holds its other node
+        RUN "grep -q 'session .* is complete' $SEED_DIR/ds.out" >/dev/null 2>&1 \
+            && bad "$order: a session was reported complete while all its holders were alive" \
+            || ok "$order: A went on with the rest of its nodes"
+
+        RUN "timeout -k 5 30 pterm --dvm-uri file:$PRTED_URI" >/dev/null 2>&1
+        kill_stray 1 elastic
+        kill_stray 1 dsched
+    done
+    cleanup_swarm
+}
+
+
+# What a scheduler serves besides a new allocation and its return, through
+# PRRTE: growing an allocation (PMIX_ALLOC_EXTEND), which the scheduler
+# applies by PMIX_SESSION_EXTEND and which waits ahead of a new allocation;
+# releasing nodes by name alone; cancelling a waiting request, and being
+# told a granted one must be released instead; and a time limit, which
+# PRRTE enforces and which an extension of time alone lengthens. Needs
+# DynaSched, as test_seed_pool does, and a four-node seeded DVM.
+test_sched_requests() {
+    local dsenv prteargs uri ok_pool aid anodes xid xnodes bid bnodes rel eid enodes
+    local tid xtid out c EL rid sid pid pnodes prel dsuri
+
+    banner "dsched: extend, cancel, release by name, and time limits, through PRRTE"
+    if ! RUN 'command -v dsched' >/dev/null 2>&1; then
+        skp "scheduler requests: DynaSched is not installed -- re-run ./build.sh with DSCHED_SRC=<checkout>"
+        return 0
+    fi
+    if ! pmix_attr PMIX_SESSION_RETURNED; then
+        skp "scheduler requests: this PMIx has no PMIX_SESSION_RETURNED"
+        return 0
+    fi
+    dsenv="DSCHED_ALLOW_RUN_AS_ROOT=1 DSCHED_ALLOW_RUN_AS_ROOT_CONFIRM=1"
+    # not daemonized: its output is kept beside the scheduler's, for a
+    # failure to be read from
+    prteargs="--system-server --scheduler system --report-uri $PRTED_URI \
+              --hostfile $SEED_DIR/hosts --prtemca pmix_system_controller 1 \
+              --prtemca prte_elastic_mode 1 --prtemca ras_pmix_seed_pool 1"
+
+    cleanup_swarm
+    kill_stray 1 dsched
+    kill_stray 1 elastic
+    RUN "rm -rf $SEED_DIR $PRTED_URI; mkdir -p $SEED_DIR; \
+         printf 'node1 slots=2\nnode2 slots=2\nnode3 slots=2\nnode4 slots=2\n' > $SEED_DIR/hosts" \
+        >/dev/null 2>&1
+    RUN_BG "$SEED_DIR/ds.out" "env $dsenv dsched -v --report-uri $SEED_DIR/ds.uri"
+    sleep 2
+    RUN_BG "$SEED_DIR/prte.out" "prte $prteargs"
+    ok_pool=0
+    for _ in $(seq 1 20); do
+        RUN "grep -q 'node pool: 4 nodes' $SEED_DIR/ds.out" >/dev/null 2>&1 && { ok_pool=1; break; }
+        sleep 1
+    done
+    if [ "$ok_pool" != 1 ]; then
+        bad "scheduler requests: the scheduler did not take the seeded pool"
+        cleanup_swarm; kill_stray 1 dsched
+        return 0
+    fi
+    uri=$(RUN "head -1 $PRTED_URI" 2>/dev/null | tr -d '\r\n')
+    EL="env PRTE_DVM_URI='$uri' elastic"
+
+    # A holds one node, and grows by another
+    RUN_BG "$SEED_DIR/a.out" "$EL new 1 --req-id a --no-wait --hold 300"
+    aid=$(seed_wait a 20)
+    anodes=$(seed_nodes a)
+    RUN_BG "$SEED_DIR/ax.out" "$EL extend 1 --alloc-id $aid --req-id ax --no-wait --hold 5"
+    xid=$(seed_wait ax 20)
+    xnodes=$(seed_nodes ax)
+    if [ -n "$aid" ] && [ "$xid" = "$aid" ] && [ -n "$xnodes" ] && \
+       ! echo ",$anodes," | grep -q ",$xnodes,"; then
+        ok "an extension of $aid added $xnodes to it"
+    else
+        bad "the extension was not granted as one of $aid ('$xid', '$xnodes' beside '$anodes'): $(RUN "cat $SEED_DIR/ax.out" 2>&1 | tr '\n' ' ' | tail -c 250)"
+    fi
+    RUN "grep -q 'extended by' $SEED_DIR/ds.out" >/dev/null 2>&1 \
+        && ok "the scheduler had PRRTE extend the session before answering" \
+        || bad "the scheduler never directed the extension"
+    [ -n "$xnodes" ] && [ "$(prted_count "${xnodes#node}")" = 1 ] \
+        && ok "the DVM spans $xnodes" \
+        || bad "no daemon on the node the extension added ($xnodes)"
+
+    # B takes the other two: nothing is free. Then a new request W, and an
+    # extension E of A after it - E is served first
+    RUN_BG "$SEED_DIR/b.out" "$EL new 2 --req-id b --no-wait --hold 300"
+    bid=$(seed_wait b 20)
+    bnodes=$(seed_nodes b)
+    [ -n "$bid" ] || bad "B was not granted the last two nodes: $(RUN "cat $SEED_DIR/b.out" 2>&1 | tr '\n' ' ' | tail -c 250)"
+    RUN_BG "$SEED_DIR/w.out" "$EL new 1 --req-id w --no-wait --hold 60"
+    sleep 2
+    RUN_BG "$SEED_DIR/e.out" "$EL extend 1 --alloc-id $aid --req-id e --no-wait --hold 5"
+    sleep 2
+    [ -z "$(seed_answer w)" ] && [ -z "$(seed_answer e)" ] \
+        && ok "with nothing free, a new request and an extension both wait" \
+        || bad "a request was answered with nothing free"
+
+    # give back one of B's nodes by name alone - no allocation named
+    rel=$(echo "$bnodes" | tr ',' '\n' | grep -vx node1 | tail -1)
+    out=$(RUN "timeout 60 $EL shrink $rel --req-id r --no-wait" 2>&1)
+    echo "$out" | grep -q "PHASE 1.*SUCCESS" \
+        && ok "a release naming only $rel was accepted" \
+        || bad "a release naming only $rel was refused: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    eid=$(seed_wait e 30)
+    enodes=$(seed_nodes e)
+    [ "$eid" = "$aid" ] && [ "$enodes" = "$rel" ] \
+        && ok "the returned $rel went to the extension, which was waiting behind the new request" \
+        || bad "the extension did not get $rel first ('$eid', '$enodes')"
+    [ -z "$(seed_answer w)" ] && ok "the new request still waits" \
+                              || bad "the new request was granted ahead of the extension"
+    # the node was shrunk out and grown back into A at once: a job run there
+    # shows a daemon really joined, which a count of daemons would not
+    c=""
+    for _ in $(seq 1 15); do
+        c=$(RUN "timeout 20 prun --dvm-uri file:$PRTED_URI --alloc-id $aid -n 1 --host $rel hostname" \
+                2>/dev/null | tr -d '\r' | tail -1)
+        [ "$c" = "$rel" ] && break
+        sleep 1
+    done
+    [ "$c" = "$rel" ] && ok "a job ran on $rel in the extended allocation" \
+                      || bad "no job ran on $rel after it was granted again ('$c')"
+
+    # cancel W by its request id; then try to cancel A, granted already
+    out=$(RUN "timeout 60 $EL cancel w" 2>&1)
+    echo "$out" | grep -q "PHASE 1.*SUCCESS" \
+        && ok "the waiting request was cancelled" \
+        || bad "the cancel was refused: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    sleep 1
+    RUN "grep -q 'PHASE 1.*PMIX_ERR_JOB_CANCELED' $SEED_DIR/w.out" >/dev/null 2>&1 \
+        && ok "...and its requester was told so" \
+        || bad "the cancelled request's requester was not told: $(RUN "cat $SEED_DIR/w.out" 2>&1 | tr '\n' ' ' | tail -c 200)"
+    out=$(RUN "timeout 60 $EL cancel a" 2>&1)
+    echo "$out" | grep -q "PHASE 1.*PMIX_ERR_EXISTS" && echo "$out" | grep -q "$aid" \
+        && ok "cancelling a granted request says to release $aid instead" \
+        || bad "cancelling a granted request: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+
+    # time limits: free B's last node, then an allocation of 6 seconds ends
+    # on its own while its holder is still there
+    RUN "timeout 60 $EL release-id $bid --req-id rb --no-wait" >/dev/null 2>&1
+    for _ in $(seq 1 20); do
+        RUN "grep -q '($bid) is complete' $SEED_DIR/ds.out" >/dev/null 2>&1 && break
+        sleep 1
+    done
+    RUN_BG "$SEED_DIR/t.out" "$EL new 1 --req-id t --time 6 --no-wait --hold 60"
+    tid=$(seed_wait t 20)
+    c=0
+    for _ in $(seq 1 25); do
+        RUN "grep -q '($tid) is complete' $SEED_DIR/ds.out" >/dev/null 2>&1 && { c=1; break; }
+        sleep 1
+    done
+    [ -n "$tid" ] && [ "$c" = 1 ] \
+        && ok "an allocation of 6 seconds ended at its limit, and the scheduler was told" \
+        || bad "the 6-second allocation '$tid' did not end at its limit"
+    # ...and an extension of time is added to the limit, not put in its
+    # place: 10 seconds, extended by 4 at once, runs some 14 - so it is
+    # still there 8 seconds after the extension, which a limit of 4 counted
+    # from then would have ended, and gone 10 seconds after that
+    RUN_BG "$SEED_DIR/x.out" "$EL new 1 --req-id x --time 10 --no-wait --hold 60"
+    xtid=$(seed_wait x 20)
+    out=$(RUN "timeout 60 $EL extend - --alloc-id $xtid --time 4 --req-id xt --no-wait" 2>&1)
+    echo "$out" | grep -q "PHASE 1.*SUCCESS" \
+        && ok "an extension of time alone was granted" \
+        || bad "an extension of time alone was refused: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    sleep 8
+    [ -n "$xtid" ] && ! RUN "grep -q '($xtid) is complete' $SEED_DIR/ds.out" >/dev/null 2>&1 \
+        && ok "...and was added to the limit, not put in its place" \
+        || bad "the allocation '$xtid' ended as if its extension replaced its limit"
+    c=0
+    for _ in $(seq 1 15); do
+        RUN "grep -q '($xtid) is complete' $SEED_DIR/ds.out" >/dev/null 2>&1 && { c=1; break; }
+        sleep 1
+    done
+    [ "$c" = 1 ] && ok "...and the allocation ended at its extended limit" \
+                 || bad "the allocation '$xtid' outlived its extended limit"
+
+    # Less time, a limit set outright, and a release made around PRRTE - what
+    # PMIX_SESSION_REDUCE and PMIX_ALLOC_TIME_LIMIT let the scheduler direct
+    if ! pmix_attr PMIX_SESSION_REDUCE; then
+        skp "time given back, limits set, releases around PRRTE: this PMIx has no PMIX_SESSION_REDUCE"
+    else
+        # A's nodes, for what follows
+        RUN "timeout 60 $EL release-id $aid --req-id ra --no-wait" >/dev/null 2>&1
+        for _ in $(seq 1 20); do
+            RUN "grep -q '($aid) is complete' $SEED_DIR/ds.out" >/dev/null 2>&1 && break
+            sleep 1
+        done
+
+        # time given back is taken off the limit: 30 seconds less 25 ends
+        # some 5 seconds in, well inside the 15 it is watched for
+        RUN_BG "$SEED_DIR/r30.out" "$EL new 1 --req-id r30 --time 30 --no-wait --hold 60"
+        rid=$(seed_wait r30 20)
+        out=$(RUN "timeout 60 $EL release-id $rid --time 25 --req-id rt --no-wait" 2>&1)
+        echo "$out" | grep -q "PHASE 1.*SUCCESS" \
+            && ok "time was given back from $rid" \
+            || bad "giving back time was refused: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        c=0
+        for _ in $(seq 1 15); do
+            RUN "grep -q '($rid) is complete' $SEED_DIR/ds.out" >/dev/null 2>&1 && { c=1; break; }
+            sleep 1
+        done
+        [ -n "$rid" ] && [ "$c" = 1 ] \
+            && ok "...and the allocation ended when what was left ran out" \
+            || bad "the allocation '$rid' ran on as if no time had been given back"
+
+        # a limit set outright: 60 seconds, set to 4
+        RUN_BG "$SEED_DIR/s60.out" "$EL new 1 --req-id s60 --time 60 --no-wait --hold 60"
+        sid=$(seed_wait s60 20)
+        out=$(RUN "timeout 60 $EL extend - --alloc-id $sid --time-limit 4 --req-id st --no-wait" 2>&1)
+        echo "$out" | grep -q "PHASE 1.*SUCCESS" \
+            && ok "the limit of $sid was set outright" \
+            || bad "setting a limit was refused: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        c=0
+        for _ in $(seq 1 15); do
+            RUN "grep -q '($sid) is complete' $SEED_DIR/ds.out" >/dev/null 2>&1 && { c=1; break; }
+            sleep 1
+        done
+        [ -n "$sid" ] && [ "$c" = 1 ] \
+            && ok "...and the allocation ended at it" \
+            || bad "the allocation '$sid' ran on past the limit it was set"
+
+        # a release of part of a session, asked of the scheduler directly:
+        # PRRTE never hears of it, so the scheduler has to direct it
+        RUN_BG "$SEED_DIR/p.out" "$EL new 2 --req-id p --no-wait --hold 120"
+        pid=$(seed_wait p 20)
+        pnodes=$(seed_nodes p)
+        prel=$(echo "$pnodes" | tr ',' '\n' | grep -vx node1 | tail -1)
+        dsuri=$(RUN "head -1 $SEED_DIR/ds.uri" 2>/dev/null | tr -d '\r\n')
+        out=$(RUN "timeout 60 env PRTE_DVM_URI='$dsuri' ELASTIC_TOOL_NSPACE=elastic-direct \
+                   elastic release-id $pid --nodes $prel --req-id rp --no-wait" 2>&1)
+        echo "$out" | grep -q "PHASE 1.*SUCCESS" \
+            && ok "the scheduler took a release of $prel made directly to it" \
+            || bad "a release made directly to the scheduler was refused: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        c=0
+        for _ in $(seq 1 20); do
+            RUN "grep -q '($pid) gave back 1 of its nodes' $SEED_DIR/ds.out" >/dev/null 2>&1 && { c=1; break; }
+            sleep 1
+        done
+        [ "$c" = 1 ] && ok "...had PRRTE release it, and was told it came back" \
+                     || bad "the scheduler never heard $prel come back from $pid"
+        [ -n "$prel" ] && [ "$(prted_settle 10 "${prel#node}")" = 0 ] \
+            && ok "...and the DVM shrank off $prel" \
+            || bad "a daemon is still on $prel"
+    fi
+
+    RUN "timeout -k 5 30 pterm --dvm-uri file:$PRTED_URI" >/dev/null 2>&1
+    kill_stray 1 elastic
+    kill_stray 1 dsched
+    cleanup_swarm
+}
+
+# How long an allocation a scheduler grants through PRRTE lasts. One asked
+# for through the DVM stands on its own: it lasts until it is released or
+# its time runs out, and the tool that asked for it may leave as soon as it
+# has its answer - a job run later can still use it. It lasted only as long
+# as that tool, so the allocation was gone, and the scheduler told so,
+# before anything could run in it. A request may still ask for the old
+# lifetime, with PMIX_ALLOC_CHILD_SEP set to false.
+test_sched_lifetime() {
+    local dsenv prteargs uri ok_pool EL out sid fid c
+
+    banner "dsched: an allocation asked for through PRRTE outlives the tool that asked"
+    if ! RUN 'command -v dsched' >/dev/null 2>&1; then
+        skp "allocation lifetime: DynaSched is not installed -- re-run ./build.sh with DSCHED_SRC=<checkout>"
+        return 0
+    fi
+    dsenv="DSCHED_ALLOW_RUN_AS_ROOT=1 DSCHED_ALLOW_RUN_AS_ROOT_CONFIRM=1"
+    prteargs="--system-server --scheduler system --report-uri $PRTED_URI \
+              --hostfile $SEED_DIR/hosts --prtemca pmix_system_controller 1 \
+              --prtemca prte_elastic_mode 1 --prtemca ras_pmix_seed_pool 1"
+
+    cleanup_swarm
+    kill_stray 1 dsched
+    kill_stray 1 elastic
+    RUN "rm -rf $SEED_DIR $PRTED_URI; mkdir -p $SEED_DIR; \
+         printf 'node1 slots=2\nnode2 slots=2\nnode3 slots=2\n' > $SEED_DIR/hosts" \
+        >/dev/null 2>&1
+    RUN_BG "$SEED_DIR/ds.out" "env $dsenv dsched -v --report-uri $SEED_DIR/ds.uri"
+    sleep 2
+    RUN_BG "$SEED_DIR/prte.out" "prte $prteargs"
+    ok_pool=0
+    for _ in $(seq 1 20); do
+        RUN "grep -q 'node pool: 3 nodes' $SEED_DIR/ds.out" >/dev/null 2>&1 && { ok_pool=1; break; }
+        sleep 1
+    done
+    if [ "$ok_pool" != 1 ]; then
+        bad "allocation lifetime: the scheduler did not take the seeded pool"
+        cleanup_swarm; kill_stray 1 dsched
+        return 0
+    fi
+    uri=$(RUN "head -1 $PRTED_URI" 2>/dev/null | tr -d '\r\n')
+    EL="env PRTE_DVM_URI='$uri' elastic"
+
+    # S asks for one node and leaves with its answer
+    out=$(RUN "timeout 60 $EL new 1 --req-id standing --no-wait" 2>&1)
+    sid=$(echo "$out" | sed -n 's/^>>> ALLOC_ID //p' | tr -d '\r' | head -1)
+    [ -n "$sid" ] && ok "an allocation was granted, and the tool that asked for it left" \
+                  || bad "the allocation was not granted: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    sleep 3
+    if [ -n "$sid" ]; then
+        RUN "grep -q '($sid) is complete' $SEED_DIR/ds.out" >/dev/null 2>&1 \
+            && bad "the allocation ended with the tool that asked for it" \
+            || ok "the allocation is still held after its requester has gone"
+        c=$(RUN "timeout 30 prun --dvm-uri file:$PRTED_URI --alloc-id $sid -n 1 hostname" \
+                2>/dev/null | tr -d '\r' | tail -1)
+        echo "$c" | grep -q '^node[0-9]' \
+            && ok "a job run later ran in it ($c)" \
+            || bad "no job could run in the allocation once its requester had gone ('$c')"
+        out=$(RUN "timeout 60 $EL release-id $sid --req-id rs --no-wait" 2>&1)
+        echo "$out" | grep -q "PHASE 1.*SUCCESS" \
+            && ok "another tool of the same user released it by its id" \
+            || bad "the release was refused: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        c=0
+        for _ in $(seq 1 20); do
+            RUN "grep -q '($sid) is complete' $SEED_DIR/ds.out" >/dev/null 2>&1 && { c=1; break; }
+            sleep 1
+        done
+        [ "$c" = 1 ] && ok "...and the scheduler was told it was over" \
+                     || bad "the scheduler never heard that $sid was released"
+    fi
+
+    # F asks to last only as long as itself, and leaves
+    out=$(RUN "timeout 60 $EL new 1 --req-id follow --child-sep false --no-wait" 2>&1)
+    fid=$(echo "$out" | sed -n 's/^>>> ALLOC_ID //p' | tr -d '\r' | head -1)
+    [ -n "$fid" ] && ok "an allocation asked to follow its requester was granted" \
+                  || bad "the following allocation was not granted: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    if [ -n "$fid" ]; then
+        c=0
+        for _ in $(seq 1 20); do
+            RUN "grep -q '($fid) is complete' $SEED_DIR/ds.out" >/dev/null 2>&1 && { c=1; break; }
+            sleep 1
+        done
+        [ "$c" = 1 ] && ok "...and ended when its requester left (PMIX_ALLOC_CHILD_SEP false)" \
+                     || bad "the allocation $fid outlived the requester it asked to follow"
+    fi
+
+    RUN "timeout -k 5 30 pterm --dvm-uri file:$PRTED_URI" >/dev/null 2>&1
+    kill_stray 1 elastic
+    kill_stray 1 dsched
+    cleanup_swarm
+}
+
+# the id a held "roletool alloc" was given, from /tmp/rqalloc.out on the
+# head node - empty if it was not given one within 20 seconds
+rq_alloc_id() {
+    local id=""
+    for _ in $(seq 1 20); do
+        id=$(RUN 'sed -n "s/^ROLE ALLOCATED //p" /tmp/rqalloc.out 2>/dev/null' | tr -d '\r' | head -1)
+        [ -n "$id" ] && break
+        RUN 'grep -q "^ROLE ALLOC " /tmp/rqalloc.out 2>/dev/null' && break
+        sleep 1
+    done
+    echo "$id"
+}
+
 test_requesters() {
-    local out uri pns rq rc
+    local out uri pns rq rq2 rc dns ons n aid
 
     banner "requesters: a tool of another user is judged as that user"
     cleanup_swarm
@@ -4262,6 +4934,7 @@ test_requesters() {
     uri=$(RUN "head -1 $PRTED_URI" 2>/dev/null | tr -d '\r\n')
     # HOME too: root's is not readable by the second user
     rq="setpriv --reuid=65534 --regid=65534 --clear-groups env HOME=/tmp $ROLETOOL '$uri'"
+    rq2="setpriv --reuid=65533 --regid=65533 --clear-groups env HOME=/tmp $ROLETOOL '$uri'"
 
     # the control: without it, every refusal below could just as well be a
     # tool that cannot reach the DVM at all
@@ -4274,8 +4947,23 @@ test_requesters() {
     fi
     ok "a tool of another user can start a job of its own"
 
+    banner "requesters: another user's tool may attach to any daemon"
+    # A tool attaches to the daemon on its own node - a prun in a job
+    # script, the one its environment names - so every daemon of a DVM that
+    # takes other users' tools must take them, not just the master. Its
+    # contact is in its rendezvous file, which only root may read.
+    d2uri=$(ON 2 'f=$(ls -t /tmp/pmix-user.$(id -u)/pmix.*.tool.* 2>/dev/null | head -1); [ -n "$f" ] && head -1 "$f"' 2>/dev/null | tr -d '\r\n')
+    if [ -z "$d2uri" ]; then
+        bad "could not find node2's daemon contact"
+    else
+        out=$(ONT 2 "timeout 60 setpriv --reuid=65534 --regid=65534 --clear-groups env HOME=/tmp $ROLETOOL '$d2uri' spawn" 2>&1)
+        echo "$out" | grep -q "ROLE SPAWN PMIX_SUCCESS" \
+            && ok "a tool of another user attached to a daemon that is not the master" \
+            || bad "a tool of another user could not attach to node2's daemon: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    fi
+
     banner "requesters: another user may not name root's job as a parent"
-    ON 1 'printf "#!/bin/sh\necho NS=\$PMIX_NAMESPACE\nexec sleep 60\n" > /tmp/rqparent.sh && chmod +x /tmp/rqparent.sh'
+    ON 1 'printf "#!/bin/sh\necho NS=\$PMIX_NAMESPACE\nexec sleep 180\n" > /tmp/rqparent.sh && chmod +x /tmp/rqparent.sh'
     PRUN_BG /tmp/rqparent.out '--host node1:1 -n 1 /tmp/rqparent.sh'
     pns=""
     for _ in $(seq 1 20); do
@@ -4299,6 +4987,29 @@ test_requesters() {
             || bad "root's job did not survive the refused spawn"
     fi
 
+    banner "requesters: a job asked for by a tool that leaves at once is still its user's"
+    # A job belongs to the user whose tool asked for it. A tool that sends
+    # its request and goes without waiting races its own departure to the
+    # master; whichever wins, the job must never run as anyone but that
+    # user - it is run as the tool's user, or refused.
+    # the jobs may land on either node, so each keeps its own record
+    for n in 1 2; do
+        ON $n 'rm -f /tmp/rqleave.uids; touch /tmp/rqleave.uids; chmod 666 /tmp/rqleave.uids'
+    done
+    for n in $(seq 0 9); do
+        RUN "timeout 30 $rq spawn-leave $((n * 1000)) /bin/sh -c 'id -u >> /tmp/rqleave.uids'" >/dev/null 2>&1
+    done
+    sleep 5
+    out=$( (ON 1 'cat /tmp/rqleave.uids'; ON 2 'cat /tmp/rqleave.uids') 2>&1 | tr -d '\r' | sort | uniq -c)
+    if echo "$out" | grep -qv ' 65534$'; then
+        bad "a job asked for by a departing tool ran as another user: $(echo "$out" | tr '\n' ' ')"
+    elif echo "$out" | grep -q ' 65534$'; then
+        ok "every job a departing tool asked for ran as its user"
+    else
+        bad "no job a departing tool asked for ran at all"
+    fi
+    for n in 1 2; do ON $n 'rm -f /tmp/rqleave.uids'; done
+
     banner "requesters: another user may not define a process set over root's job"
     if [ -z "$pns" ]; then
         skp "no job of root's to name in a process set"
@@ -4317,6 +5028,98 @@ test_requesters() {
             && ok "root defined a process set over its own job" \
             || bad "root could not define a process set over its own job: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
     fi
+
+    banner "requesters: another user may not join root's tool namespace"
+    # a tool that took a rank of root's namespace would be taken for root's
+    # by everything that asks who a request came from by namespace. A
+    # tool's namespace is the one PRRTE lets a tool add ranks to; an
+    # application's ranks are its processes', which PMIx holds to the
+    # identity each was registered with.
+    EXEC_TOOL_BG 1 "$ROLETOOL '$uri' claim rq-roottool 0 30 > /tmp/rqhold.out 2>&1"
+    for _ in $(seq 1 20); do
+        RUN 'grep -q "ROLE NAME rq-roottool 0" /tmp/rqhold.out 2>/dev/null' && break
+        sleep 1
+    done
+    if ! RUN 'grep -q "ROLE NAME rq-roottool 0" /tmp/rqhold.out 2>/dev/null'; then
+        bad "root's tool did not hold its namespace: $(RUN 'cat /tmp/rqhold.out' 2>&1 | tr '\n' ' ' | tail -c 250)"
+    else
+        out=$(RUN "timeout 60 $rq claim rq-roottool 1" 2>&1 | tr -d '\r')
+        if echo "$out" | grep -q "ROLE NAME rq-roottool 1"; then
+            bad "a tool of another user joined root's tool namespace"
+        else
+            ok "a tool of another user may not take a rank of root's tool namespace"
+        fi
+        # the control: root's own second tool may
+        out=$(RUN "timeout 60 $ROLETOOL '$uri' claim rq-roottool 1" 2>&1 | tr -d '\r')
+        echo "$out" | grep -q "ROLE NAME rq-roottool 1" \
+            && ok "root's own tool may take a rank of root's tool namespace" \
+            || bad "root's tool could not join root's tool namespace: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    fi
+    RUN 'pkill -f "roletool.*claim rq-roottool"; rm -f /tmp/rqhold.out; true'
+
+    banner "requesters: another user's purge leaves root's published data"
+    # PMIx_Unpublish naming no keys is a purge, and it names the process
+    # whose data it is - here, root's publisher - in PMIX_REQUESTOR
+    ON 2 "printf '#!/bin/sh\necho NS=\$PMIX_NAMESPACE\nexec $DS publish prte.test.rq.purge kept session 120\n' > /tmp/rqpub.sh && chmod +x /tmp/rqpub.sh"
+    PRUN_BG /tmp/rqpub.out '--host node2:1 -n 1 /tmp/rqpub.sh'
+    dns=""
+    for _ in $(seq 1 20); do
+        out=$(RUN 'cat /tmp/rqpub.out 2>/dev/null' | tr -d '\r')
+        dns=$(echo "$out" | sed -n 's/^NS=//p' | head -1)
+        [ -n "$dns" ] && echo "$out" | grep -q "PUBLISHED" && break
+        dns=""
+        sleep 1
+    done
+    if [ -z "$dns" ]; then
+        bad "root's publisher did not publish: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    else
+        out=$(RUN "timeout 60 $rq purge '$dns' 0" 2>&1)
+        echo "$out" | grep -q "ROLE PURGE" \
+            || bad "another user's purge did not complete: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        out=$(PRUN "-n 1 $DS lookup prte.test.rq.purge" 2>&1 | tr -d '\r')
+        echo "$out" | grep -q "FOUND prte.test.rq.purge kept" \
+            && ok "another user's purge naming root's job took none of its data" \
+            || bad "root's published data is gone after another user's purge: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        # the control: root's own tool, naming the same process, takes it
+        out=$(RUN "timeout 60 $ROLETOOL '$uri' purge '$dns' 0" 2>&1)
+        echo "$out" | grep -q "ROLE PURGE PMIX_SUCCESS" \
+            || bad "root's purge did not complete: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        out=$(PRUN "-n 1 $DS lookup prte.test.rq.purge" 2>&1 | tr -d '\r')
+        echo "$out" | grep -q "FOUND prte.test.rq.purge" \
+            && bad "root's own purge naming its job left the data: $(echo "$out" | tr '\n' ' ' | tail -c 250)" \
+            || ok "root's own purge naming its job took the data"
+    fi
+    ON 2 'pkill -f rqpub.sh; pkill -f "dataserver publish prte.test.rq.purge"; rm -f /tmp/rqpub.sh; true'
+    RUN 'rm -f /tmp/rqpub.out'
+
+    banner "requesters: another user's event does not reach root's job"
+    # root's job on node2, and the tool raising the event attached to the
+    # master on node1, so the event can reach root's job only by being
+    # carried there
+    PRUN_BG /tmp/rqflt.out "--host node2:1 -n 1 $FLT clean 40"
+    for _ in $(seq 1 20); do
+        RUN 'grep -q "FLT 0 HOST" /tmp/rqflt.out 2>/dev/null' && break
+        sleep 1
+    done
+    if ! RUN 'grep -q "FLT 0 HOST" /tmp/rqflt.out 2>/dev/null'; then
+        bad "root's event-watching job did not start: $(RUN 'cat /tmp/rqflt.out' 2>&1 | tr '\n' ' ' | tail -c 250)"
+    else
+        out=$(RUN "timeout 60 $rq notify '$pns'" 2>&1)
+        echo "$out" | grep -q "ROLE NOTIFY" \
+            || bad "another user's event was not raised: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        sleep 3
+        RUN 'grep -q "EVENT PMIX_ERR_PROC_ABORTED" /tmp/rqflt.out' \
+            && bad "another user's event reached root's job" \
+            || ok "another user's DVM-wide event did not reach root's job"
+        # the control: root's own event does
+        out=$(RUN "timeout 60 $ROLETOOL '$uri' notify '$pns'" 2>&1)
+        sleep 3
+        RUN 'grep -q "EVENT PMIX_ERR_PROC_ABORTED" /tmp/rqflt.out' \
+            && ok "root's own DVM-wide event reached its job" \
+            || bad "root's own event did not reach its job: $(RUN 'cat /tmp/rqflt.out' 2>&1 | tr '\n' ' ' | tail -c 250)"
+    fi
+    ON 2 'pkill -f "faulty clean"; true'
+    RUN 'rm -f /tmp/rqflt.out'
 
     banner "requesters: another user may not be the scheduler"
     out=$(RUN "timeout 60 $rq scheduler" 2>&1)
@@ -4342,6 +5145,99 @@ test_requesters() {
         && ok "node2 is still in the general pool" \
         || bad "node2 is no longer usable: $(echo "$out" | tr '\n' ' ' | tail -c 200)"
 
+    banner "requesters: a session belongs to the user its scheduler names"
+    # PMIX_ALLOC_UID/GID say whom a session is for. Only the scheduler may
+    # say it - from a plain tool, even root's, it is refused
+    out=$(RUN "timeout 60 $ROLETOOL '$uri' instantiate-owned 4274 node2:2 65534 65534" 2>&1)
+    if echo "$out" | grep -q "ROLE SESSION PMIX_SUCCESS"; then
+        bad "a tool that is not the scheduler named a session's owner"
+        RUN "timeout 60 $SESSCTL terminate 4274" >/dev/null 2>&1
+    elif echo "$out" | grep -q "ROLE SESSION PMIX_ERR_NO_PERMISSIONS"; then
+        ok "a tool that is not the scheduler may not name a session's owner"
+    else
+        bad "naming a session's owner failed oddly: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    fi
+    out=$(RUN "timeout 60 $ROLETOOL '$uri' sched-instantiate 4275 node2:2 65534 65534" 2>&1)
+    if ! echo "$out" | grep -q "ROLE SESSION PMIX_SUCCESS"; then
+        bad "the scheduler could not create a session for another user: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    else
+        ok "the scheduler created a session for another user"
+        sleep 2
+        # an extend is the scheduler's directive to the DVM, as instantiate
+        # is - a user asks for more with an allocation request - so with no
+        # scheduler it is for whoever may change the DVM, the owner included
+        out=$(RUN "timeout 60 $rq extend 4275 node1:1" 2>&1)
+        if echo "$out" | grep -q "ROLE EXTEND PMIX_SUCCESS"; then
+            bad "the user a session is for directed an extend adding nodes"
+        elif echo "$out" | grep -q "ROLE EXTEND PMIX_ERR_NO_PERMISSIONS"; then
+            ok "the user a session is for may not direct an extend adding nodes"
+        else
+            bad "adding nodes to a session failed oddly: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        fi
+        out=$(RUN "timeout 60 $rq extend 4275 - 3600" 2>&1)
+        if echo "$out" | grep -q "ROLE EXTEND PMIX_SUCCESS"; then
+            bad "the user a session is for directed an extend adding time"
+        elif echo "$out" | grep -q "ROLE EXTEND PMIX_ERR_NO_PERMISSIONS"; then
+            ok "the user a session is for may not direct an extend adding time"
+        else
+            bad "lengthening a session failed oddly: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        fi
+        # the control: root may
+        out=$(RUN "timeout 60 $ROLETOOL '$uri' extend 4275 - 3600" 2>&1)
+        echo "$out" | grep -q "ROLE EXTEND PMIX_SUCCESS" \
+            && ok "root lengthened a session it made for another user" \
+            || bad "root could not lengthen a session: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        # the scheduler has gone by now, and the DVM must know it: these
+        # are decided here, not passed to a scheduler nobody would answer as
+        out=$(RUN "timeout 60 $rq2 terminate 4275" 2>&1)
+        if echo "$out" | grep -q "ROLE TERMINATE PMIX_SUCCESS"; then
+            bad "a user the session is not for terminated it"
+        elif echo "$out" | grep -q "ROLE TERMINATE PMIX_ERR_NO_PERMISSIONS"; then
+            ok "a user the session is not for may not terminate it"
+        else
+            bad "terminating another user's session failed oddly: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        fi
+        out=$(RUN "timeout 60 $rq terminate 4275" 2>&1)
+        if echo "$out" | grep -q "ROLE TERMINATE PMIX_SUCCESS"; then
+            ok "the user the scheduler named may terminate the session"
+        else
+            bad "the user the scheduler named could not terminate the session: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+            RUN "timeout 60 $SESSCTL terminate 4275" >/dev/null 2>&1
+        fi
+    fi
+
+    banner "requesters: the scheduler must say whom a session is for"
+    out=$(RUN "timeout 60 $ROLETOOL '$uri' sched-instantiate 4276 node2:2" 2>&1)
+    if echo "$out" | grep -q "ROLE SESSION PMIX_SUCCESS"; then
+        bad "the scheduler created a session naming nobody it is for"
+        RUN "timeout 60 $SESSCTL terminate 4276" >/dev/null 2>&1
+    elif echo "$out" | grep -q "ROLE SESSION PMIX_ERR_BAD_PARAM"; then
+        ok "a session the scheduler does not say the owner of is refused"
+    else
+        bad "a session naming no owner failed oddly: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    fi
+
+    banner "requesters: a session's apps run as the user it is for"
+    ON 2 'rm -f /tmp/sessapp.uid; printf "#!/bin/sh\nid -u > /tmp/sessapp.uid\n" > /tmp/sessapp.sh && chmod 755 /tmp/sessapp.sh'
+    out=$(RUN "timeout 60 $ROLETOOL '$uri' sched-instantiate 4277 node2:2 65534 65534 /tmp/sessapp.sh" 2>&1)
+    if ! echo "$out" | grep -q "ROLE SESSION PMIX_SUCCESS"; then
+        bad "the scheduler could not start a session's app for another user: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    else
+        n=""
+        for _ in $(seq 1 20); do
+            n=$(ON 2 'cat /tmp/sessapp.uid 2>/dev/null' | tr -d '\r\n')
+            [ -n "$n" ] && break
+            sleep 1
+        done
+        [ "$n" = 65534 ] \
+            && ok "the session's app ran as the user the scheduler named" \
+            || bad "the session's app ran as uid '${n:-nothing}', not 65534"
+    fi
+    # it ends with its app; make sure, and give node2 back to the pool
+    sleep 2
+    RUN "timeout 60 $SESSCTL terminate 4277" >/dev/null 2>&1
+    ON 2 'rm -f /tmp/sessapp.uid /tmp/sessapp.sh; true'
+
     banner "requesters: a scheduler that has gone is forgotten"
     # root's own scheduler is accepted - and once it leaves, the DVM must
     # stop deferring to it, or no tool could start a job again
@@ -4354,6 +5250,147 @@ test_requesters() {
     echo "$out" | grep -qE '^node[12]$' \
         && ok "tools start jobs again once the scheduler has gone" \
         || bad "a tool could not start a job after the scheduler left: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+
+    banner "requesters: an allocation is for the user who asked for it"
+    # PMIX_ALLOC_UID/GID say whom an allocation is for. A requester naming
+    # none is asking for itself; it may name its own user and a group it is
+    # in, and root may name anyone. The owner is who may release it. The
+    # requester is held while that is tried, since a reservation is released
+    # when its requester ends.
+    EXEC_TOOL_BG 1 "$rq alloc - - 30 > /tmp/rqalloc.out 2>&1"
+    aid=$(rq_alloc_id)
+    if [ -z "$aid" ]; then
+        bad "a user could not ask for an allocation for itself: $(RUN 'cat /tmp/rqalloc.out' 2>&1 | tr '\n' ' ' | tail -c 250)"
+    else
+        ok "a user naming no owner was given an allocation"
+        out=$(RUN "timeout 60 $rq2 alloc-release '$aid'" 2>&1)
+        if echo "$out" | grep -q "ROLE RELEASE PMIX_SUCCESS"; then
+            bad "a user released an allocation made for another"
+        elif echo "$out" | grep -q "ROLE RELEASE PMIX_ERR_NO_PERMISSIONS"; then
+            ok "an allocation naming no owner belongs to its requester"
+        else
+            bad "releasing another user's allocation failed oddly: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        fi
+        # the owner is a user, so another tool of that user may release it
+        out=$(RUN "timeout 60 $rq alloc-release '$aid'" 2>&1)
+        echo "$out" | grep -q "ROLE RELEASE PMIX_SUCCESS" \
+            && ok "the requester's user released the allocation" \
+            || bad "the requester's user could not release the allocation: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    fi
+    RUN 'pkill -f "roletool.*alloc"; rm -f /tmp/rqalloc.out; true'
+    out=$(RUN "timeout 60 $rq alloc 65533 65534" 2>&1)
+    if echo "$out" | grep -q "ROLE ALLOC PMIX_ERR_NO_PERMISSIONS"; then
+        ok "a user may not ask for an allocation for another user"
+    else
+        bad "a user's allocation for another user was not refused: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    fi
+    out=$(RUN "timeout 60 $rq alloc 65534 0" 2>&1)
+    if echo "$out" | grep -q "ROLE ALLOC PMIX_ERR_NO_PERMISSIONS"; then
+        ok "a user may not name a group it is not in"
+    else
+        bad "an allocation for a group the user is not in was not refused: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    fi
+    out=$(RUN "timeout 60 $rq alloc 65534 65534" 2>&1)
+    echo "$out" | grep -q "ROLE ALLOC PMIX_SUCCESS" \
+        && ok "a user may name itself and its own group" \
+        || bad "a user naming itself was refused: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    EXEC_TOOL_BG 1 "$ROLETOOL '$uri' alloc 65533 65533 30 > /tmp/rqalloc.out 2>&1"
+    aid=$(rq_alloc_id)
+    if [ -z "$aid" ]; then
+        bad "root could not ask for an allocation for another user: $(RUN 'cat /tmp/rqalloc.out' 2>&1 | tr '\n' ' ' | tail -c 250)"
+    else
+        out=$(RUN "timeout 60 $rq2 alloc-release '$aid'" 2>&1)
+        echo "$out" | grep -q "ROLE RELEASE PMIX_SUCCESS" \
+            && ok "an allocation root asks for another user belongs to that user" \
+            || bad "the user root asked for could not release the allocation: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    fi
+    RUN 'pkill -f "roletool.*alloc"; rm -f /tmp/rqalloc.out; true'
+
+    banner "requesters: a request id names an allocation only to the job that made it"
+    # wait for a held "roletool alloc-reqid" to have shown its properties
+    rq_reqid_done() {
+        for _ in $(seq 1 20); do
+            RUN 'grep -q "^ROLE ALLOCPROPS \|^ROLE REQID-EXTEND PMIX_ERR\|^ROLE ALLOC PMIX_ERR" /tmp/rqalloc.out 2>/dev/null' && break
+            sleep 1
+        done
+        RUN 'cat /tmp/rqalloc.out 2>/dev/null' | tr -d '\r'
+    }
+    EXEC_TOOL_BG 1 "$rq alloc-reqid swarm-req 1 30 > /tmp/rqalloc.out 2>&1"
+    aid=$(rq_alloc_id)
+    if [ -z "$aid" ]; then
+        bad "a user could not ask for an allocation under a request id: $(RUN 'cat /tmp/rqalloc.out' 2>&1 | tr '\n' ' ' | tail -c 250)"
+    else
+        out=$(rq_reqid_done)
+        echo "$out" | grep -q "ROLE REQID-EXTEND PMIX_SUCCESS" \
+            && ok "the job that made a request extends the allocation by its request id" \
+            || bad "the requester could not extend by its request id: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        echo "$out" | grep -q "ROLE ALLOCPROP pmix.alloc.reqid swarm-req$" \
+            && ok "an allocation's properties give its request id" \
+            || bad "the request id is not among the properties: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        echo "$out" | grep -q "ROLE ALLOCPROP pmix.cmd.line .*roletool.*alloc-reqid" \
+            && ok "...and the command line that requested it" \
+            || bad "the requesting command line is not among the properties: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        echo "$out" | grep -q "ROLE ALLOCPROP pmix.euid 65534$" \
+            && ok "...and its owner" \
+            || bad "the owner is not among the properties: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        out=$(RUN "timeout 60 $rq alloc-extend-reqid swarm-req 600" 2>&1)
+        echo "$out" | grep -q "ROLE REQID-EXTEND PMIX_ERR_NOT_FOUND" \
+            && ok "a later command of the same user cannot name it by request id" \
+            || bad "another command named the allocation by request id: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        out=$(RUN "timeout 60 $rq2 allocprops '$aid'" 2>&1)
+        echo "$out" | grep -q "ROLE ALLOCPROPS PMIX_ERR_NO_PERMISSIONS" \
+            && ok "another user is not told its properties" \
+            || bad "another user's query of the allocation was not refused: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    fi
+    RUN 'pkill -f "roletool.*alloc"; rm -f /tmp/rqalloc.out; true'
+    EXEC_TOOL_BG 1 "$rq alloc-reqid swarm-dup 2 30 > /tmp/rqalloc.out 2>&1"
+    out=$(rq_reqid_done)
+    if [ 2 -ne "$(echo "$out" | grep -c '^ROLE ALLOCATED ')" ]; then
+        bad "a user could not make two requests under one request id: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    else
+        echo "$out" | grep -q "ROLE REQID-EXTEND PMIX_ERR_BAD_PARAM" \
+            && ok "a request id a job used twice names neither allocation" \
+            || bad "a request id used twice was not refused: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    fi
+    RUN 'pkill -f "roletool.*alloc"; rm -f /tmp/rqalloc.out; true'
+
+    banner "requesters: the time an allocation is asked for is applied"
+    # With no scheduler the DVM serves PMIX_ALLOC_TIME itself, on a DVM that
+    # is not elastic too - an extend naming no nodes does not resize it. An
+    # extension's time is added to what the limit has left. The owner may
+    # extend a limit it set; one root has extended is not the owner's to
+    # change. Each limit is checked by whether the allocation is still
+    # listed: 5 seconds, extended by 10 at once, is still there after 8; a
+    # further 2 from root ends it some 17 seconds in, well before the 40 its
+    # holder stays for.
+    EXEC_TOOL_BG 1 "$rq alloc - - 40 5 > /tmp/rqalloc.out 2>&1"
+    aid=$(rq_alloc_id)
+    if [ -z "$aid" ]; then
+        bad "a user could not ask for an allocation with a time limit: $(RUN 'cat /tmp/rqalloc.out' 2>&1 | tr '\n' ' ' | tail -c 250)"
+    else
+        out=$(RUN "timeout 60 $rq alloc-extend '$aid' 10" 2>&1)
+        echo "$out" | grep -q "ROLE ALLOC-EXTEND PMIX_SUCCESS" \
+            && ok "the owner lengthened the limit it set" \
+            || bad "the owner could not lengthen its own limit: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        sleep 8
+        RUN "timeout 60 $ROLETOOL '$uri' allocids" 2>&1 | grep -q "ROLE ALLOCID $aid" \
+            && ok "the allocation outlived the limit it first asked for" \
+            || bad "the allocation ended at its first limit despite the extend"
+        out=$(RUN "timeout 60 $ROLETOOL '$uri' alloc-extend '$aid' 2" 2>&1)
+        echo "$out" | grep -q "ROLE ALLOC-EXTEND PMIX_SUCCESS" \
+            || bad "root could not extend the allocation's limit: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        out=$(RUN "timeout 60 $rq alloc-extend '$aid' 600" 2>&1)
+        if echo "$out" | grep -q "ROLE ALLOC-EXTEND PMIX_ERR_NO_PERMISSIONS"; then
+            ok "the owner may not change a limit root extended"
+        else
+            bad "the owner's change to root's limit was not refused: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        fi
+        sleep 12
+        RUN "timeout 60 $ROLETOOL '$uri' allocids" 2>&1 | grep -q "ROLE ALLOCID $aid" \
+            && bad "the allocation outlived its limit as root extended it" \
+            || ok "the allocation ended at its limit as root extended it"
+    fi
+    RUN 'pkill -f "roletool.*alloc"; rm -f /tmp/rqalloc.out; true'
 
     RUN 'timeout -k 5 30 pterm' >/dev/null 2>&1
     ON 1 'rm -f /tmp/rqparent.sh /tmp/rqparent.out'
@@ -4377,6 +5414,136 @@ test_requesters() {
         out=$(RUN "timeout 60 $SESSCTL terminate 4271" 2>&1)
         echo "$out" | grep -q PMIX_SUCCESS \
             || bad "could not terminate session 4271: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+
+        banner "requesters: no one may name an account to reach a session's host as"
+        # user@host names an account to reach the host as. The DVM reaches
+        # every node as its own user and runs no daemon as another, so the
+        # request is refused from anyone - root included
+        out=$(RUN "timeout 60 $rq instantiate 4278 nobody@node2:2" 2>&1)
+        if echo "$out" | grep -q "ROLE SESSION PMIX_SUCCESS"; then
+            bad "a user named by --rtos users= named an account for a session"
+            RUN "timeout 60 $SESSCTL terminate 4278" >/dev/null 2>&1
+        elif echo "$out" | grep -q "ROLE SESSION PMIX_ERR_BAD_PARAM"; then
+            ok "a user named by --rtos users= may not name an account for a session"
+        else
+            bad "naming an account for a session failed oddly: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        fi
+        out=$(RUN "timeout 60 $ROLETOOL '$uri' instantiate 4278 nobody@node2:2" 2>&1)
+        if echo "$out" | grep -q "ROLE SESSION PMIX_SUCCESS"; then
+            bad "root named an account for a session"
+            RUN "timeout 60 $SESSCTL terminate 4278" >/dev/null 2>&1
+        elif echo "$out" | grep -q "ROLE SESSION PMIX_ERR_BAD_PARAM"; then
+            ok "...nor may root"
+        else
+            bad "root naming an account for a session failed oddly: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        fi
+
+        banner "requesters: allocations are listed to those who may use them"
+        out=$(RUN "timeout 60 $ROLETOOL '$uri' instantiate 4272 node2:2" 2>&1)
+        if ! echo "$out" | grep -q "ROLE SESSION PMIX_SUCCESS"; then
+            bad "root could not create session 4272: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        else
+            out=$(RUN "timeout 60 $ROLETOOL '$uri' allocids" 2>&1 | tr -d '\r')
+            echo "$out" | grep -q 'ROLE ALLOCID .*\.4272$' \
+                && ok "root is shown its own reservation" \
+                || bad "root's reservation is not listed to root: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+            out=$(RUN "timeout 60 $rq allocids" 2>&1 | tr -d '\r')
+            if ! echo "$out" | grep -q "ROLE ALLOCIDS PMIX_SUCCESS"; then
+                bad "another user's allocation query failed: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+            elif echo "$out" | grep -q 'ROLE ALLOCID .*\.4272$'; then
+                bad "another user was shown root's reservation"
+            else
+                ok "another user is not shown root's reservation"
+            fi
+            out=$(RUN "timeout 60 $rq allocprops roletool.4272" 2>&1 | tr -d '\r')
+            echo "$out" | grep -q "ROLE ALLOCPROPS PMIX_ERR_NO_PERMISSIONS" \
+                && ok "...nor told its properties" \
+                || bad "another user's query of root's reservation was not refused: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+            out=$(RUN "timeout 60 $rq allocnodes roletool.4272" 2>&1 | tr -d '\r')
+            echo "$out" | grep -q "ROLE ALLOCNODES PMIX_ERR_NO_PERMISSIONS" \
+                && ok "...nor told its nodes" \
+                || bad "another user was told the nodes of root's reservation: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+            out=$(RUN "timeout 60 $rq allocnodes" 2>&1 | tr -d '\r')
+            if ! echo "$out" | grep -q "ROLE ALLOCNODES PMIX_SUCCESS"; then
+                bad "another user's query of the DVM's nodes failed: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+            elif echo "$out" | grep -q "^ROLE ALLOCNODE node2$"; then
+                bad "another user was told of the node root's reservation holds"
+            elif echo "$out" | grep -q "^ROLE ALLOCNODE "; then
+                ok "...and the DVM's nodes it is told leave that one out"
+            else
+                bad "another user was told of no nodes at all: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+            fi
+            out=$(RUN "timeout 60 $ROLETOOL '$uri' allocnodes roletool.4272" 2>&1 | tr -d '\r')
+            echo "$out" | grep -q "^ROLE ALLOCNODE node2$" \
+                && ok "root is told its reservation's nodes" \
+                || bad "root was not told its own reservation's nodes: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+            RUN "timeout 60 $SESSCTL terminate 4272" >/dev/null 2>&1
+        fi
+
+        banner "requesters: an allocation's id is the scheduler's to give"
+        out=$(RUN "timeout 60 $ROLETOOL '$uri' instantiate-id 4279 node2:2 -" 2>&1)
+        if echo "$out" | grep -q "ROLE SESSION PMIX_ERR_BAD_PARAM"; then
+            ok "an instantiation with no allocation id is refused"
+        else
+            bad "an instantiation with no allocation id was not refused: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+            RUN "timeout 60 $SESSCTL terminate 4279" >/dev/null 2>&1
+        fi
+        out=$(RUN "timeout 60 $ROLETOOL '$uri' instantiate-id 4279 node2:2 swarm-dup-id" 2>&1)
+        if ! echo "$out" | grep -q "ROLE SESSION PMIX_SUCCESS"; then
+            bad "could not instantiate session 4279: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        else
+            out=$(RUN "timeout 60 $ROLETOOL '$uri' instantiate-id 4280 node3:2 swarm-dup-id" 2>&1)
+            if echo "$out" | grep -q "ROLE SESSION PMIX_ERR_EXISTS"; then
+                ok "an instantiation whose allocation id is in use is refused"
+            else
+                bad "a second session was given an allocation id in use: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+                RUN "timeout 60 $SESSCTL terminate 4280" >/dev/null 2>&1
+            fi
+            RUN "timeout 60 $SESSCTL terminate 4279" >/dev/null 2>&1
+        fi
+        out=$(RUN "timeout 60 $ROLETOOL '$uri' alloc-naming swarm-own-id" 2>&1)
+        echo "$out" | grep -q "ROLE ALLOC PMIX_ERR_BAD_PARAM" \
+            && ok "a new allocation request naming its own allocation id is refused" \
+            || bad "a new allocation request named its own allocation id: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+
+        banner "requesters: a session is its requester's, whatever job it names"
+        ON 1 'printf "#!/bin/sh\necho NS=\$PMIX_NAMESPACE\nexec sleep 60\n" > /tmp/rqowner.sh && chmod +x /tmp/rqowner.sh'
+        PRUN_BG /tmp/rqowner.out '--host node1:1 -n 1 /tmp/rqowner.sh'
+        ons=""
+        for _ in $(seq 1 20); do
+            ons=$(RUN 'cat /tmp/rqowner.out 2>/dev/null' | sed -n 's/^NS=//p' | tr -d '\r' | head -1)
+            [ -n "$ons" ] && break
+            sleep 1
+        done
+        if [ -z "$ons" ]; then
+            bad "root's job did not report its namespace"
+        else
+            out=$(RUN "timeout 60 $rq instantiate-for 4273 node2:2 '$ons' 0" 2>&1)
+            if ! echo "$out" | grep -q "ROLE SESSION PMIX_SUCCESS"; then
+                bad "a listed user could not create session 4273: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+            else
+                # the allocation id is the one roletool gave as the
+                # scheduler would, so it says nothing of the requester: the
+                # session is its creator's if its creator is shown it
+                out=$(RUN "timeout 60 $rq allocids" 2>&1 | tr -d '\r')
+                if echo "$out" | grep -q 'ROLE ALLOCID roletool\.4273$'; then
+                    ok "a session naming root's job as requester is its creator's"
+                else
+                    bad "session 4273 is not listed to its creator: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+                fi
+                out=$(RUN "timeout 60 $ROLETOOL '$uri' allocprops roletool.4273" 2>&1 | tr -d '\r')
+                if ! echo "$out" | grep -q "ROLE ALLOCPROP pmix.requestor "; then
+                    bad "session 4273's requester is not given: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+                elif echo "$out" | grep -q "ROLE ALLOCPROP pmix.requestor $ons:"; then
+                    bad "a session another user created was recorded as requested by root's job"
+                else
+                    ok "...and was requested by its creator"
+                fi
+                RUN "timeout 60 $SESSCTL terminate 4273" >/dev/null 2>&1
+            fi
+        fi
+        ON 1 'pkill -f rqowner.sh; rm -f /tmp/rqowner.sh; true'
+        RUN 'rm -f /tmp/rqowner.out'
 
         banner "requesters: a scheduler may run as a user the DVM names"
         out=$(RUN "timeout 60 $rq scheduler" 2>&1)
@@ -4403,6 +5570,323 @@ test_requesters() {
             && ok "a scheduler user nobody has is reported and stops the DVM" \
             || bad "prte failed without naming the unknown user: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
     fi
+    cleanup_swarm
+}
+
+# Who may bring hosts into an elastic DVM (P02's fix). Naming hosts is for
+# whoever may change the DVM - root, its own user, and the users it was
+# started with - on the allocation route and the spawn route alike. An
+# account to reach a host as ("user@host") is refused from anyone: the DVM
+# reaches every node as its own user. See src/mca/ras/AGENTS.md.
+test_grow_authz() {
+    local out uri
+    local u65534 u65533
+
+    banner "grow: an unlisted user may not bring a host into the DVM"
+    cleanup_swarm
+    if ! RUN 'test "$(id -u)" = 0 && command -v setpriv >/dev/null'; then
+        skp "requesting as a second user needs root and setpriv on the head node"
+        return
+    fi
+    if ! prted_dvm_start_mca 'node1:1,node2:1' \
+            '--prtemca prte_elastic_mode 1 --prtemca prte_pmix_no_foreign_tools 0 --rtos users=65533'; then
+        bad "could not start an elastic DVM that accepts other users' tools"
+        return
+    fi
+    uri=$(RUN "head -1 $PRTED_URI" 2>/dev/null | tr -d '\r\n')
+    u65534="setpriv --reuid=65534 --regid=65534 --clear-groups env HOME=/tmp PRTE_DVM_URI='$uri'"
+    u65533="setpriv --reuid=65533 --regid=65533 --clear-groups env HOME=/tmp PRTE_DVM_URI='$uri'"
+
+    out=$(RUN "cd /tmp && timeout 60 $u65534 elastic grow node3:1" 2>&1)
+    echo "$out" | grep -q "PHASE 1.*PMIX_ERR_NO_PERMISSIONS" \
+        && ok "its allocation request naming a host is refused" \
+        || bad "an unlisted user's grow was not refused: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    out=$(RUN "cd /tmp && timeout 60 setpriv --reuid=65534 --regid=65534 --clear-groups env HOME=/tmp prun --dvm-uri '$uri' --add-host node3 -n 1 hostname" 2>&1)
+    if echo "$out" | grep -q "PMIX_ERR_NO_PERMISSIONS" && echo "$out" | grep -q "hosts to add"; then
+        ok "its spawn adding a host is refused, saying why"
+    else
+        bad "an unlisted user's --add-host was not refused: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    fi
+    out=$(RUN "cd /tmp && timeout 60 $u65534 elastic spawnalloc node3:1 -- hostname" 2>&1)
+    # the refusal is the allocation's, so the spawn fails as a refused
+    # allocation does; its message is the one the grow above already
+    # printed, and a repeated message is not printed twice
+    if echo "$out" | grep -q "SPAWN FAILED: PMIX_ERR_JOB_ALLOC_FAILED" &&
+       echo "$out" | grep -q "ALLOCATION REFUSED"; then
+        ok "its spawn carrying an allocation that names a host is refused"
+    else
+        bad "an unlisted user's PMIX_SPAWN_ALLOC was not refused: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    fi
+    [ "$(prted_count 3)" = 1 ] \
+        && bad "a daemon was started on node3 anyway" \
+        || ok "no daemon was started on node3"
+
+    banner "grow: a user the DVM was started with may - but not naming an account"
+    out=$(RUN "cd /tmp && timeout 90 $u65533 elastic grow node3:1" 2>&1)
+    if echo "$out" | grep -q "PMIX_DVM_IS_READY" && [ "$(prted_count 3)" = 1 ]; then
+        ok "a listed user's grow brings node3 in"
+    else
+        bad "a listed user's grow did not complete: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    fi
+    out=$(RUN "cd /tmp && timeout 60 $u65533 elastic grow root@node4:1" 2>&1)
+    echo "$out" | grep -q "PHASE 1.*PMIX_ERR_BAD_PARAM" \
+        && ok "a listed user may not name an account to reach a host as" \
+        || bad "a listed user's user@host was not refused: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    [ "$(prted_count 4)" = 1 ] \
+        && bad "a daemon was started on node4 anyway" \
+        || ok "no daemon was started on node4"
+
+    banner "grow: nor may root name an account to reach a host as"
+    out=$(RUN "timeout 90 env PRTE_DVM_URI='$uri' elastic grow root@node4:1" 2>&1)
+    echo "$out" | grep -q "PHASE 1.*PMIX_ERR_BAD_PARAM" \
+        && ok "root's grow onto root@node4 is refused" \
+        || bad "root's user@host was not refused: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    [ "$(prted_count 4)" = 1 ] \
+        && bad "a daemon was started on node4 for root's user@host" \
+        || ok "...and no daemon was started on node4"
+    out=$(RUN "timeout 90 env PRTE_DVM_URI='$uri' elastic spawnalloc node5:1 -- hostname" 2>&1)
+    if echo "$out" | tr -d '\r' | grep -q '^node5$' && [ "$(prted_count 5)" = 1 ]; then
+        ok "root's spawn carrying an allocation of node5 runs there"
+    else
+        bad "root's PMIX_SPAWN_ALLOC of node5 did not run: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    fi
+    banner "grow: a hostfile to add is read as its user, and judged like hosts"
+    ON 1 'mkdir -p /tmp/grow-files && chmod 755 /tmp/grow-files'
+    ON 1 'printf "node6\n" > /tmp/grow-files/u65534 && chown 65534:65534 /tmp/grow-files/u65534 && chmod 600 /tmp/grow-files/u65534'
+    out=$(RUN "cd /tmp && timeout 60 setpriv --reuid=65534 --regid=65534 --clear-groups env HOME=/tmp prun --dvm-uri '$uri' --add-hostfile /tmp/grow-files/u65534 -n 1 hostname" 2>&1)
+    if echo "$out" | grep -q "PMIX_ERR_NO_PERMISSIONS" && echo "$out" | grep -q "a hostfile to add"; then
+        ok "an unlisted user's spawn adding a hostfile is refused, saying why"
+    else
+        bad "an unlisted user's --add-hostfile was not refused: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    fi
+    ON 1 'printf "node6\n" > /tmp/grow-files/u65533 && chown 65533:65533 /tmp/grow-files/u65533 && chmod 600 /tmp/grow-files/u65533'
+    out=$(RUN "cd /tmp && timeout 90 setpriv --reuid=65533 --regid=65533 --clear-groups env HOME=/tmp prun --dvm-uri '$uri' --add-hostfile /tmp/grow-files/u65533 -n 1 hostname" 2>&1)
+    [ "$(prted_count 6)" = 1 ] \
+        && ok "a listed user's own hostfile to add brings node6 in" \
+        || bad "a listed user's --add-hostfile did not bring node6 in: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    ON 1 'printf "root@node7\n" > /tmp/grow-files/u65533 && chown 65533:65533 /tmp/grow-files/u65533 && chmod 600 /tmp/grow-files/u65533'
+    out=$(RUN "cd /tmp && timeout 60 setpriv --reuid=65533 --regid=65533 --clear-groups env HOME=/tmp prun --dvm-uri '$uri' --add-hostfile /tmp/grow-files/u65533 -n 1 hostname" 2>&1)
+    if echo "$out" | grep -q "names an account" && [ "$(prted_count 7)" != 1 ]; then
+        ok "an account to reach a host as, named in the file, is refused"
+    else
+        bad "a listed user's file naming root@node7 was not refused: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    fi
+    ON 1 'rm -rf /tmp/grow-files'
+
+    banner "grow: an unlisted user may not take nodes out of the DVM"
+    out=$(RUN "cd /tmp && timeout 60 $u65534 elastic shrink node3" 2>&1)
+    echo "$out" | grep -q "PHASE 1.*PMIX_ERR_NO_PERMISSIONS" \
+        && ok "its release naming a node of the general pool is refused" \
+        || bad "an unlisted user's shrink was not refused: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    out=$(RUN "cd /tmp && timeout 60 $u65534 elastic release 1" 2>&1)
+    echo "$out" | grep -q "PHASE 1.*PMIX_ERR_NO_PERMISSIONS" \
+        && ok "its release of a number of nodes is refused" \
+        || bad "an unlisted user's release by count was not refused: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    [ "$(prted_count 3)" = 1 ] \
+        && ok "node3's daemon is still there" \
+        || bad "node3's daemon was taken out anyway"
+    out=$(RUN "cd /tmp && timeout 90 $u65533 elastic shrink node3" 2>&1)
+    sleep 3
+    if echo "$out" | grep -q "PMIX_DVM_IS_READY" && [ "$(prted_count 3)" = 0 ]; then
+        ok "a listed user's release takes node3 out"
+    else
+        bad "a listed user's shrink did not complete: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    fi
+
+    RUN 'timeout -k 5 30 pterm' >/dev/null 2>&1
+    cleanup_swarm
+}
+
+# A job's processes run as the user the job belongs to. On a root DVM that
+# takes other users' tools, a job of a different user runs as that user on every
+# node - as its processes see themselves, as their PMIx server judges them,
+# and in the session directories they are given. A DVM that cannot become
+# the user (not root) refuses the job, and no DVM acts for another user on a
+# file or host it names. See src/mca/odls/AGENTS.md, "Who the child runs as".
+test_run_as() {
+    local out uri n rq jd ownuri
+    local probe=/tmp/runas-probe.sh
+
+    banner "run-as: a job of a different user runs as that user, on every node"
+    cleanup_swarm
+    if ! RUN 'test "$(id -u)" = 0 && command -v setpriv >/dev/null'; then
+        skp "running a job as a second user needs root and setpriv on the head node"
+        return
+    fi
+    if ! prted_dvm_start_mca 'node1:2,node2:2' '--prtemca prte_pmix_no_foreign_tools 0'; then
+        bad "could not start a DVM that accepts other users' tools"
+        return
+    fi
+    uri=$(RUN "head -1 $PRTED_URI" 2>/dev/null | tr -d '\r\n')
+    # HOME too: root's is not readable by the second user
+    rq="setpriv --reuid=65534 --regid=65534 --clear-groups env HOME=/tmp prun --dvm-uri '$uri'"
+
+    out=$(RUN "cd /tmp && timeout 60 $rq -n 4 --map-by node sh -c 'echo RUNAS \$(hostname) \$(id -u) \$(id -g) \$(id -G)'" 2>&1)
+    n=$(echo "$out" | grep -c '^RUNAS node[12] 65534 65534 65534$')
+    [ "$n" = 4 ] \
+        && ok "all 4 processes, on both nodes, run as user 65534 with its group alone" \
+        || bad "a job of a different user did not run as that user (matched $n of 4): $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+
+    banner "run-as: such a process is a client its PMIx server accepts"
+    # PMIx_Init, then gets of every peer's placement - across the two nodes
+    out=$(RUN "cd /tmp && timeout 60 $rq -n 4 --map-by node /opt/prte/prte/bin/peerinfo" 2>&1)
+    n=$(echo "$out" | grep -c '^PEERINFO-DONE')
+    [ "$n" = 4 ] \
+        && ok "all 4 initialized and read their peers" \
+        || bad "another user's processes could not use their PMIx server ($n of 4): $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+
+    banner "run-as: its session directories are its own, and no one else's"
+    # the probe waits while root looks at the job's directories on node2
+    ON 2 "printf '#!/bin/sh\\nsleep 8\\n' > $probe && chmod 755 $probe"
+    RUN "cd /tmp && ($rq -n 1 --host node2 $probe > /dev/null 2>&1 &)"
+    jd=""
+    for _ in $(seq 1 10); do
+        jd=$(ON 2 'find /tmp -mindepth 2 -maxdepth 2 -path "/tmp/prted.*" -type d -user 65534 2>/dev/null | head -1' | tr -d '\r')
+        [ -n "$jd" ] && break
+        sleep 1
+    done
+    if [ -z "$jd" ]; then
+        bad "found no session directory of the job's user on node2"
+    else
+        out=$(ON 2 "stat -c '%a %u' '$jd'" | tr -d '\r')
+        [ "$out" = "700 65534" ] \
+            && ok "the job's directory is the user's own, mode 700" \
+            || bad "the job's directory is $out, not 700 65534"
+        ON 2 "setpriv --reuid=65534 --regid=65534 --clear-groups touch '$jd/runas-probe'" \
+            && ok "the job's user can write in it" \
+            || bad "the job's user cannot write in its own directory"
+        ON 2 "setpriv --reuid=65533 --regid=65533 --clear-groups ls '$jd' >/dev/null 2>&1" \
+            && bad "another user can list the job's directory" \
+            || ok "another user cannot list it"
+    fi
+    sleep 8
+    n=$(ON 2 'find /tmp -mindepth 2 -maxdepth 3 -path "/tmp/prted.*" -user 65534 2>/dev/null | wc -l' | tr -d ' \r')
+    [ "$n" = 0 ] \
+        && ok "the job's directories are removed when it ends" \
+        || bad "$n of the job's directories were left behind"
+
+    banner "run-as: its executable is found, and its directory checked, as that user"
+    # The daemon used to resolve a naked program name, and enter the working
+    # directory, as itself - root - before the process became the user. A
+    # PATH whose first directory only root can enter then named a copy there
+    # the user cannot run, and the job failed; searched as the user, the
+    # copy in the next directory is the one found. And a working directory
+    # only root can enter passed the daemon's check.
+    ON 2 'mkdir -p /root/runas-bin && chmod 700 /root/runas-bin && printf "#!/bin/sh\necho RUNAS-PATH root-copy\n" > /root/runas-bin/runas-which && chmod 755 /root/runas-bin/runas-which'
+    ON 2 'mkdir -p /tmp/runas-bin && printf "#!/bin/sh\necho RUNAS-PATH user-copy\n" > /tmp/runas-bin/runas-which && chmod 755 /tmp/runas-bin/runas-which'
+    out=$(RUN "cd /tmp && timeout 60 $rq -n 1 --host node2 -x PATH=/root/runas-bin:/tmp/runas-bin:/usr/bin:/bin runas-which" 2>&1)
+    echo "$out" | grep -q '^RUNAS-PATH user-copy' \
+        && ok "a program on PATH is the one the user can run" \
+        || bad "the user's job did not run the copy it can reach: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    out=$(RUN "cd /tmp && timeout 60 $rq -n 1 --host node2 --wdir /root/runas-bin hostname" 2>&1)
+    if echo "$out" | tr -d '\r' | grep -q '^node2$'; then
+        bad "the user's job ran in a directory only root can enter"
+    elif echo "$out" | grep -qi "working directory\|wdir"; then
+        ok "a working directory only root can enter is refused for the user"
+    else
+        bad "a root-only working directory was not refused as one: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    fi
+    ON 2 'rm -rf /root/runas-bin /tmp/runas-bin; true'
+
+    banner "run-as: root's own job still runs as root"
+    out=$(RUN "cd /tmp && timeout 60 prun --dvm-uri '$uri' -n 2 --map-by node sh -c 'echo RUNAS \$(id -u)'" 2>&1)
+    n=$(echo "$out" | grep -c '^RUNAS 0$')
+    [ "$n" = 2 ] && ok "root's job runs as root" \
+                 || bad "root's job did not run as root: $(echo "$out" | tr '\n' ' ' | tail -c 200)"
+
+    # The files a job names for the master to read or write - a hostfile, a
+    # rankfile, the proctable - are opened as the job's owner: what that user
+    # may read is read for it, and nothing else is
+    banner "run-as: another user's own hostfile is read as that user"
+    ON 1 'mkdir -p /tmp/runas-files && chown 65534:65534 /tmp/runas-files && chmod 755 /tmp/runas-files'
+    ON 1 'printf "node1 slots=2\nnode2 slots=2\n" > /tmp/runas-files/hosts && chown 65534:65534 /tmp/runas-files/hosts && chmod 600 /tmp/runas-files/hosts'
+    out=$(RUN "cd /tmp && timeout 60 $rq --hostfile /tmp/runas-files/hosts -n 2 --map-by node hostname" 2>&1)
+    [ "$(echo "$out" | grep -c '^node[12]$')" = 2 ] \
+        && ok "a hostfile only its user can read is used for that user's job" \
+        || bad "another user's own hostfile was not used: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+
+    banner "run-as: a hostfile the job's user may not read is not read for it"
+    ON 1 'printf "node1 slots=2\nnode2 slots=2\n" > /tmp/runas-hosts && chmod 600 /tmp/runas-hosts'
+    out=$(RUN "cd /tmp && timeout 60 $rq --hostfile /tmp/runas-hosts -n 2 hostname" 2>&1)
+    if echo "$out" | grep -q "unable to open the hostfile" &&
+       [ "$(echo "$out" | grep -c '^node[12]$')" = 0 ]; then
+        ok "root's private hostfile is not opened for a job of a different user"
+    else
+        bad "root's private hostfile was read for another user: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    fi
+    out=$(RUN "cd /tmp && timeout 60 prun --dvm-uri '$uri' --hostfile /tmp/runas-hosts -n 2 hostname" 2>&1)
+    [ "$(echo "$out" | grep -c '^node')" = 2 ] \
+        && ok "root's hostfile is used for root's job as before" \
+        || bad "root's hostfile was not used: $(echo "$out" | tr '\n' ' ' | tail -c 200)"
+
+    banner "run-as: another user's rankfile is read as that user"
+    ON 1 'printf "rank 1=node1 slot=0\nrank 0=node2 slot=0\n" > /tmp/runas-files/ranks && chown 65534:65534 /tmp/runas-files/ranks && chmod 600 /tmp/runas-files/ranks'
+    out=$(RUN "cd /tmp && timeout 60 $rq --map-by rankfile:FILE=/tmp/runas-files/ranks -n 2 sh -c 'echo RANKAT \$PMIX_RANK \$(hostname)'" 2>&1)
+    if echo "$out" | grep -q '^RANKAT 0 node2$' && echo "$out" | grep -q '^RANKAT 1 node1$'; then
+        ok "each rank ran where the user's own rankfile put it"
+    else
+        bad "another user's rankfile was not used: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    fi
+
+    banner "run-as: another user's proctable is written as that user"
+    ON 1 'rm -f /tmp/runas-files/ptable /root/runas-ptable'
+    out=$(RUN "cd /tmp && timeout 60 $rq --rtos output-proctable=/tmp/runas-files/ptable -n 2 hostname" 2>&1)
+    n=$(ON 1 "stat -c '%u' /tmp/runas-files/ptable 2>/dev/null" | tr -d '\r')
+    if [ "$n" = 65534 ] && ON 1 'grep -q "rank, host, exe, pid" /tmp/runas-files/ptable'; then
+        ok "the proctable is the job's user's file"
+    else
+        bad "the proctable was not written as the job's user (owner '$n'): $(echo "$out" | tr '\n' ' ' | tail -c 200)"
+    fi
+    out=$(RUN "cd /tmp && timeout 60 $rq --rtos output-proctable=/root/runas-ptable -n 2 hostname" 2>&1)
+    if ON 1 'test -e /root/runas-ptable'; then
+        bad "a proctable was written where the job's user may not write"
+    elif [ "$(echo "$out" | grep -c '^node')" != 2 ]; then
+        bad "the job did not run, so the proctable case says nothing: $(echo "$out" | tr '\n' ' ' | tail -c 200)"
+    else
+        ok "a proctable is not written where the job's user may not write, and the job still runs"
+    fi
+
+    banner "run-as: another user may still not have files preloaded"
+    ON 1 'printf "x\n" > /tmp/runas-files/payload && chown 65534:65534 /tmp/runas-files/payload'
+    out=$(RUN "cd /tmp && timeout 60 $rq --preload-files /tmp/runas-files/payload -n 1 hostname" 2>&1)
+    if echo "$out" | grep -q "Asked for: *files to preload" &&
+       echo "$out" | grep -q "PMIX_ERR_NO_PERMISSIONS"; then
+        ok "another user's preload is refused, saying why"
+    else
+        bad "another user's preload was not refused: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    fi
+    ON 1 'rm -rf /tmp/runas-files /tmp/runas-hosts'
+    RUN 'timeout -k 5 30 pterm' >/dev/null 2>&1
+    cleanup_swarm
+
+    banner "run-as: a DVM not running as root refuses a job of a different user"
+    ON 1 'mkdir -p /tmp/runas-dvm && chown 65533:65533 /tmp/runas-dvm'
+    ownuri=/tmp/runas-dvm/dvm.uri
+    EXEC_SH_BG 1 "cd /tmp/runas-dvm && setpriv --reuid=65533 --regid=65533 --clear-groups env HOME=/tmp/runas-dvm TMPDIR=/tmp/runas-dvm timeout -k 5 120 prte --report-uri $ownuri --prtemca prte_pmix_no_foreign_tools 0 --host node1:2 > /tmp/runas-dvm/prte.out 2>&1"
+    uri=""
+    for _ in $(seq 1 15); do
+        uri=$(ON 1 "head -1 $ownuri 2>/dev/null" | tr -d '\r\n')
+        [ -n "$uri" ] && break
+        sleep 1
+    done
+    if [ -z "$uri" ]; then
+        bad "a DVM of user 65533 did not start"
+    else
+        out=$(RUN "cd /tmp/runas-dvm && timeout 60 setpriv --reuid=65533 --regid=65533 --clear-groups env HOME=/tmp/runas-dvm prun --dvm-uri '$uri' -n 1 sh -c 'echo RUNAS \$(id -u)'" 2>&1)
+        echo "$out" | grep -q '^RUNAS 65533$' \
+            && ok "the DVM's own user's job runs" \
+            || bad "the DVM's own user's job did not run: $(echo "$out" | tr '\n' ' ' | tail -c 200)"
+        # a tool trusts another user's server only when told to
+        out=$(RUN "cd /tmp && timeout 60 setpriv --reuid=65534 --regid=65534 --clear-groups env HOME=/tmp PMIX_MCA_ptl_base_server_access=users=65533 prun --dvm-uri '$uri' -n 1 sh -c 'echo RUNAS \$(id -u)'" 2>&1)
+        if echo "$out" | grep -q '^RUNAS'; then
+            bad "a DVM of user 65533 ran a job of a different user"
+        elif echo "$out" | grep -q "cannot run" && echo "$out" | grep -q "PMIX_ERR_NO_PERMISSIONS"; then
+            ok "a job of a different user is refused, saying why"
+        else
+            bad "a job of a different user failed oddly: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        fi
+    fi
+    ON 1 'pkill -u 65533 -x prte; sleep 1; true'
     cleanup_swarm
 }
 
@@ -4612,7 +6096,7 @@ test_tools() {
         RUN "timeout -k 5 60 prun --dvm-uri file:$PRTED_URI --host node2:1 -np 1 hostname" >/dev/null 2>&1
         t1=$(date +%s)
         [ $((t1 - t0)) -lt 25 ] \
-            && ok "a prun is not held up by another user's job on the same DVM ($((t1 - t0))s)" \
+            && ok "a prun is not held up by a job of a different user on the same DVM ($((t1 - t0))s)" \
             || bad "prun waited on a job outside its own spawn tree ($((t1 - t0))s)"
         RUN "timeout -k 5 30 pterm --dvm-uri file:$PRTED_URI" >/dev/null 2>&1
         sleep 3
@@ -4620,6 +6104,68 @@ test_tools() {
         bad "could not start a persistent DVM for the prun spawn-tree case"
     fi
     for n in 1 2 3; do ON $n 'rm -rf /tmp/dyn' >/dev/null 2>&1; done
+    cleanup_swarm
+
+    banner "tools: a prun in a job script launches a step, not a child of its job"
+    # A prun started by one of a job's processes takes that process's identity
+    # from its environment - which is how it stays inside the job's
+    # allocation.  Its spawn therefore reached the DVM as one by that
+    # process, and the step was made a child of the job running the script:
+    #  - the step joined the script's spawn tree, so prun waited for the
+    #    script to end, and the script waited for prun (issue #2862);
+    #  - the spawn connected the step to the script, so a step that failed
+    #    took the whole script down by fate sharing.
+    # The job script runs on node2, so the inner prun attaches to node2's
+    # daemon and its request reaches the master by relay; the step runs on
+    # node3.  The inner timeout is what a regression reports, as 124.
+    #
+    # The harness lets ITS commands run as root through their environment,
+    # which a job's environment does not carry on to a prun inside it - so
+    # the inner one is given the same two variables itself.
+    INNERPRUN="env PRTE_ALLOW_RUN_AS_ROOT=1 PRTE_ALLOW_RUN_AS_ROOT_CONFIRM=1 $BINDIR/prun"
+    if prted_dvm_start 'node1:2,node2:2,node3:2'; then
+        out=$(RUN "timeout -k 5 90 prun --dvm-uri file:$PRTED_URI --host node2:1 -n 1 sh -c 'timeout -k 5 30 $INNERPRUN --host node3:1 -n 1 echo STEP-OUTPUT; echo INNER RC=\$?' 2>&1; echo OUTER RC=\$?")
+        echo "$out" | grep -q 'INNER RC=0' \
+            && ok "a prun in a job script returns once its step has ended" \
+            || bad "a prun in a job script did not return (issue #2862): $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        echo "$out" | grep -q 'STEP-OUTPUT' \
+            && ok "...having forwarded the step's output" \
+            || bad "...but the step's output never arrived: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        echo "$out" | grep -q 'OUTER RC=0' \
+            && ok "...and the job script completed" \
+            || bad "...but the job script did not complete: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+
+        out=$(RUN "timeout -k 5 90 prun --dvm-uri file:$PRTED_URI --host node2:1 -n 1 sh -c 'timeout -k 5 30 $INNERPRUN --host node3:1 -n 1 false; echo INNER RC=\$?; echo SCRIPT CONTINUED' 2>&1; echo OUTER RC=\$?")
+        echo "$out" | grep -q 'INNER RC=1' \
+            && ok "a failing step's status comes back to the job script" \
+            || bad "a failing step's status did not come back: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        echo "$out" | grep -q 'SCRIPT CONTINUED' && echo "$out" | grep -q 'OUTER RC=0' \
+            && ok "...and the script carries on: the step was never connected to it" \
+            || bad "a failing step took its job script down: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        RUN "timeout -k 5 30 pterm --dvm-uri file:$PRTED_URI" >/dev/null 2>&1
+        sleep 3
+    else
+        bad "could not start a persistent DVM for the job-script step case"
+    fi
+
+    # ...and the same from a job script under prterun, whose DVM is its own.
+    # prterun writes the output of the jobs in it to the terminal, and the
+    # prun that started a step writes the step's too - so the step's output
+    # was printed twice.  And the step's status is the prun's to return to
+    # the script: prterun returns the script's, not the first failure of
+    # every job it ran.
+    out=$(RUN "timeout -k 5 90 prterun --host node2:1,node3:1 -n 1 sh -c 'timeout -k 5 30 $INNERPRUN --host node3:1 -n 1 echo STEP-OUTPUT; echo INNER RC=\$?' 2>&1; echo OUTER RC=\$?")
+    echo "$out" | grep -q 'INNER RC=0' && echo "$out" | grep -q 'OUTER RC=0' \
+        && ok "a prun in a prterun job script returns, and so does prterun" \
+        || bad "a prun in a prterun job script hung: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    n=$(echo "$out" | grep -c 'STEP-OUTPUT')
+    [ "$n" = 1 ] \
+        && ok "...and the step's output is printed once" \
+        || bad "the step's output was printed $n times: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    out=$(RUN "timeout -k 5 90 prterun --host node2:1,node3:1 -n 1 sh -c 'timeout -k 5 30 $INNERPRUN --host node3:1 -n 1 false; echo INNER RC=\$?; exit 0' 2>&1; echo OUTER RC=\$?")
+    echo "$out" | grep -q 'INNER RC=1' && echo "$out" | grep -q 'OUTER RC=0' \
+        && ok "a failed step is the job script's to handle: prterun returns the script's status" \
+        || bad "prterun did not return its job script's status: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
     cleanup_swarm
 }
 
@@ -4796,80 +6342,65 @@ test_util() {
                  || bad "a valid system limit broke the launch: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
     cleanup_swarm
 
-    banner "util: a session directory owned by another user is not used"
-    # The top session directory is <tmpdir>/prtrn.<pid> for prterun, and one
-    # already there used to be adopted whoever owned it.  It must be ours to
-    # be used; when it is not, prterun makes one of its own beside it
-    # (prtrn.<pid>.XXXXXX) and runs as usual.  exec keeps the pid, so the
-    # shell can make the directory prterun will look for before prterun
-    # exists.
+    banner "util: a session directory is always one of the tool's own"
+    # The top session directory is <tmpdir>/<prefix>.XXXXXX, made by
+    # mkdtemp(), with an empty node.<nodename> file in it - so a directory
+    # already in the tmpdir, under any name, is never taken over. Plant one
+    # owned by another user under the name the pid used to give (exec keeps
+    # the pid, so the shell knows it before prterun exists): prterun must run,
+    # and leave it alone and empty.
     cleanup_swarm
     if bounded 90 RUN 'd=/tmp/prtrn.$$; mkdir $d && chmod 777 $d && chown 65534 $d &&
                        exec prterun -n 1 hostname' && grep -q '^node1$' "$BOUT"; then
-        ok "prterun ran with its session directory name held by another user"
+        ok "prterun ran beside another user's directory"
     else
-        bad "prterun did not run past another user's session directory: $(tr '\n' ' ' <"$BOUT" | tail -c 250)"
+        bad "prterun did not run beside another user's directory: $(tr '\n' ' ' <"$BOUT" | tail -c 250)"
     fi
     rm -f "$BOUT"
     RUN 'find /tmp -maxdepth 1 -name "prtrn.*" -uid 65534 | grep -q .' \
         && ok "the other user's directory is still theirs" \
-        || bad "the other user's session directory was removed or taken over"
+        || bad "the other user's directory was removed or taken over"
     RUN 'find /tmp -maxdepth 1 -name "prtrn.*" -uid 65534 -exec sh -c "ls -A {} | grep -q ." \; -print' \
         | grep -q . \
-        && bad "something was written into the other user's session directory" \
-        || ok "nothing was written into the other user's session directory"
+        && bad "something was written into the other user's directory" \
+        || ok "nothing was written into the other user's directory"
+    RUN 'find /tmp -maxdepth 1 -name "prtrn.*" ! -uid 65534 | grep -q .' \
+        && bad "prterun left its session directory behind" \
+        || ok "prterun removed the session directory it made"
     cleanup_swarm
-    # ...while one of our own, left over from an earlier run, is still used
-    if bounded 90 RUN 'mkdir /tmp/prtrn.$$ && exec prterun -n 1 hostname' &&
-       grep -q '^node1$' "$BOUT"; then
-        ok "prterun used a pre-existing session directory of its own"
+    # ...and while it runs, its directory names the node it belongs to
+    if bounded 90 RUN 'prterun -n 1 sh -c "ls /tmp/prtrn.*/node.\$(hostname)"' &&
+       grep -q "/node\.node1$" "$BOUT"; then
+        ok "prterun's session directory holds the node's marker"
     else
-        bad "prterun refused its own pre-existing session directory: $(tr '\n' ' ' <"$BOUT" | tail -c 250)"
+        bad "prterun's session directory has no node marker: $(tr '\n' ' ' <"$BOUT" | tail -c 250)"
     fi
     rm -f "$BOUT"
     cleanup_swarm
 
-    banner "util: prun does not use a session directory owned by another user"
-    # prun hands PMIx <tmpdir>/prun.session.<node>.<euid>.<pid> as its server
-    # tmpdir, and PMIx trusts a directory it is given - so prun has to create
-    # it, and use one already there only if it is ours, before handing it
-    # over; otherwise it makes one of its own beside it. A DVM on node1 alone
-    # is enough: the directory is prun's own.
+    banner "util: prun's session directory is always its own"
+    # prun hands PMIx <tmpdir>/prun.XXXXXX as its server tmpdir, made the same
+    # way. A DVM on node1 alone is enough: the directory is prun's own.
     cleanup_swarm
     RUN 'nohup prte --daemonize --report-uri /tmp/sessdir-dvm.uri >/tmp/prte.out 2>&1 & sleep 5' >/dev/null
     if ! RUN 'pgrep -x prte >/dev/null'; then
         bad "could not start a DVM for the prun session-directory test"
     else
-        if bounded 90 RUN 'd=/tmp/prun.session.$(hostname).$(id -u).$$
-                           mkdir $d && chmod 777 $d && chown 65534 $d &&
+        if bounded 90 RUN 'd=/tmp/prun.$$; mkdir $d && chmod 777 $d && chown 65534 $d &&
                            exec prun --dvm-uri file:/tmp/sessdir-dvm.uri -n 1 hostname' &&
            grep -q '^node1$' "$BOUT"; then
-            ok "prun ran with its session directory name held by another user"
+            ok "prun ran beside another user's directory"
         else
-            bad "prun did not run past another user's session directory: $(tr '\n' ' ' <"$BOUT" | tail -c 250)"
+            bad "prun did not run beside another user's directory: $(tr '\n' ' ' <"$BOUT" | tail -c 250)"
         fi
         rm -f "$BOUT"
-        RUN 'find /tmp -maxdepth 1 -name "prun.session.*" -uid 65534 | grep -q .' \
+        RUN 'find /tmp -maxdepth 1 -name "prun.*" -uid 65534 | grep -q .' \
             && ok "the other user's directory is still theirs" \
-            || bad "the other user's session directory was removed or taken over"
-        RUN 'find /tmp -maxdepth 1 -name "prun.session.*" ! -uid 65534 | grep -q .' \
-            && bad "prun left the session directory it made instead behind" \
-            || ok "prun removed the session directory it made instead"
-        RUN 'rm -rf /tmp/prun.session.*' >/dev/null 2>&1
-        if bounded 90 RUN 'mkdir /tmp/prun.session.$(hostname).$(id -u).$$ &&
-                           exec prun --dvm-uri file:/tmp/sessdir-dvm.uri -n 1 hostname' &&
-           grep -q '^node1$' "$BOUT"; then
-            ok "prun used a pre-existing session directory of its own"
-        else
-            bad "prun refused its own pre-existing session directory: $(tr '\n' ' ' <"$BOUT" | tail -c 250)"
-        fi
-        rm -f "$BOUT"
-        RUN 'rm -rf /tmp/prun.session.*' >/dev/null 2>&1
-        # ...and one it made itself, it removes again
-        RUN 'timeout 60 prun --dvm-uri file:/tmp/sessdir-dvm.uri -n 1 hostname' >/dev/null 2>&1
-        RUN 'ls -d /tmp/prun.session.* >/dev/null 2>&1' \
+            || bad "the other user's directory was removed or taken over"
+        RUN 'find /tmp -maxdepth 1 -name "prun.*" ! -uid 65534 | grep -q .' \
             && bad "prun left its session directory behind" \
             || ok "prun removed the session directory it made"
+        RUN 'rm -rf /tmp/prun.*' >/dev/null 2>&1
         RUN 'timeout -k 5 30 pterm --dvm-uri file:/tmp/sessdir-dvm.uri' >/dev/null 2>&1
     fi
     RUN 'rm -f /tmp/sessdir-dvm.uri' >/dev/null 2>&1
@@ -5048,7 +6579,7 @@ test_hwloc() {
     # diagnostic was followed by a segfault in the HNP inside hwloc.
     echo "$out" | grep -qE 'Segmentation fault|Bus error|signal' \
         && bad "the HNP crashed after refusing the cpu-set: $(echo "$out" | tr '\n' ' ' | tail -c 300)" \
-        || ok "the refusal did not take the HNP down"
+        || ok "the HNP did not fault after the refusal"
     # an id past the end of the topology is the same class of mistake
     out=$(RUN 'timeout 60 prterun --prtemca hwloc_default_cpu_list 0,99 \
                    --host node2:1 -n 1 hostname' 2>&1)
@@ -5057,7 +6588,7 @@ test_hwloc() {
                    || bad "a cpu-set of 0,99 was accepted on an 8-core node"
     echo "$out" | grep -qE 'Segmentation fault|Bus error|signal' \
         && bad "the HNP crashed on an out-of-range cpu-set: $(echo "$out" | tr '\n' ' ' | tail -c 300)" \
-        || ok "an out-of-range cpu-set did not take the HNP down"
+        || ok "the HNP did not fault on an out-of-range cpu-set"
     cleanup_swarm
 
     banner "hwloc: every node's topology can be printed"
@@ -5365,6 +6896,32 @@ test_connect() {
     n=$(echo "$out" | awk '$1=="CNCT" && $2=="parent" && $4=="EVENTS" {print $5}')
     [ "${n:-1}" = 0 ] \
         && ok "...and heard nothing when the child disconnected before leaving" \
+        || bad "an event was sent about a child that had disconnected: $(echo "$out" | grep CNCT | tr '\n' ' ' | tail -c 400)"
+
+    banner "connect: an assemblage named rank by rank is reported the same way"
+    # Open MPI names a job by wildcard only from MPI_COMM_WORLD and lists its
+    # ranks from any other communicator.  The master addresses a departure
+    # from such a record by job rather than by rank, so the event still has
+    # to reach the parent.  --by-rank lists every rank of both jobs, gives
+    # the child two procs, and spawns it CHILD_SEP so this connect is its
+    # only assemblage.
+    out=$(PRUN "--host node1:1 -n 1 $CN --child-host node2 --by-rank --wait 20" 2>&1)
+    echo "$out" | grep -q 'CNCT parent 0 CONNECT PMIX_SUCCESS' \
+        && ok "the parent connected to both ranks of its child" \
+        || bad "the rank-by-rank connect did not complete: $(echo "$out" | tr '\n' ' ' | tail -c 300)"
+    n=$(echo "$out" | awk '$1=="CNCT" && $2=="parent" && $4=="EVENTS" {print $5}')
+    [ "${n:-0}" -ge 1 ] \
+        && ok "...and was told when the child left without disconnecting" \
+        || bad "no PMIX_ERR_PROC_TERM_WO_SYNC reached the parent: $(echo "$out" | grep CNCT | tr '\n' ' ' | tail -c 400)"
+
+    banner "connect: a disconnect naming the same ranks dissolves it"
+    out=$(PRUN "--host node1:1 -n 1 $CN --child-host node2 --by-rank --disconnect --wait 10" 2>&1)
+    echo "$out" | grep -q 'CNCT parent 0 DISCONNECT PMIX_SUCCESS' \
+        && ok "the parent disconnected from both ranks of its child" \
+        || bad "the rank-by-rank disconnect did not complete: $(echo "$out" | tr '\n' ' ' | tail -c 300)"
+    n=$(echo "$out" | awk '$1=="CNCT" && $2=="parent" && $4=="EVENTS" {print $5}')
+    [ "${n:-1}" = 0 ] \
+        && ok "...and heard nothing when the child left" \
         || bad "an event was sent about a child that had disconnected: $(echo "$out" | grep CNCT | tr '\n' ' ' | tail -c 400)"
 
     banner "connect: a failure in one member terminates the assemblage"
@@ -5694,10 +7251,368 @@ test_grpcomm() {
     test_grpcomm_invite
     test_grpcomm_ft
     test_grpcomm_reuse
+    test_grpcomm_collision
+    test_grpcomm_nonparticipants
     test_fence_straggler
     test_fence_early_arrival
     test_low_radix_release
     test_low_radix_release_fault
+    test_xcast_grow_new_parent
+    test_xcast_grow_known_parent
+    test_grow_window_broadcast
+}
+
+test_grpcomm_collision() {
+    local out n i
+
+    if ! have_nodes 5; then
+        skp "group ID collision: needs 5 nodes, this run has $NNODES"
+        return
+    fi
+
+    banner "grpcomm: two jobs constructing one group ID fail, both of them"
+    # Each job constructs a group of its own procs under the same ID, on
+    # nodes of its own. Each node's PMIx server sees only its own job's
+    # calls, which agree, so the two only meet in grpcomm - where they used
+    # to land on one tracker: whichever arrived first decided which daemons
+    # were expected, the other was counted anyway, and the construct could
+    # complete early and hand B's ranks a group of A's members. Now a
+    # contribution naming other members marks the tracker, which waits for
+    # both jobs' daemons and fails every participant - deliberately not "all
+    # but the first", since which one is first depends on where you look.
+    #
+    # A's last rank holds its construct back, so A's is in flight - its
+    # first rank's contribution already in - when B's arrives. B therefore
+    # cannot finish before A's last rank contributes.
+    cleanup_swarm
+    if ! RUN "test -x $GC"; then
+        skp "groupcon client not installed -- re-run ./build.sh"
+        return
+    fi
+    if ! prted_dvm_start 'node1:1,node2:1,node3:1,node4:1,node5:1'; then
+        bad "could not start a DVM for the group ID collision test"
+        cleanup_swarm
+        return
+    fi
+
+    RUN 'rm -f /tmp/grp-collide-a.out' >/dev/null 2>&1
+    PRUN_BG /tmp/grp-collide-a.out "--host node2:1,node3:1 -n 2 --map-by node $GC --hold-last 15 collidegrp"
+    sleep 5
+    out=$(PRUN "--host node4:1,node5:1 -n 2 --map-by node $GC collidegrp" 2>&1)
+    n=$(echo "$out" | grep -c 'CONSTRUCT PMIX_ERR_BAD_PARAM')
+    [ "$n" = 2 ] \
+        && ok "the second job's construct of the same ID failed on both its ranks" \
+        || bad "$n of 2 of the second job's ranks failed: $(echo "$out" | tr '\n' ' ' | tail -c 300)"
+    echo "$out" | grep -q 'CONSTRUCT PMIX_SUCCESS' \
+        && bad "...but one of them was handed a group" \
+        || ok "...and neither was handed a group"
+    for i in $(seq 1 30); do
+        [ "$(RUN 'grep -c " DONE " /tmp/grp-collide-a.out' 2>/dev/null | tr -d '\r')" = 2 ] && break
+        sleep 1
+    done
+    out=$(RUN 'cat /tmp/grp-collide-a.out' 2>&1)
+    n=$(echo "$out" | grep -c 'CONSTRUCT PMIX_ERR_BAD_PARAM')
+    [ "$n" = 2 ] \
+        && ok "...and so did the first job's, on both its ranks" \
+        || bad "$n of 2 of the first job's ranks failed: $(echo "$out" | tr '\n' ' ' | tail -c 300)"
+    # A rank prints DONE before it exits, and the job's slots come back only
+    # once the DVM has finished ending it - so wait for its prun to exit
+    # before asking for those nodes again. The bracket keeps the pattern from
+    # matching the shell that runs pgrep.
+    for i in $(seq 1 30); do
+        RUN 'pgrep -f "[h]old-last 15 collidegrp" >/dev/null' || break
+        sleep 1
+    done
+
+    # the ID is not left unusable: once neither is in flight, it constructs
+    out=$(PRUN "--host node2:1,node3:1 -n 2 --map-by node $GC collidegrp" 2>&1)
+    n=$(echo "$out" | grep -c 'CONSTRUCT PMIX_SUCCESS')
+    [ "$n" = 2 ] \
+        && ok "...and the ID constructs normally once neither is in flight" \
+        || bad "$n of 2 ranks constructed the ID afterwards: $(echo "$out" | tr '\n' ' ' | tail -c 300)"
+
+    out=$(PRUN "--host node1:1,node2:1,node3:1,node4:1,node5:1 -n 5 --map-by node hostname" 2>&1)
+    n=$(echo "$out" | grep -c '^node')
+    [ "$n" = 5 ] \
+        && ok "...and the DVM still runs a follow-on job on every node" \
+        || bad "the DVM could not run a follow-on job after the collision ($n of 5)"
+
+    RUN 'rm -f /tmp/grp-collide-a.out' >/dev/null 2>&1
+    RUN 'timeout -k 5 30 pterm' >/dev/null 2>&1
+    cleanup_swarm
+}
+
+test_grpcomm_nonparticipants() {
+    local out n early
+
+    if ! have_nodes 5; then
+        skp "group construct timeout: needs 5 nodes, this run has $NNODES"
+        return
+    fi
+
+    banner "grpcomm: a construct that times out names the member that never called"
+    # Five ranks, two on node2; the last (rank 4, on node2) holds back well
+    # past the construct's PMIX_TIMEOUT. A PMIx server hands an operation up
+    # only once every local member has called, so node2's server - with rank
+    # 0 in and rank 4 not - used to send nothing, and the construct could
+    # only be aborted, saying nothing of who was missing. Now the deadline
+    # makes every server hand up what it has (PMIx_server_collective_expire),
+    # node2's says rank 0 took part, and the ranks that called are told the
+    # one that did not. Rank 4, calling after the deadline, times out on its
+    # own rather than hanging. Every rank lingers 20s after its answer
+    # (groupcon's "seconds"): a rank whose construct failed exits non-zero,
+    # which ends the job, and rank 4 has to get its own answer first.
+    cleanup_swarm
+    if ! RUN "test -x $GC"; then
+        skp "groupcon client not installed -- re-run ./build.sh"
+        return
+    fi
+    if ! prted_dvm_start 'node1:1,node2:2,node3:1,node4:1,node5:1'; then
+        bad "could not start a DVM for the group timeout test"
+        cleanup_swarm
+        return
+    fi
+
+    # Run twice: once with every rank but the last calling at once, so the
+    # controller's own timer sets the deadline; once with ranks 1-3 calling
+    # 3s late, so node2's PMIx timer - started by rank 0 - runs out before
+    # the controller has armed its own, and node2's server asks for the
+    # expiry. Either way it is one deadline and the same answer.
+    for mode in "" "--delay-others 3"; do
+        out=$(PRUN "--host node2:2,node3:1,node4:1,node5:1 -n 5 --map-by node $GC --timeout 4 $mode --hold-last 12 tmogrp 20" 2>&1)
+        early=$(echo "$out" | awk '$1=="GRP" && $3=="CONSTRUCT" && $4=="PMIX_ERR_TIMEOUT" && $2!="4"' | wc -l | tr -d ' ')
+        [ "$early" = 4 ] \
+            && ok "the four ranks that called were failed with PMIX_ERR_TIMEOUT" \
+            || bad "$early of 4 ranks that called timed out: $(echo "$out" | tr '\n' ' ' | tail -c 400)"
+        n=$(echo "$out" | awk '$1=="GRP" && $2!="4" && $3=="NONPART" && $4=="1" && $5 ~ /:4$/' | wc -l | tr -d ' ')
+        [ "$n" = 4 ] \
+            && ok "...and each was told rank 4, and only rank 4, never took part" \
+            || bad "$n of 4 were told rank 4 alone did not take part: $(echo "$out" | grep NONPART | tr '\n' ' ')"
+        # node2 held rank 0, which called, and rank 4, which did not: what makes
+        # the list exact is that node2 still reported rank 0
+        echo "$out" | awk '$1=="GRP" && $2!="4" && $3=="NONPART"' | grep -q ':0\b' \
+            && bad "rank 0, which called, was reported as not taking part" \
+            || ok "...not rank 0, which shares its node and did call"
+        echo "$out" | awk '$1=="GRP" && $2=="4" && $3=="CONSTRUCT"' | grep -q 'PMIX_ERR_TIMEOUT' \
+            && ok "rank 4, calling after the deadline, timed out rather than hanging" \
+            || bad "rank 4 did not time out: $(echo "$out" | awk '$2=="4"' | tr '\n' ' ')"
+    done
+
+    out=$(PRUN "--host node2:2,node3:1,node4:1,node5:1 -n 5 --map-by node $GC tmogrp-after" 2>&1)
+    n=$(echo "$out" | grep -c 'CONSTRUCT PMIX_SUCCESS')
+    [ "$n" = 5 ] \
+        && ok "...and the DVM constructs groups normally afterwards" \
+        || bad "$n of 5 ranks constructed a group afterwards: $(echo "$out" | tr '\n' ' ' | tail -c 300)"
+
+    RUN 'timeout -k 5 30 pterm' >/dev/null 2>&1
+    cleanup_swarm
+
+    banner "grpcomm: a fence that times out names the member that never called"
+    # The same layout, through PMIx_Fence - which connect and disconnect
+    # share in PRRTE. A fence returns nothing to its callers, so the members
+    # that never called are named by the controller, in the
+    # collective-nonparticipants help topic - which reaches the prun that
+    # launched the job.
+    if ! prted_dvm_start 'node1:1,node2:2,node3:1,node4:1,node5:1'; then
+        bad "could not start a DVM for the fence timeout test"
+        cleanup_swarm
+        return
+    fi
+    out=$(PRUN "--host node2:2,node3:1,node4:1,node5:1 -n 5 --map-by node $GC --fence --timeout 4 --delay 12 fencegrp 20" 2>&1)
+    n=$(echo "$out" | awk '$1=="GRP" && $2!="4" && $3=="FENCE" && $4=="PMIX_ERR_TIMEOUT"' | wc -l | tr -d ' ')
+    [ "$n" = 4 ] \
+        && ok "the four ranks that called the fence were failed with PMIX_ERR_TIMEOUT" \
+        || bad "$n of 4 ranks that called the fence timed out: $(echo "$out" | tr '\n' ' ' | tail -c 400)"
+    echo "$out" | grep 'did not take part (1)' | grep -q ':4$' \
+        && ok "...and the controller named rank 4, alone, as never taking part" \
+        || bad "the controller did not name rank 4: $(echo "$out" | grep -A1 'did not take part' | tr '\n' ' ' | tail -c 400)"
+    echo "$out" | awk '$1=="GRP" && $2=="4" && $3=="FENCE"' | grep -q 'PMIX_ERR_TIMEOUT' \
+        && ok "rank 4, calling the fence after the deadline, timed out rather than hanging" \
+        || bad "rank 4 did not time out of the fence: $(echo "$out" | awk '$2=="4"' | tr '\n' ' ')"
+    RUN 'timeout -k 5 30 pterm' >/dev/null 2>&1
+    cleanup_swarm
+}
+
+test_xcast_grow_new_parent() {
+    local out n
+
+    if ! have_nodes 6; then
+        skp "xcast after a re-parenting grow: needs 6 nodes, this run has $NNODES"
+        return
+    fi
+
+    banner "grpcomm: a grow that hands an existing daemon a new parent"
+    # An existing daemon is given a parent it has not heard of, and the grow's
+    # WIREUP reaches it through that parent (see from_old_routing_parent() in
+    # src/grpcomm/grpcomm_xcast.c). The vpids at radix 2: grow node2,node3
+    # -> 1,2; grow node4 -> 3 (child of 1); shrink node2 -> 3 climbs into
+    # slot 1; grow node5,node6 -> 4,5, and 5 (right of 3 in slot 1's subtree)
+    # takes slot 1, so 3's parent goes 0 -> 5. node3 and node6 are controls:
+    # neither was re-parented by a daemon it had not heard of.
+    cleanup_swarm
+    RUN 'nohup prte --daemonize --prtemca prte_elastic_mode 1 \
+                    --prtemca rml_base_radix 2 >/tmp/prte.out 2>&1 & sleep 8' >/dev/null
+    if RUN 'pgrep -x prte >/dev/null'; then
+        RUN 'timeout 90 elastic grow node2:1,node3:1' >/dev/null 2>&1
+        RUN 'timeout 90 elastic grow node4:1' >/dev/null 2>&1
+        RUN 'timeout 90 elastic shrink node2' >/dev/null 2>&1; sleep 3
+        out=$(RUN 'timeout 90 elastic grow node5:1,node6:1' 2>&1); sleep 3
+        echo "$out" | grep -q PMIX_DVM_IS_READY \
+            && ok "the grow that re-parents node4's daemon completed at radix 2" \
+            || bad "grow of node5,node6 did not complete: $(echo "$out" | tr '\n' ' ' | tail -c 200)"
+        for n in node3 node6 node4; do
+            # a prun that timed out leaves its rendezvous directory behind,
+            # and the next tool trips over it
+            RUN 'rm -rf /tmp/prun.*' >/dev/null 2>&1
+            out=$(RUN "timeout 40 prun --host $n:1 -n 1 hostname" 2>&1 | tr -d '\r')
+            [ "$out" = "$n" ] \
+                && ok "$n runs a job after the re-parenting grow" \
+                || bad "$n launched nothing after the grow (wireup from its new parent dropped): $out"
+        done
+        RUN 'timeout -k 5 30 pterm' >/dev/null 2>&1
+    else
+        bad "could not start an elastic DVM for the re-parenting grow test"
+    fi
+    cleanup_swarm
+}
+
+test_xcast_grow_known_parent() {
+    local out n v
+
+    if ! have_nodes 10; then
+        skp "xcast after a grow that re-parents onto a known daemon: needs 10 nodes, this run has $NNODES"
+        return
+    fi
+
+    banner "grpcomm: a grow that hands an existing daemon a new parent it already knows"
+    # The new parent need not be a grown daemon (see from_old_routing_parent()
+    # in src/grpcomm/grpcomm_xcast.c). The vpids at radix 2: grow node2..node10
+    # one at a time -> 1..9; shrink the daemons 1, 2, 4, 5, 6 and 9, leaving
+    # 0, 3, 7 and 8; grow node2,node3 -> 10,11, where 3 holds 1's slot and 11
+    # holds 3's, so 7's parent is 11; grow node5,node6 -> 12,13, and 13 takes
+    # 1's slot, 3 falls back to its own, and 7's parent is now 3 - a daemon it
+    # knows, relaying a WIREUP it has not seen. node8 is daemon 7; node4 and
+    # node9 are re-parented onto grown daemons; node2 and node6 are controls.
+    cleanup_swarm
+    RUN 'nohup prte --daemonize --prtemca prte_elastic_mode 1 \
+                    --prtemca rml_base_radix 2 >/tmp/prte.out 2>&1 & sleep 8' >/dev/null
+    if RUN 'pgrep -x prte >/dev/null'; then
+        for v in 2 3 4 5 6 7 8 9 10; do
+            RUN "timeout 90 elastic grow node$v:1" >/dev/null 2>&1
+        done
+        for n in node2 node3 node5 node6 node7 node10; do
+            RUN "timeout 90 elastic shrink $n" >/dev/null 2>&1; sleep 3
+        done
+        RUN 'timeout 90 elastic grow node2:1,node3:1' >/dev/null 2>&1; sleep 3
+        out=$(RUN 'timeout 90 elastic grow node5:1,node6:1' 2>&1); sleep 3
+        echo "$out" | grep -q PMIX_DVM_IS_READY \
+            && ok "the grow that re-parents node8's daemon onto a known one completed at radix 2" \
+            || bad "grow of node5,node6 did not complete: $(echo "$out" | tr '\n' ' ' | tail -c 200)"
+        for n in node2 node6 node4 node9 node8; do
+            # a prun that timed out leaves its rendezvous directory behind,
+            # and the next tool trips over it
+            RUN 'rm -rf /tmp/prun.*' >/dev/null 2>&1
+            out=$(RUN "timeout 40 prun --host $n:1 -n 1 hostname" 2>&1 | tr -d '\r')
+            [ "$out" = "$n" ] \
+                && ok "$n runs a job after the re-parenting grow" \
+                || bad "$n launched nothing after the grow (wireup from its new parent dropped): $out"
+        done
+        RUN 'timeout -k 5 30 pterm' >/dev/null 2>&1
+    else
+        bad "could not start an elastic DVM for the known-parent grow test"
+    fi
+    cleanup_swarm
+}
+
+test_grow_window_broadcast() {
+    local out n uri e w
+
+    if ! have_nodes 6; then
+        skp "broadcast during a grow: needs 6 nodes, this run has $NNODES"
+        return
+    fi
+    if ! RUN "test -x $SESSCTL"; then
+        skp "broadcast during a grow: sessionctrl not installed -- re-run ./build.sh"
+        return
+    fi
+
+    banner "plm: a broadcast sent while a grow is in flight reaches a daemon it re-parents"
+    # The HNP used to switch to the grown routing tree when the grow began,
+    # while every other daemon switches only on the grow's WIREUP (see
+    # prte_plm_base_setup_virtual_machine).  At rml_base_radix 2 - grow
+    # node2,node3; grow node4; shrink node2; grow node5,node6 - the grown tree
+    # puts node4's daemon (3) under node6's (5), so a broadcast sent before
+    # node6's daemon has reported was forwarded to it, written off, and never
+    # reached node4.  The launch agent is a wrapper that waits before it runs
+    # ssh while armed, which holds that window open long enough to signal a
+    # session job on node4 inside it.
+    cleanup_swarm
+    for n in $(seq 1 "$NNODES"); do kill_stray "$n" sleep; done
+    w=$(mktemp)
+    printf '#!/bin/sh\n[ -f /tmp/prte-slowssh.arm ] && sleep 15\nexec ssh "$@"\n' > "$w"
+    for n in $(seq 1 6); do
+        COPY_IN "$w" "$n" /tmp/prte-slowssh >/dev/null 2>&1
+        ON "$n" 'chmod +x /tmp/prte-slowssh; rm -f /tmp/prte-slowssh.arm' >/dev/null 2>&1
+    done
+    rm -f "$w"
+    RUN 'rm -f /tmp/dvm.uri; nohup prte --daemonize --prtemca prte_elastic_mode 1 \
+                    --prtemca rml_base_radix 2 --prtemca plm_ssh_agent /tmp/prte-slowssh \
+                    --report-uri /tmp/dvm.uri >/tmp/prte.out 2>&1 & sleep 8' >/dev/null
+    if ! RUN 'pgrep -x prte >/dev/null'; then
+        bad "could not start an elastic DVM for the grow-window test"
+        cleanup_swarm
+        return
+    fi
+    uri=$(RUN 'head -1 /tmp/dvm.uri' 2>/dev/null | tr -d '\r')
+    e="PRTE_DVM_URI='$uri'"
+    RUN "$e timeout 90 elastic grow node2:1,node3:1" >/dev/null 2>&1
+    RUN "$e timeout 90 elastic grow node4:1" >/dev/null 2>&1
+    RUN "$e timeout 90 elastic shrink node2" >/dev/null 2>&1; sleep 3
+    out=$(RUN "$e timeout 60 $SESSCTL instantiate 4260 --hosts node4:1 --np 1 -- /bin/sleep 240" 2>&1)
+    sleep 3
+    if ! echo "$out" | grep -q PMIX_SUCCESS || ! ON 4 'pgrep -x sleep >/dev/null'; then
+        bad "could not start a session job on node4: $(echo "$out" | tr '\n' ' ' | tail -c 200)"
+    else
+        for n in $(seq 1 6); do ON "$n" 'touch /tmp/prte-slowssh.arm' >/dev/null 2>&1; done
+        EXEC_TOOL_BG 1 "$e timeout 120 elastic grow node5:1,node6:1 > /tmp/wgrow.out 2>&1"
+        sleep 5
+        if ON 5 'pgrep -x prted >/dev/null' || ON 6 'pgrep -x prted >/dev/null'; then
+            # without the window there is nothing to test - the launcher
+            # here does not go through the agent
+            skp "could not hold the grow window open (a new daemon was already up)"
+        else
+            out=$(RUN "$e timeout 60 $SESSCTL signal 4260 15" 2>&1)
+            echo "$out" | grep -q PMIX_SUCCESS \
+                || bad "the session signal was refused: $(echo "$out" | tr '\n' ' ' | tail -c 200)"
+            sleep 4
+            ON 4 'pgrep -x sleep >/dev/null' \
+                && bad "a signal sent during the grow never reached node4's daemon" \
+                || ok "a signal sent during the grow reached node4's daemon"
+        fi
+        for _ in $(seq 60); do
+            RUN "grep -q 'PHASE 2' /tmp/wgrow.out" 2>/dev/null && break
+            sleep 1
+        done
+        RUN "grep -q PMIX_DVM_IS_READY /tmp/wgrow.out" 2>/dev/null \
+            && ok "...and the grow it was sent during completed" \
+            || bad "the grow held open by the launch agent did not complete"
+        if ON 4 'pgrep -x sleep >/dev/null'; then
+            # the session still holds node4, so no other job may use it
+            skp "node4 after the grow: still held by the session the signal missed"
+        else
+            # the session retires with its job, and gives node4 back
+            sleep 3
+            RUN 'rm -f /tmp/prun.*' >/dev/null 2>&1
+            out=$(RUN "$e timeout 40 prun --host node4:1 -n 1 hostname" 2>&1 | tr -d '\r')
+            [ "$out" = node4 ] \
+                && ok "node4 still runs a job after the grow" \
+                || bad "node4 launched nothing after the grow: $out"
+        fi
+    fi
+    for n in $(seq 1 6); do ON "$n" 'rm -f /tmp/prte-slowssh.arm' >/dev/null 2>&1; done
+    RUN "$e timeout -k 5 30 pterm" >/dev/null 2>&1
+    for n in $(seq 1 "$NNODES"); do kill_stray "$n" sleep; done
+    cleanup_swarm
 }
 
 test_grpcomm_reuse() {
@@ -6850,6 +8765,20 @@ test_errmgr() {
             out=$(PRUN '--host node2:1,node3:1 -n 2 --map-by node hostname' 2>&1); rc=$?
             [ "$rc" = 0 ] && ok "...and still runs a job on the survivors" \
                           || bad "the reduced DVM could not run a job: $(echo "$out" | tr '\n' ' ' | tail -c 200)"
+            # The cases above name the survivors.  These do not: the lost
+            # node has to be out of the allocation a client sizes its work
+            # by, and out of what the mapper will place on.
+            out=$(PRUN "--host node1:1 -n 1 $SI alloc" 2>&1)
+            n=$(echo "$out" | grep -cE '^ALLOC node1 node[123]$')
+            if [ "$n" = 3 ] && ! echo "$out" | grep -q '^ALLOC node1 node4$'; then
+                ok "...and the allocation query no longer lists node4"
+            else
+                bad "the allocation query after losing node4: $(echo "$out" | grep -E '^(ALLOC|ERROR)' | tr '\n' ' ')"
+            fi
+            out=$(PRUN '--map-by ppr:1:node hostname' 2>&1)
+            [ "$(echo "$out" | grep -E '^node[0-9]+$' | sort | paste -sd, -)" = "node1,node2,node3" ] \
+                && ok "...and a job with no --host is mapped on the survivors only" \
+                || bad "one proc per node after losing node4 ran on: $(echo "$out" | tr '\n' ' ' | tail -c 200)"
         fi
         RUN 'timeout -k 5 30 pterm' >/dev/null 2>&1
     else
@@ -7079,6 +9008,35 @@ test_errmgr() {
         EXEC_SH "$n" 'rm -f /tmp/partial-app' >/dev/null 2>&1
     done
     cleanup_swarm
+
+    banner "errmgr: a launch refused before any daemon starts is not called a daemon failure"
+    # setup_virtual_machine() refuses a host the allocation does not hold,
+    # and says so, before a single daemon is started.  The launchers used to
+    # report every failure of theirs as FAILED_TO_START, which errmgr/dvm
+    # answers with the "failed-daemon-launch" checklist - firewalls, missing
+    # libraries, /tmp - printed after, and burying, the real reason.  They
+    # now report NEVER_LAUNCHED for a failure before the launch.  The
+    # allocation here is the --host list, and the hostfile names nodes
+    # outside it.
+    cleanup_swarm
+    RUN "printf 'node2 slots=1\nnode3 slots=1\n' > /tmp/errmgr_outside.txt"
+    out=$(RUN 'timeout -k 5 60 prterun --hostfile /tmp/errmgr_outside.txt --host node5 -n 1 hostname' 2>&1)
+    rc=$?
+    [ "$rc" != 0 ] && [ "$rc" != 124 ] && echo "$out" | grep -q 'not present in\|not included in' \
+        && ok "a host outside the allocation is refused, saying so (rc=$rc)" \
+        || bad "no refusal of a host outside the allocation (rc=$rc): $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    echo "$out" | grep -q 'unable to reliably start one or more daemons' \
+        && bad "...and the refusal was followed by the daemon-launch checklist" \
+        || ok "...and nothing claims a daemon failed to start"
+    RUN 'rm -f /tmp/errmgr_outside.txt' >/dev/null 2>&1
+    # the checklist still belongs to a launch that really failed
+    out=$(RUN 'timeout -k 5 60 prterun --prtemca prte_launch_agent /nonexistent/prted \
+                  --host node2:1,node3:1 -np 2 --map-by node hostname' 2>&1)
+    rc=$?
+    [ "$rc" != 0 ] && [ "$rc" != 124 ] && echo "$out" | grep -q 'failed to report back' \
+        && ok "a daemon that cannot start is still reported as one (rc=$rc)" \
+        || bad "a daemon that could not start was not reported (rc=$rc): $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    cleanup_swarm
 }
 
 ########################################################################
@@ -7096,7 +9054,7 @@ test_errmgr() {
 ES=/opt/prte/prte/bin/envspawn
 
 test_odls() {
-    local out rc n c ns duri EL
+    local out rc n c ns duri EL fwd rtos mapby
 
     banner "odls: the envar directives reach the daemon that does the fork"
     # SET/ADD/UNSET/PREPEND/APPEND have no command-line surface at all: they
@@ -7136,6 +9094,38 @@ test_odls() {
     else
         bad "could not start a DVM for the envar-directive test"
     fi
+    cleanup_swarm
+
+    banner "odls: a spawned job inherits its parent's fwd-environment"
+    # The child runs on node3, whose daemon does not have the launcher's
+    # environment, so it sees ODLS_FWD only if the directive given to the
+    # parent job reached the child job. A child spawned with NOINHERIT
+    # must not inherit it.
+    for fwd in yes no noinherit; do
+        rtos="--runtime-options fwd-environment"
+        mapby=""
+        [ "$fwd" = no ] && rtos=""
+        [ "$fwd" = noinherit ] && mapby=":NOINHERIT"
+        ON 3 'rm -f /tmp/odls-envspawn.out' >/dev/null 2>&1
+        RUN "ODLS_FWD=forwarded timeout -k 5 60 prterun --host node2:1,node3:1 -np 1 $rtos \
+                 $ES node3 $mapby" >/dev/null 2>&1
+        out=$(ON 3 'cat /tmp/odls-envspawn.out' 2>&1)
+        if ! echo "$out" | grep -q 'ODLS_HOST=node3'; then
+            bad "the child did not run on node3 (fwd-environment=$fwd): $(echo "$out" | tr '\n' ' ')"
+        elif [ "$fwd" = yes ]; then
+            echo "$out" | grep -q 'ODLS_FWD=forwarded' \
+                && ok "the child inherited fwd-environment from its parent" \
+                || bad "the child did not inherit fwd-environment: $(echo "$out" | grep ODLS_FWD)"
+        elif [ "$fwd" = no ]; then
+            echo "$out" | grep -q 'ODLS_FWD=<unset>' \
+                && ok "...and without the directive the environment is not forwarded" \
+                || bad "the environment was forwarded unasked: $(echo "$out" | grep ODLS_FWD)"
+        else
+            echo "$out" | grep -q 'ODLS_FWD=<unset>' \
+                && ok "...and a child spawned with NOINHERIT does not inherit it" \
+                || bad "a NOINHERIT child inherited fwd-environment: $(echo "$out" | grep ODLS_FWD)"
+        fi
+    done
     cleanup_swarm
 
     banner "odls: the exec agent wraps every exec, on every node"
@@ -8332,7 +10322,7 @@ test_include() {
 }
 
 test_resize_elastic() {
-    local out rc n
+    local out rc n w
 
     banner "ras: a DVM that is not elastic refuses to change size"
     # Outside elastic mode the DVM's daemons are fixed for its lifetime, and
@@ -8385,6 +10375,69 @@ test_resize_elastic() {
     else
         bad "could not start an elastic DVM for the failed-grow test"
     fi
+    cleanup_swarm
+
+    banner "plm: a grow that fails part-way takes down the daemon that did start"
+    # A launch agent that fails for node3 only - and only after a pause, so
+    # node2's daemon is up and has reported first.  The campaign rolls back,
+    # and node2's daemon must be told to go.  It is in nobody's routing tree:
+    # the grow never sent its WIREUP, and the HNP does not switch to the grown
+    # tree before it does (see prte_plm_base_setup_virtual_machine), so
+    # grow_rollback tells it directly.
+    w=$(mktemp)
+    printf '#!/bin/sh\ncase "$*" in *node3*) sleep 6; exit 1 ;; esac\nexec ssh "$@"\n' > "$w"
+    COPY_IN "$w" 1 /tmp/prte-failssh >/dev/null 2>&1
+    ON 1 'chmod +x /tmp/prte-failssh' >/dev/null 2>&1
+    rm -f "$w"
+    RUN 'nohup prte --daemonize --prtemca prte_elastic_mode 1 --prtemca plm_ssh_agent /tmp/prte-failssh >/tmp/prte.out 2>&1 & sleep 8' >/dev/null
+    if RUN 'pgrep -x prte >/dev/null'; then
+        out=$(RUN 'timeout 90 elastic grow node2:1,node3:1' 2>&1); rc=$?
+        echo "$out" | grep -q 'PMIX_DVM_IS_READY' \
+            && bad "a grow with a node that cannot start reported success" \
+            || ok "a grow with a node that cannot start did not report success"
+        n=$(prted_settle 20 2)
+        [ "$n" = 0 ] && ok "...and the daemon that did start on node2 was taken down" \
+                     || bad "the daemon that started on node2 outlived the failed grow"
+        out=$(RUN 'timeout -k 5 30 prun -n 2 hostname' 2>&1); rc=$?
+        n=$(echo "$out" | grep -cE '^node1$')
+        [ "$rc" = 0 ] && [ "$n" = 2 ] && ok "...and the DVM still runs jobs" \
+                                      || bad "DVM unusable after a part-failed grow (rc=$rc, lines=$n)"
+        RUN 'timeout -k 5 30 pterm' >/dev/null 2>&1
+    else
+        bad "could not start an elastic DVM for the part-failed grow test"
+    fi
+    cleanup_swarm
+
+    banner "plm: an elastic DVM whose daemon cannot start fails to start, as any DVM does"
+    # In elastic mode the DVM's own bring-up is recorded as a grow campaign,
+    # but it is not a grow: there is nothing to roll back to.  When it was
+    # treated as one, a daemon that failed to start rolled the whole bring-up
+    # back - the daemons that did start were told to leave - and the DVM
+    # carried on as the HNP alone: prterun failed its job for a node "not in
+    # the allocation", and a persistent DVM came up without a word, holding
+    # none of the nodes it was started with.  The agent fails node3 only.
+    w=$(mktemp)
+    printf '#!/bin/sh\ncase "$*" in *node3*) exit 1 ;; esac\nexec ssh "$@"\n' > "$w"
+    COPY_IN "$w" 1 /tmp/prte-failssh >/dev/null 2>&1
+    ON 1 'chmod +x /tmp/prte-failssh' >/dev/null 2>&1
+    rm -f "$w"
+    out=$(RUN 'timeout -k 5 60 prterun --prtemca prte_elastic_mode 1 --prtemca plm_ssh_agent /tmp/prte-failssh --host node1:1,node2:1,node3:1,node4:1 -n 4 hostname' 2>&1); rc=$?
+    [ "$rc" != 0 ] && [ "$rc" != 124 ] && ! echo "$out" | grep -qE '^node[1-4]$' \
+        && ok "elastic prterun failed when node3's daemon could not start (rc=$rc), running nothing" \
+        || bad "elastic prterun with a daemon that cannot start: rc=$rc: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    echo "$out" | grep -q 'not included in the current' \
+        && bad "...and blamed the allocation for a node whose daemon was told to leave" \
+        || ok "...and did not blame the allocation"
+    n=$(prted_settle 20 2 4)
+    [ "$n" = 0 ] && ok "...and left no daemon behind" || bad "$n daemons outlived the failed elastic launch"
+    cleanup_swarm
+    RUN 'nohup prte --daemonize --prtemca prte_elastic_mode 1 --prtemca plm_ssh_agent /tmp/prte-failssh --host node1:1,node2:1,node3:1,node4:1 >/tmp/prte.out 2>&1 & sleep 10' >/dev/null
+    gone=no
+    for _ in $(seq 20); do RUN 'pgrep -x prte >/dev/null' || { gone=yes; break; }; sleep 1; done
+    [ "$gone" = yes ] \
+        && ok "an elastic persistent DVM whose daemon cannot start does not come up" \
+        || bad "an elastic persistent DVM came up without node3's daemon: $(RUN 'timeout 20 prun -n 1 hostname' 2>&1 | tr '\n' ' ' | tail -c 200)"
+    RUN 'timeout -k 5 30 pterm' >/dev/null 2>&1
     cleanup_swarm
 }
 
@@ -9107,6 +11160,85 @@ gcc -o /root/staged_marker /root/staged_marker.c' >/dev/null 2>&1
     done
 
     fi   # FS_SHARED
+    _fl="filem: --preload-files refuses an archive that writes through a link"
+    if [ "$FS_SHARED" != 0 ]; then skp "${_fl}: $WORKDIR is shared, so staging cannot be proved"; else
+    banner "filem: --preload-files refuses an archive that writes through a link"
+    # An archive is unpacked by the system's tar, and whether that tar keeps
+    # every member inside the directory is up to it. So the daemon lists the
+    # archive first and refuses it outright if any member would leave: an
+    # absolute name, a "..", or - built here - a member beneath one that is
+    # not a directory. The archive holds a symbolic link "out" to a
+    # directory that exists on the receiving nodes, then "out/x.txt"; a tar
+    # that follows the link would put x.txt in that directory.
+    EXEC_SH 1 'rm -rf /root/pfsym /root/pfsym.tar && mkdir -p /root/pfsym/a /root/pfsym/b/out \
+        && ln -s /root/pfsym-target /root/pfsym/a/out \
+        && echo THROUGH-THE-LINK > /root/pfsym/b/out/x.txt \
+        && tar cf /root/pfsym.tar -C /root/pfsym/a out \
+        && tar rf /root/pfsym.tar -C /root/pfsym/b out/x.txt' >/dev/null 2>&1
+    for n in 2 3; do
+        EXEC_SH "$n" 'rm -rf /root/pfsym-target /root/pfsym.tar && mkdir -p /root/pfsym-target' >/dev/null 2>&1
+    done
+    if RUN 'tar tf /root/pfsym.tar | grep -qx out/x.txt'; then
+        out=$(RUN 'cd /root && prterun --host node2:1,node3:1 -np 2 --map-by node \
+                     --preload-files /root/pfsym.tar -- hostname' 2>&1); rc=$?
+        [ "$rc" != 0 ] \
+            && ok "an archive with a member beneath a link was refused" \
+            || bad "an archive with a member beneath a link was accepted (rc=$rc): $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        echo "$out" | grep -q 'out/x.txt' \
+            && ok "the refusal named the member" \
+            || bad "the refusal did not name the member: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        through=0
+        for n in 2 3; do
+            EXEC_SH "$n" 'test -e /root/pfsym-target/x.txt' >/dev/null 2>&1 && through=1
+        done
+        [ "$through" = 0 ] \
+            && ok "nothing was written through the link" \
+            || bad "a member was written through the link on a receiving node"
+    else
+        bad "could not build the link archive on node1"
+    fi
+    c=$(prted_settle 10 1 2 3 4 5 6 7 8 9 10)
+    [ "$c" = 0 ] && ok "no daemons linger after the refused archive" || bad "$c stray prted after refused archive"
+    for n in 1 2 3; do
+        EXEC_SH "$n" 'rm -rf /root/pfsym /root/pfsym.tar /root/pfsym-target' >/dev/null 2>&1
+    done
+
+    banner "filem: a refused archive is reported to the tool that sent it, and only that tool"
+    # The refusal is made on each receiving daemon and relayed to the master,
+    # which logs it as its own output - and every tool connected to a
+    # persistent DVM is registered for that. The archive's first chunk names
+    # the job it was sent for, so the master tells only whoever asked for
+    # that job. Here one prun sits idle while another preloads an archive the
+    # daemons on node2 and node3 refuse.
+    EXEC_SH 1 'rm -rf /root/pfdot /root/pfdot.tar && mkdir -p /root/pfdot/a \
+        && echo OUTSIDE > /root/pfdot/x.txt \
+        && tar cf /root/pfdot.tar -C /root/pfdot/a -P ../x.txt' >/dev/null 2>&1
+    if ! RUN 'tar tf /root/pfdot.tar | grep -qx ../x.txt'; then
+        bad "could not build an archive with a .. member on node1"
+    elif prted_dvm_start node1:1,node2:1,node3:1; then
+        PRUN_BG /tmp/pfdot-idle.out -n 1 --host node1 sleep 20
+        sleep 3
+        out=$(RUN "cd /root && timeout -k 5 60 prun --dvm-uri file:$PRTED_URI --host node2:1,node3:1 \
+                     -np 2 --map-by node --preload-files /root/pfdot.tar -- hostname" 2>&1); rc=$?
+        [ "$rc" != 0 ] \
+            && ok "the archive was refused" \
+            || bad "the archive was accepted (rc=$rc): $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        echo "$out" | grep -q 'x.txt' \
+            && ok "the tool that sent it was told, naming the member" \
+            || bad "the sending tool was not told: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        sleep 20
+        idle=$(RUN 'cat /tmp/pfdot-idle.out 2>/dev/null')
+        echo "$idle" | grep -q 'x.txt\|not unpacked' \
+            && bad "the idle tool was told about another's archive: $(echo "$idle" | tr '\n' ' ' | tail -c 250)" \
+            || ok "the idle tool was not told"
+        RUN "rm -f /tmp/pfdot-idle.out; timeout -k 5 30 pterm --dvm-uri file:$PRTED_URI" >/dev/null 2>&1
+    else
+        bad "could not start a DVM for the archive-refusal report"
+    fi
+    cleanup_swarm
+    EXEC_SH 1 'rm -rf /root/pfdot /root/pfdot.tar' >/dev/null 2>&1
+
+    fi   # FS_SHARED
     _fl="filem: --preload-files refuses a name that steps out of the directory"
     if [ "$FS_SHARED" != 0 ]; then skp "${_fl}: $WORKDIR is shared, so staging cannot be proved"; else
     banner "filem: --preload-files refuses a name that steps out of the directory"
@@ -9456,7 +11588,7 @@ gcc -o /root/staged_marker /root/staged_marker.c' >/dev/null 2>&1
         # any of this is emitted -- /tmp/prte.out is empty by construction, so
         # grepping it can only ever fail.  So this one case drives its own
         # foreground DVM with prterun and reads that process's stderr directly.
-        # prterun takes its own session-dir prefix (prtrn.<pid>), so it coexists
+        # prterun takes its own session-dir prefix (prtrn.XXXXXX), so it coexists
         # with the daemonized DVM the rest of the phase is using.
         if ! pmix_cap PMIX_CAP_IOF_FLOW_CONTROL; then
             skp "PMIx predates PMIX_CAP_IOF_FLOW_CONTROL -- no XOFF to pair"
@@ -9601,6 +11733,41 @@ gcc -o /root/staged_marker /root/staged_marker.c' >/dev/null 2>&1
     [ "$c" = 0 ] && ok "no daemons linger after flat/throttled launches" || bad "$c stray prted"
 
     fi   # have_nodes 5
+    banner "plm/ssh: the deadlock guard refuses exactly what holds sessions open"
+    # --debug-daemons, --debug-daemons-file and --leave-session-attached keep
+    # each daemon's ssh session open for the life of the job (setup_launch()
+    # withholds --daemonize), so with fewer launch slots than daemons the
+    # launch can never finish: the slots are never given back.  launch_daemons
+    # refuses that up front with "deadlock-params".  The guard used to test
+    # only --leave-session-attached, so --debug-daemons and
+    # --debug-daemons-file hung instead - and it also tested plm verbosity,
+    # which holds nothing open, so a merely verbose launch was refused.
+    cleanup_swarm
+    for opt in --debug-daemons --debug-daemons-file --leave-session-attached; do
+        bounded 60 RUN "prterun $opt --prtemca plm_ssh_num_concurrent 1 \
+                          --host node2:1,node3:1 -np 2 --map-by node hostname"
+        rc=$?
+        out=$(cat "$BOUT"); rm -f "$BOUT"
+        if [ "$rc" = 124 ]; then
+            bad "$opt with fewer launch slots than daemons hung instead of being refused"
+        elif [ "$rc" != 0 ] && echo "$out" | grep -q 'will cause the system to deadlock'; then
+            ok "$opt with fewer launch slots than daemons is refused (rc=$rc)"
+        else
+            bad "$opt with fewer launch slots than daemons was not refused (rc=$rc): $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        fi
+        echo "$out" | grep -q 'unable to reliably start one or more daemons' \
+            && bad "...and the refusal was followed by the daemon-launch checklist" \
+            || ok "...and nothing claims a daemon failed to start"
+        cleanup_swarm
+    done
+    bounded 90 RUN 'prterun --prtemca plm_base_verbose 1 --prtemca plm_ssh_num_concurrent 1 \
+                      --host node2:1,node3:1 -np 2 --map-by node hostname'
+    rc=$?
+    n=$(grep -cE '^node[23]$' "$BOUT"); rm -f "$BOUT"
+    [ "$rc" = 0 ] && [ "$n" = 2 ] \
+        && ok "a verbose launch with one launch slot runs (verbosity holds no session open)" \
+        || bad "a verbose launch with one launch slot did not run (rc=$rc, procs=$n)"
+    cleanup_swarm
     banner "plm/ssh: prted cmd line survives an mca value containing '='"
     # prte_plm_base_prted_append_basic_args replicates PRTE_MCA_*/PMIX_MCA_*
     # env vars onto the prted command line. Splitting those on every '='
@@ -10043,6 +12210,61 @@ gcc -o /root/staged_marker /root/staged_marker.c' >/dev/null 2>&1
     fi
     cleanup_swarm
 
+    banner "elastic DVM: a reservation released with no scheduler keeps its nodes"
+    # Releasing a reservation's nodes returns them to the scheduler - a
+    # shrink. With no scheduler there is nobody to return them to: they go
+    # back to the DVM's general pool with their daemons, whether one is
+    # released by name or the reservation ends with a disposition that would
+    # hand its nodes back. Taking a node out of the DVM is a release of a
+    # node of the general pool, by whoever may change the DVM.
+    #
+    # The reservation is a standing session, which persists until it is
+    # terminated: one an elastic grow makes ends when that tool does, and
+    # the tool leaves as soon as any job ends.
+    cleanup_swarm
+    RUN 'nohup prte --daemonize --prtemca prte_elastic_mode 1 >/tmp/prte.out 2>&1 & sleep 8' >/dev/null
+    if ! RUN 'pgrep -x prte >/dev/null'; then
+        bad "could not start an elastic DVM for the release cases"
+    else
+        RUN 'timeout 90 elastic grow node2:2,node3:2' >/dev/null 2>&1; sleep 3
+        out=$(RUN "timeout 60 $SESSCTL instantiate 4296 --hosts node2:2,node3:2 --inherit none" 2>&1)
+        if ! echo "$out" | grep -q PMIX_SUCCESS; then
+            bad "could not instantiate the session to release from: $(echo "$out" | tr '\n' ' ' | tail -c 200)"
+        else
+            # by node list: node3 leaves the session, not the DVM. No daemon
+            # goes, so no grow/shrink completion follows the answer - the
+            # answer is the whole of it (--no-wait)
+            out=$(RUN 'timeout 90 elastic shrink node3 --no-wait' 2>&1); sleep 3
+            echo "$out" | grep -q "PHASE 1.*PMIX_SUCCESS" \
+                || bad "releasing a reserved node failed: $(echo "$out" | tr '\n' ' ' | tail -c 200)"
+            [ "$(prted_count 3)" = 1 ] \
+                && ok "a node released from a reservation kept its daemon" \
+                || bad "releasing a reserved node shrank it out of the DVM"
+            out=$(RUN 'timeout 60 prun --host node3:2 -np 2 hostname' 2>&1)
+            [ "$(echo "$out" | grep -c '^node3$')" = 2 ] \
+                && ok "...and it is back in the general pool" \
+                || bad "a node released from a reservation is not usable: $(echo "$out" | tr '\n' ' ' | tail -c 200)"
+            # ending the session, whose disposition would hand node2 back
+            out=$(RUN "timeout 60 $SESSCTL terminate 4296" 2>&1); sleep 3
+            echo "$out" | grep -q PMIX_SUCCESS \
+                || bad "could not terminate session 4296: $(echo "$out" | tr '\n' ' ' | tail -c 200)"
+            [ "$(prted_count 2)" = 1 ] \
+                && ok "a session ended with no scheduler kept its nodes' daemons" \
+                || bad "ending a session with no scheduler shrank its nodes out of the DVM"
+            out=$(RUN 'timeout 60 prun --host node2:2 -np 2 hostname' 2>&1)
+            [ "$(echo "$out" | grep -c '^node2$')" = 2 ] \
+                && ok "...and its nodes are back in the general pool" \
+                || bad "a node of an ended session is not usable: $(echo "$out" | tr '\n' ' ' | tail -c 200)"
+            # a node of the general pool is still released from the DVM
+            out=$(RUN 'timeout 90 elastic shrink node2' 2>&1); sleep 3
+            [ "$(prted_count 2)" = 0 ] \
+                && ok "a node of the general pool is still shrunk out" \
+                || bad "releasing a general-pool node did not shrink it: $(echo "$out" | tr '\n' ' ' | tail -c 200)"
+        fi
+        RUN 'timeout -k 5 30 pterm' >/dev/null 2>&1
+    fi
+    cleanup_swarm
+
     banner "elastic DVM: a reservation torn down under a live job"
     # Tearing a reservation down RELEASES the prte_session_t: teardown
     # deregisters it from prte_sessions, which puts it beyond every later
@@ -10062,7 +12284,7 @@ gcc -o /root/staged_marker /root/staged_marker.c' >/dev/null 2>&1
     # (state_dvm's release path removes the job from session->jobs and hands
     # the session to prte_pmix_server_session_job_terminated). With the
     # job-side pointer borrowed rather than counted, that read is of freed
-    # memory and it takes the HNP with it.
+    # memory and the HNP faults.
     #
     # Gated on PMIX_CAP_TOOL_FINALIZED for the same reason the departing-tool
     # case above is: without it the host is never told the tool went, the
@@ -10182,6 +12404,47 @@ gcc -o /root/staged_marker /root/staged_marker.c' >/dev/null 2>&1
     cleanup_swarm
 
     fi   # have_nodes 5
+    banner "elastic DVM: re-grow a node the moment its shrink is reported done"
+    # The case above pauses between the shrink and the re-grow, and so cannot
+    # see this. A shrink used to be reported done - the phase-two event, and a
+    # scheduler's PMIX_SESSION_RETURNED - once every daemon had RECEIVED the
+    # shrink, while the departing daemon was still running: it lingers until
+    # its part of the broadcast's acknowledgement is through, and holds its
+    # node's PMIx session rendezvous until it exits. A grow onto the node in
+    # that window started a daemon that could not take the rendezvous and
+    # exited ("failed to report back"), and the DVM's broadcasts broke down
+    # after it. A scheduler always hits the window - it grants a returned node
+    # to whatever is waiting for it - and openpmix/prrte#2491 is this. The
+    # report now waits for the daemon to go, so a grow straight after it must
+    # start a daemon that joins: a job is run on it to show it did.
+    cleanup_swarm
+    RUN 'nohup prte --daemonize --prtemca prte_elastic_mode 1 >/tmp/prte.out 2>&1 & sleep 8' >/dev/null
+    if RUN 'pgrep -x prte >/dev/null'; then
+        RUN 'timeout 90 elastic grow node2:2,node3:2' >/dev/null 2>&1
+        out=$(RUN 'timeout 90 elastic shrink node3' 2>&1)
+        echo "$out" | grep -q PMIX_DVM_IS_READY && ok "shrink node3 was reported done" \
+                                               || bad "shrink node3 was never reported done"
+        [ "$(prted_count 3)" = 0 ] && ok "...once its daemon had gone" \
+                                   || bad "the shrink was reported done with node3's daemon still running"
+        ON 3 'rm -f /tmp/regrow.out' >/dev/null 2>&1
+        out=$(RUN "timeout 120 elastic grow node3:2 -- /bin/sh -c 'hostname > /tmp/regrow.out'" 2>&1)
+        echo "$out" | grep -q PMIX_DVM_IS_READY \
+            && ok "re-grow of node3 straight after the shrink completed" \
+            || bad "re-grow straight after the shrink failed: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        sleep 2
+        [ "$(ON 3 'cat /tmp/regrow.out 2>/dev/null' | tr -d '\r')" = node3 ] \
+            && ok "a job ran on the re-grown node" \
+            || bad "no job ran on the re-grown node"
+        RUN 'grep -q "failed to report back" /tmp/prte.out' \
+            && bad "a daemon failed to start: $(RUN 'grep -A6 "failed to report back" /tmp/prte.out' | tr '\n' ' ' | tail -c 250)" \
+            || ok "no daemon failed to start"
+        ON 3 'rm -f /tmp/regrow.out' >/dev/null 2>&1
+        RUN 'timeout -k 5 30 pterm' >/dev/null 2>&1
+    else
+        bad "could not start an elastic DVM for the immediate re-grow test"
+    fi
+    cleanup_swarm
+
     banner "elastic DVM: a job spanning a surviving daemon runs after grow/shrink/grow"
     # The daemon that was already up when the DVM grew has to learn the new
     # daemon's vpid, because odls walks EVERY proc of a job -- not just its own
@@ -10727,16 +12990,19 @@ gcc -o /root/staged_marker /root/staged_marker.c' >/dev/null 2>&1
             || bad "a directive-less request was not refused as malformed: $(echo "$out" | tr '\n' ' ' | tail -c 300)"
 
         # granted, then the launch fails: the allocation goes back before the
-        # spawn's own error is delivered, so the node it took is free again -
-        # the daemon leaving is what that looks like from outside
+        # spawn's own error is delivered, so the node it took is free again.
+        # This DVM has no scheduler to hand the node to, so it goes back to
+        # the general pool, daemon and all - free means a plain --host job
+        # with no allocation directive can use it
         out=$(RUN 'timeout 120 elastic spawnalloc node3:2 --req-id badexe -- /no/such/binary' 2>&1)
         echo "$out" | grep -q 'SPAWN FAILED: PMIX_ERR_JOB_FAILED_TO_LAUNCH' \
             && ok "a launch failure is reported as one, not as an allocation failure" \
             || bad "the launch failure was not reported: $(echo "$out" | tr '\n' ' ' | tail -c 300)"
         sleep 4
-        [ "$(prted_count 3)" = 0 ] \
-            && ok "the allocation it had obtained was handed back" \
-            || bad "the failed spawn is still holding its allocation"
+        out=$(RUN 'timeout 60 prun --host node3:2 -np 2 hostname' 2>&1)
+        [ "$(echo "$out" | grep -c '^node3$')" = 2 ] \
+            && ok "the allocation it had obtained was handed back to the general pool" \
+            || bad "the failed spawn is still holding its allocation: $(echo "$out" | tr '\n' ' ' | tail -c 200)"
         # ...and the node it gave back can be allocated again. This is the
         # half that a hand-rolled release used to break: the daemons were told
         # to go while the master still believed they were there, so the next
@@ -10747,6 +13013,58 @@ gcc -o /root/staged_marker /root/staged_marker.c' >/dev/null 2>&1
             || bad "re-allocating the released node failed: $(echo "$out" | tr '\n' ' ' | tail -c 300)"
         [ "$(prted_count 3)" = 1 ] && ok "with a daemon of its own the second time" \
                                    || bad "no daemon on the re-allocated node"
+
+        # The allocation is the job's, not the tool's that asked for it. A
+        # launcher that detaches leaves its job running, and the job has to
+        # keep its allocation once the launcher has gone - it used to end
+        # with the launcher, handing the job's nodes back while it was still
+        # running on them. While the job runs, a plain --host job cannot
+        # have its node; once it has ended, it can.
+        out=$(RUN 'timeout 120 elastic spawnalloc node3:2 --leave --req-id detached -- sleep 30' 2>&1)
+        echo "$out" | grep -q 'LEAVING while the job runs' \
+            && ok "a spawn that obtained its own allocation can leave while its job runs" \
+            || bad "the detaching spawn did not launch: $(echo "$out" | tr '\n' ' ' | tail -c 300)"
+        sleep 4
+        ON 3 "pgrep $PSOPT -x sleep" >/dev/null 2>&1 \
+            && ok "the job runs on after the tool that spawned it has gone" \
+            || bad "the detached job is not running on node3"
+        out=$(RUN 'timeout 60 prun --host node3:1 -np 1 hostname' 2>&1)
+        echo "$out" | grep -q '^node3$' \
+            && bad "the job's allocation ended with the tool that spawned it: $(echo "$out" | tr '\n' ' ' | tail -c 200)" \
+            || ok "and keeps its allocation: a job with no allocation cannot have its node"
+        for _ in $(seq 60); do
+            ON 3 "pgrep $PSOPT -x sleep" >/dev/null 2>&1 || break
+            sleep 1
+        done
+        sleep 4
+        out=$(RUN 'timeout 60 prun --host node3:2 -np 2 hostname' 2>&1)
+        [ "$(echo "$out" | grep -c '^node3$')" = 2 ] \
+            && ok "the allocation ended with the job, and its node is free again" \
+            || bad "the allocation outlived its job: $(echo "$out" | tr '\n' ' ' | tail -c 200)"
+
+        # A reservation the DVM makes for itself ends with the tool that
+        # asked for it - unless the request says it is separate
+        # (PMIX_ALLOC_CHILD_SEP), which used to be ignored: then it stands
+        # until it is released.
+        out=$(RUN 'timeout 120 elastic new node3:2 --req-id separate --child-sep true' 2>&1)
+        sid=$(echo "$out" | sed -n 's/^>>> ALLOC_ID //p' | tr -d '\r' | head -1)
+        [ -n "$sid" ] && ok "a separate allocation was granted, and its requester left" \
+                      || bad "the separate allocation was not granted: $(echo "$out" | tr '\n' ' ' | tail -c 300)"
+        sleep 3
+        out=$(RUN 'timeout 60 prun --host node3:1 -np 1 hostname' 2>&1)
+        echo "$out" | grep -q '^node3$' \
+            && bad "the separate allocation ended with its requester" \
+            || ok "...and is still held after it has gone"
+        if [ -n "$sid" ]; then
+            out=$(RUN "timeout 60 prun --alloc-id $sid -np 1 hostname" 2>&1)
+            echo "$out" | grep -q '^node3$' \
+                && ok "a job run later ran in it" \
+                || bad "no job could run in the separate allocation: $(echo "$out" | tr '\n' ' ' | tail -c 200)"
+            out=$(RUN "timeout 60 elastic release-id $sid --req-id rsep --no-wait" 2>&1)
+            echo "$out" | grep -q "PHASE 1.*SUCCESS" \
+                && ok "another tool released it by its id" \
+                || bad "the release was refused: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        fi
         RUN 'timeout -k 5 30 pterm' >/dev/null 2>&1
     else
         bad "could not start an elastic DVM for the PMIX_SPAWN_ALLOC test"
@@ -10799,7 +13117,17 @@ gcc -o /root/staged_marker /root/staged_marker.c' >/dev/null 2>&1
 
     phase test_session
 
+    phase test_seed_pool
+
+    phase test_sched_requests
+
+    phase test_sched_lifetime
+
     phase test_requesters
+
+    phase test_run_as
+
+    phase test_grow_authz
 
     phase test_tools
 
@@ -10903,6 +13231,20 @@ gcc -o /root/staged_marker /root/staged_marker.c' >/dev/null 2>&1
             [ "$(prted_count 1)" = 0 ] \
                 && ok "the controller refused to start without a key" \
                 || bad "controller started without a DVM key"
+        fi
+
+        # prte.conf names the key, the controller and the nodes, so it is
+        # read only if nobody but root or the daemon's own user could have
+        # written it.  One that anybody can write is refused, saying why.
+        if bootstrap_write_conf "node1" "node2,node3,node4" && \
+           bootstrap_vol "chmod 0666 $BOOT_CONF"; then
+            out=$(RUN 'timeout 40 prted --bootstrap 2>&1' || true)
+            echo "$out" | grep -q "can be written by anyone" \
+                && ok "a prte.conf anybody can write is refused with a diagnostic" \
+                || bad "a writable prte.conf was not refused: $(echo "$out" | tr '\n' ' ' | head -c 200)"
+            [ "$(prted_count 1)" = 0 ] \
+                && ok "the controller refused to start on it" \
+                || bad "controller started on a prte.conf anybody can write"
         fi
         bootstrap_restore_conf
         cleanup_swarm
@@ -11133,13 +13475,13 @@ test_macos() {
     fi
     rm -f "$BOUT"; macpk
 
-    banner "macOS: a rejected spawn request must not take the DVM down"
+    banner "macOS: the DVM keeps running after a rejected spawn request"
     # The HNP unpacks a job object from a spawn request before validating
     # anything about it, so a request it then rejects exercises the error path
     # that answers the requester and disposes of that half-built job. The DVM
-    # has to survive it: a persistent DVM that dies on one bad prun takes
-    # every other job on the machine with it. Single host is enough - the
-    # request is rejected at the HNP, before any daemon is involved.
+    # has to keep running and launching jobs afterwards. Single host is
+    # enough - the request is rejected at the HNP, before any daemon is
+    # involved.
     macpk; sleep 1
     bounded 60 "$B/prte" --daemonize; sleep 3
     if mypgrep prte; then

@@ -63,6 +63,7 @@
 #include "src/util/prte_show_help.h"
 
 #include "src/hwloc/hwloc-internal.h"
+#include "src/hwloc/pmix_hwloc.h"
 
 bool prte_hwloc_base_core_cpus(hwloc_topology_t topo)
 {
@@ -93,6 +94,27 @@ bool prte_hwloc_base_core_cpus(hwloc_topology_t topo)
 bool prte_hwloc_base_has_cores(hwloc_topology_t topo)
 {
     return (NULL != hwloc_get_obj_by_type(topo, HWLOC_OBJ_CORE, 0));
+}
+
+hwloc_obj_t prte_hwloc_base_host_bridge(hwloc_obj_t obj)
+{
+    /* Climb the I/O tree.  hwloc records a PCI root as a bridge whose
+     * upstream side is the host; everything else on the way up is a PCI
+     * function, a PCI-to-PCI bridge (a switch port), or the OS device we
+     * started from.  Anything else means we have left the I/O tree without
+     * finding one, which is an answer too: no recorded root complex. */
+    while (NULL != obj) {
+        if (HWLOC_OBJ_BRIDGE == obj->type
+            && HWLOC_OBJ_BRIDGE_HOST == obj->attr->bridge.upstream_type) {
+            return obj;
+        }
+        if (HWLOC_OBJ_BRIDGE != obj->type && HWLOC_OBJ_PCI_DEVICE != obj->type
+            && HWLOC_OBJ_OS_DEVICE != obj->type) {
+            return NULL;
+        }
+        obj = obj->parent;
+    }
+    return NULL;
 }
 
 /*
@@ -156,9 +178,8 @@ static bool parse_cpu_id(const char *str, int *id)
     return true;
 }
 
-hwloc_cpuset_t prte_hwloc_base_generate_cpuset(hwloc_topology_t topo,
-                                               bool use_hwthread_cpus,
-                                               char **cpulist)
+hwloc_cpuset_t prte_hwloc_base_generate_cpuset(const pmix_nspace_t nspace, hwloc_topology_t topo,
+                                               bool use_hwthread_cpus, char **cpulist)
 {
     hwloc_cpuset_t avail = NULL, pucpus, res;
     char **ranges = NULL, **range = NULL;
@@ -223,7 +244,7 @@ hwloc_cpuset_t prte_hwloc_base_generate_cpuset(hwloc_topology_t topo,
             break;
         }
         if (bad) {
-            prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-prte-hwloc-base.txt", "unfound-cpu", true,
+            prte_show_help(nspace, "help-prte-hwloc-base.txt", "unfound-cpu", true,
                            *cpulist, ranges[idx],
                            use_hwthread_cpus ? "hwthread" : "core");
             PMIx_Argv_free(ranges);
@@ -375,7 +396,7 @@ void prte_hwloc_base_setup_summary(hwloc_topology_t topo)
  *
  * NEVER returns NULL. Every caller assigns the result straight to
  * prte_node_t.available, which the mapper copies and intersects without
- * checking - a NULL there took the HNP down with a segfault inside hwloc
+ * checking - hwloc dereferenced a NULL there and the HNP segfaulted
  * (prte_rmaps_base_get_target_nodes -> hwloc_bitmap_copy). When the DVM's
  * cpu-set cannot be resolved against this node's topology, the honest answer
  * is that the node contributes no cpus: generate_cpuset() has already told
@@ -396,7 +417,8 @@ hwloc_cpuset_t prte_hwloc_base_filter_cpus(hwloc_topology_t topo)
 
     } else {
         PMIX_OUTPUT_VERBOSE((5, prte_hwloc_base_output, "hwloc:base: filtering cpuset"));
-        avail = prte_hwloc_base_generate_cpuset(topo, prte_hwloc_default_use_hwthread_cpus,
+        avail = prte_hwloc_base_generate_cpuset(PRTE_PROC_MY_NAME->nspace, topo,
+                                                prte_hwloc_default_use_hwthread_cpus,
                                                 &prte_hwloc_default_cpu_list);
         if (NULL == avail) {
             avail = hwloc_bitmap_alloc();
@@ -405,6 +427,34 @@ hwloc_cpuset_t prte_hwloc_base_filter_cpus(hwloc_topology_t topo)
     }
 
     return avail;
+}
+
+bool prte_hwloc_base_allowed_cpus_match(hwloc_topology_t topo, const char *cpus,
+                                        char **topo_cpus)
+{
+    hwloc_const_cpuset_t allowed;
+    hwloc_cpuset_t reported;
+    bool match = false;
+
+    if (NULL != topo_cpus) {
+        *topo_cpus = NULL;
+    }
+    if (NULL == topo) {
+        return false;
+    }
+    allowed = hwloc_topology_get_allowed_cpuset(topo);
+    if (NULL != cpus && NULL != (reported = hwloc_bitmap_alloc())) {
+        if (0 == hwloc_bitmap_list_sscanf(reported, cpus)) {
+            match = hwloc_bitmap_isequal(reported, allowed);
+        }
+        hwloc_bitmap_free(reported);
+    }
+    if (!match && NULL != topo_cpus) {
+        if (0 > hwloc_bitmap_list_asprintf(topo_cpus, allowed)) {
+            *topo_cpus = NULL;
+        }
+    }
+    return match;
 }
 
 static void fill_cache_line_size(void)
@@ -480,6 +530,14 @@ int prte_hwloc_base_get_topology(void)
             PRTE_ERROR_LOG(PRTE_ERR_NOT_SUPPORTED);
             return PRTE_ERR_NOT_SUPPORTED;
         }
+        /* An hwloc built without NVML finds NVIDIA GPUs but cannot name
+         * them, and mapping by GPU refuses a GPU it cannot name.  The driver
+         * publishes each GPU's identity anyway, so record it now - on the
+         * topology this node just sensed, and before it is sent to the HNP,
+         * which is where the refusal is decided.  Never on the file branch
+         * below: an identity read here would be stamped onto a machine
+         * described by somebody else's file. */
+        (void) pmix_hwloc_add_driver_identities(prte_hwloc_topology, NULL);
     } else {
         pmix_output_verbose(1, prte_hwloc_base_output,
                             "hwloc:base loading topology from file %s",
@@ -811,7 +869,11 @@ static int package_core_to_cpu_set(char *package_core_list, hwloc_topology_t top
     hwloc_obj_type_t obj_type = HWLOC_OBJ_CORE;
 
     package_core = PMIx_Argv_split(package_core_list, ':');
-    if (NULL == package_core || !parse_cpu_id(package_core[0], &package_id)) {
+    /* "P0:" splits to the package alone, and the loop below then has nothing
+     * to add - so it came back as success with an empty mask, a binding to
+     * no cpus at all. The whole package is spelled "P0" or "P0:*". */
+    if (NULL == package_core || NULL == package_core[1] ||
+        !parse_cpu_id(package_core[0], &package_id)) {
         PMIx_Argv_free(package_core);
         return PRTE_ERR_BAD_PARAM;
     }
@@ -939,8 +1001,15 @@ int prte_hwloc_base_cpu_list_parse(const char *slot_str, hwloc_topology_t topo,
 
     pmix_output_verbose(5, prte_hwloc_base_output, "slot assignment: slot_list == %s", slot_str);
 
-    /* split at ';' */
+    /* split at ';'. PMIx_Argv_split() returns NULL, not an empty array, for
+     * a string with no tokens in it - and the length test above does not
+     * catch that, because ";" is one character long. Every split below can
+     * produce the same NULL from a different input ("P", ","), so each
+     * result is checked before it is indexed. */
     item = PMIx_Argv_split(slot_str, ';');
+    if (NULL == item) {
+        return PRTE_ERR_BAD_PARAM;
+    }
 
     /* start with a clean mask */
     hwloc_bitmap_zero(cpumask);
@@ -961,6 +1030,11 @@ int prte_hwloc_base_cpu_list_parse(const char *slot_str, hwloc_topology_t topo,
                  * Skip the P and look for ranges
                  */
                 rngs = PMIx_Argv_split(&item[i][1], ',');
+                if (NULL == rngs) {
+                    /* a bare "P" (or "P,") names no package */
+                    PMIx_Argv_free(item);
+                    return PRTE_ERR_BAD_PARAM;
+                }
                 for (j = 0; NULL != rngs[j]; j++) {
                     if (PRTE_SUCCESS != (rc = package_to_cpu_set(rngs[j], topo, cpumask))) {
                         PMIx_Argv_free(rngs);
@@ -983,6 +1057,11 @@ int prte_hwloc_base_cpu_list_parse(const char *slot_str, hwloc_topology_t topo,
             }
         } else {
             rngs = PMIx_Argv_split(item[i], ',');
+            if (NULL == rngs) {
+                /* an item of nothing but commas names no cpu */
+                PMIx_Argv_free(item);
+                return PRTE_ERR_BAD_PARAM;
+            }
             for (k = 0; NULL != rngs[k]; k++) {
                 /* just a core specification - see if one or a range was given */
                 range = PMIx_Argv_split(rngs[k], '-');

@@ -41,6 +41,7 @@
 #endif /* HAVE_SYS_TIME_H */
 #include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <string.h>
 
@@ -221,8 +222,7 @@ void prte_plm_base_daemons_reported(int fd, short args, void *cbdata)
     /* every path that admits a job to the launch machinery gives it a session
      * (the default one if nothing more specific), but this handler runs for
      * the daemon job too and is reached from several states - so treat a
-     * missing session as "the default pool" rather than dereferencing NULL
-     * and taking the whole DVM down with it */
+     * missing session as "the default pool" rather than dereferencing NULL */
     session = (NULL != caddy->jdata->session) ? caddy->jdata->session : prte_default_session;
     if (NULL == session || NULL == session->nodes) {
         PRTE_ERROR_LOG(PRTE_ERR_NOT_FOUND);
@@ -281,8 +281,9 @@ void prte_plm_base_allocation_complete(int fd, short args, void *cbdata)
         caddy->jdata->state = PRTE_JOB_STATE_ALLOCATION_COMPLETE;
         rc = prte_plm_base_setup_virtual_machine(caddy->jdata);
         if (PRTE_SUCCESS != rc) {
+            /* nothing has been launched (see the launchers' cleanup paths) */
             PRTE_ERROR_LOG(rc);
-            PRTE_ACTIVATE_JOB_STATE(caddy->jdata, PRTE_JOB_STATE_FAILED_TO_START);
+            PRTE_ACTIVATE_JOB_STATE(caddy->jdata, PRTE_JOB_STATE_NEVER_LAUNCHED);
             PMIX_RELEASE(caddy);
             return;
         }
@@ -299,7 +300,7 @@ void prte_plm_base_allocation_complete(int fd, short args, void *cbdata)
         if (NULL == node) {
             // should never happen
             PRTE_ERROR_LOG(PRTE_ERR_NOT_FOUND);
-            PRTE_ACTIVATE_JOB_STATE(caddy->jdata, PRTE_JOB_STATE_FAILED_TO_START);
+            PRTE_ACTIVATE_JOB_STATE(caddy->jdata, PRTE_JOB_STATE_NEVER_LAUNCHED);
             PMIX_RELEASE(caddy);
             return;
         }
@@ -815,7 +816,6 @@ void prte_plm_base_setup_job(int fd, short args, void *cbdata)
     prte_state_caddy_t *caddy = (prte_state_caddy_t *) cbdata;
     prte_timer_t *timer = NULL;
     int time, *tp;
-    size_t n;
     PRTE_HIDE_UNUSED_PARAMS(fd, args);
 
     PMIX_ACQUIRE_OBJECT(caddy);
@@ -874,30 +874,6 @@ void prte_plm_base_setup_job(int fd, short args, void *cbdata)
      * catch-up has gone out) would reach every daemon as a procless copy and
      * launch nowhere but here.  Cleared by prte_plm_base_send_launch_msg. */
     PRTE_FLAG_SET(caddy->jdata, PRTE_JOB_FLAG_LAUNCH_PENDING);
-
-    /* Now - and only now - is the job recorded as an owner of the
-     * reservation(s) it was cleared to run in.  That grant is what lets it
-     * spawn further jobs onto those nodes, and nothing ever removes an
-     * owner, so it waits until the job is known to be launching: a request
-     * rejected in the command processor (a failed add-hosts, a malformed
-     * spawn allocation) must not have made itself an owner on its way out.
-     *
-     * It also has to be a real namespace.  Granting it at request-vetting
-     * time, back when the job was not named until this function ran,
-     * recorded an EMPTY namespace as an owner - and an empty namespace
-     * matches every other one (PMIx_Check_nspace treats it as a wildcard),
-     * so the first job spawned into a reservation quietly opened that
-     * reservation to every namespace in the DVM.  The job is named at the
-     * DVM's door now, and prte_session_add_owner refuses an empty namespace
-     * outright.  Both calls are no-ops for the default session, which
-     * everyone may use. */
-    if (NULL != caddy->jdata->target_sessions) {
-        for (n = 0; n < caddy->jdata->num_target_sessions; n++) {
-            prte_session_add_owner(caddy->jdata->target_sessions[n], caddy->jdata->nspace);
-        }
-    } else if (NULL != caddy->jdata->session) {
-        prte_session_add_owner(caddy->jdata->session, caddy->jdata->nspace);
-    }
 
     /* if the spawn operation has a timeout assigned to it, setup the timer for it */
     tp = &time;
@@ -1604,13 +1580,18 @@ void prte_plm_base_post_launch(int fd, short args, void *cbdata)
         } else if (0 == strcmp(file, "+")) {
             fp = stderr;
         } else {
-            /* attempt to open the specified file */
-            fp = prte_output_file_open(file, 0666, NULL);
+            /* written here into a temporary file of ours, and then copied to
+             * the file named by a child acting as the job's owner, who named
+             * it - so neither the open nor the write of a path on a
+             * filesystem that has stopped answering can hold the master for
+             * longer than PMIx's pmix_runas_timeout (prte_output_file_write_as) */
+            fp = tmpfile();
             if (NULL == fp) {
                 pmix_output(0, "Unable to open file %s for output of proctable: %s", file,
                             strerror(errno));
                 goto next;
             }
+            (void) fcntl(fileno(fp), F_SETFD, FD_CLOEXEC);
         }
         for (n=0; n < jdata->procs->size; n++) {
             proc = (prte_proc_t*)pmix_pointer_array_get_item(jdata->procs, n);
@@ -1629,6 +1610,15 @@ void prte_plm_base_post_launch(int fd, short args, void *cbdata)
                     proc->name.rank, proc->node->name, app->app, (long) proc->pid);
         }
         if (stdout != fp && stderr != fp) {
+            uid_t fuid;
+            gid_t fgid;
+
+            prte_pmix_server_job_user(jdata, &fuid, &fgid);
+            if (0 != prte_output_file_write_as(file, 0666, fuid, fgid, fp)) {
+                pmix_output(0, "Unable to write file %s for output of proctable: %s", file,
+                            (ETIMEDOUT == errno) ? "the write did not finish in time"
+                                                 : strerror(errno));
+            }
             fclose(fp);
         }
     }
@@ -1642,10 +1632,12 @@ next:
         file = NULL;
     }
 
-    /* The job is running, so an allocation obtained for it is now the job's
-     * to hold: drop the note that says we still owe it a release.  From here
-     * its disposition is the ordinary one for a reservation - the inheritance
-     * rules applied when the owning namespace ends. */
+    /* The job is running: drop the note that says we still owe its
+     * allocation a release.  A reservation made for the allocation has been
+     * the job's since it was made (ras_base_give_to_spawned_job), so from
+     * here it ends with the job by the ordinary rules for a reservation -
+     * the inheritance disposition applied when its owning namespace ends -
+     * however long whoever asked for the spawn stays. */
     prte_remove_attribute(&jdata->attributes, PRTE_JOB_SPAWN_ALLOC_ID);
 
     /* notify the spawn requestor - the status is a PMIx one, as every
@@ -1693,15 +1685,210 @@ void prte_plm_base_registered(int fd, short args, void *cbdata)
     PMIX_RELEASE(caddy);
 }
 
+/* Under --uniform-nodes, hand every daemon's node the topology a daemon
+ * reported, after checking that the node may use the cpus that topology
+ * says it may.
+ *
+ * All the daemon nodes are declared identical, so they must all point at
+ * the topology reported by a DAEMON - not at our own, as prterun may be
+ * executing somewhere else entirely (e.g., a login node). Normally that is
+ * daemon rank=1, the only daemon that reports a topology under homo_nodes.
+ * However, rank 1 need not still exist - an elastic shrink can remove it -
+ * so take the topology from the first daemon that is still ALIVE and has
+ * one. The survivors inherited rank 1's topology when they reported in, so
+ * a daemon launched by a later grow (which reports no topology of its own,
+ * as it is not rank 1) still inherits the correct one.
+ *
+ * The aliveness test is what makes that fallback mean anything. A shrink
+ * deliberately keeps the departed daemon's proc object in the array -
+ * daemon vpids are never reused, so its rank stays reserved - and only
+ * unsets ALIVE and marks it TERMINATED. It leaves the proc's ->node
+ * back-pointer, and that node keeps the topology it was given. Scanning
+ * without checking ALIVE would therefore keep sourcing the topology from a
+ * daemon that left the DVM, which is both wrong in principle and
+ * indistinguishable from the hardcoded rank-1 behavior this replaced.
+ *
+ * Identical hardware is not the whole of "identical", though. The topology
+ * a daemon reports holds only the cpus it may use - hwloc leaves out those
+ * a cgroup or cpuset denies it - and a scheduler that gives a job part of
+ * each node (a Slurm job that does not hold whole nodes, under task/cgroup)
+ * confines each node's daemon to a different set. Handing such a node
+ * another's topology maps and binds its processes to cpus it may not use:
+ * the binding fails, and unless it was required the processes run unbound
+ * without a word. So every daemon that reports no topology reports its
+ * cpus instead (PRTE_NODE_REPORTED_CPUS), and a node whose cpus differ is
+ * refused here, whether or not our own node is in the allocation. The
+ * attribute is consumed by the check, so a node that reports again is
+ * checked again.
+ *
+ * A node a grow is adding is a different matter from one the DVM was formed
+ * with. Refusing it need not cost the DVM: the grow is rolled back, exactly
+ * as when one of its daemons fails to start, and whoever asked for it is
+ * told it failed. That is done only when every refused node is a target of
+ * a grow still in flight, and only once the DVM has formed - in elastic mode
+ * the bring-up is recorded as a campaign too, and rolling it back would take
+ * every daemon with it. A refused node of the DVM itself (one reporting
+ * again) still fails it, as before.
+ *
+ * Returns PRTE_SUCCESS - with *rolled_back set if refused nodes were rolled
+ * back out of the DVM - PRTE_ERR_NOT_FOUND when no daemon has a topology to
+ * hand out (nothing is changed), PRTE_ERR_SILENT when a node was refused and
+ * the launch must fail (the user has been told), or another error when the
+ * check could not be completed. */
+typedef struct {
+    prte_proc_t *daemon;
+    char *cpus;
+    char *theirs;
+} uniform_refusal_t;
+
+static prte_grow_campaign_t *grow_campaign_of(pmix_rank_t rank);
+static void grow_campaign_failed(prte_grow_campaign_t *camp, pmix_rank_t trigger);
+static void grow_refusal_tell(prte_grow_campaign_t *camp, bool tell_cached, const char *node,
+                              const char *cpus, const char *src, const char *theirs);
+
+static int uniform_topology(prte_job_t *daemons, bool *rolled_back)
+{
+    prte_proc_t *daemon, *srcd = NULL;
+    prte_topology_t *t = NULL;
+    prte_grow_campaign_t *camp;
+    uniform_refusal_t *refused = NULL;
+    pmix_rank_t j;
+    char *cpus, *theirs;
+    int n, nrefused = 0;
+    bool grow, tell_cached;
+
+    *rolled_back = false;
+    for (j = 1; j < daemons->num_procs; j++) {
+        daemon = (prte_proc_t *) pmix_pointer_array_get_item(daemons->procs, j);
+        if (NULL == daemon || !PRTE_FLAG_TEST(daemon, PRTE_PROC_FLAG_ALIVE) ||
+            NULL == daemon->node || NULL == daemon->node->topology) {
+            continue;
+        }
+        t = daemon->node->topology;
+        srcd = daemon;
+        break;
+    }
+    if (NULL == t) {
+        // no daemon has a topology - we have nothing to propagate and
+        // must not substitute our own, so leave things be
+        return PRTE_ERR_NOT_FOUND;
+    }
+    for (j = 1; j < daemons->num_procs; j++) {
+        daemon = (prte_proc_t *) pmix_pointer_array_get_item(daemons->procs, j);
+        if (NULL == daemon || daemon == srcd || !PRTE_FLAG_TEST(daemon, PRTE_PROC_FLAG_ALIVE) ||
+            NULL == daemon->node) {
+            /* a departed daemon's node is no longer part of the DVM -
+             * do not hand it a topology reference to hold */
+            continue;
+        }
+        cpus = NULL;
+        if (prte_get_attribute(&daemon->node->attributes, PRTE_NODE_REPORTED_CPUS,
+                               (void **) &cpus, PMIX_STRING)) {
+            prte_remove_attribute(&daemon->node->attributes, PRTE_NODE_REPORTED_CPUS);
+            theirs = NULL;
+            if (!prte_hwloc_base_allowed_cpus_match(t->topo, cpus, &theirs)) {
+                /* say nothing yet: what is said, and done, depends on
+                 * whether every refused node belongs to a grow */
+                if (NULL == refused) {
+                    refused = (uniform_refusal_t *) calloc(daemons->num_procs,
+                                                           sizeof(uniform_refusal_t));
+                    if (NULL == refused) {
+                        free(theirs);
+                        free(cpus);
+                        return PRTE_ERR_OUT_OF_RESOURCE;
+                    }
+                }
+                refused[nrefused].daemon = daemon;
+                refused[nrefused].cpus = cpus;
+                refused[nrefused].theirs = theirs;
+                ++nrefused;
+                // keep going, so every such node is named
+                continue;
+            }
+            free(cpus);
+        }
+        if (daemon->node->topology == t) {
+            // already inherited it - recomputing the cpu filter from
+            // the same topology would just yield the same bitmap
+            continue;
+        }
+        /* the node holds a counted reference to its topology, so
+         * drop the old one and take a reference on the new */
+        if (NULL != daemon->node->topology) {
+            PMIX_RELEASE(daemon->node->topology);
+        }
+        PMIX_RETAIN(t);
+        daemon->node->topology = t;
+        /* update the node's available processors */
+        if (NULL != daemon->node->available) {
+            hwloc_bitmap_free(daemon->node->available);
+        }
+        daemon->node->available = prte_hwloc_base_filter_cpus(t->topo);
+    }
+    if (0 == nrefused) {
+        return PRTE_SUCCESS;
+    }
+
+    grow = prte_elastic_mode && prte_dvm_started;
+    for (n = 0; grow && n < nrefused; n++) {
+        if (NULL == grow_campaign_of(refused[n].daemon->name.rank)) {
+            grow = false;
+        }
+    }
+    /* The jobs parked waiting on a grow are failed once no grow remains (see
+     * grow_failed_release_cache), so they are owed the reason only if every
+     * grow in flight is about to be rolled back - otherwise the one they wait
+     * on may yet succeed. */
+    tell_cached = grow;
+    PMIX_LIST_FOREACH(camp, &prte_grow_campaigns, prte_grow_campaign_t) {
+        if (!tell_cached) {
+            break;
+        }
+        for (n = 0; n < nrefused; n++) {
+            if (camp == grow_campaign_of(refused[n].daemon->name.rank)) {
+                break;
+            }
+        }
+        tell_cached = (n < nrefused);
+    }
+    for (n = 0; n < nrefused; n++) {
+        cpus = (NULL == refused[n].cpus) ? "(unknown)" : refused[n].cpus;
+        theirs = (NULL == refused[n].theirs) ? "(unknown)" : refused[n].theirs;
+        if (grow) {
+            /* before the rollback, which answers the jobs waiting on the
+             * grow - a tool told it failed may be gone before a reason
+             * sent after that reaches it */
+            grow_refusal_tell(grow_campaign_of(refused[n].daemon->name.rank), tell_cached,
+                              refused[n].daemon->node->name, cpus, srcd->node->name, theirs);
+        } else {
+            prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-prte-runtime.txt",
+                           "uniform-nodes-cpus-mismatch", true,
+                           refused[n].daemon->node->name, cpus, srcd->node->name, theirs);
+        }
+        free(refused[n].cpus);
+        free(refused[n].theirs);
+    }
+    if (grow) {
+        /* a campaign is gone once rolled back, so a second refused node of
+         * the same grow finds none */
+        for (n = 0; n < nrefused; n++) {
+            camp = grow_campaign_of(refused[n].daemon->name.rank);
+            if (NULL != camp) {
+                grow_campaign_failed(camp, PMIX_RANK_INVALID);
+            }
+        }
+        *rolled_back = true;
+    }
+    free(refused);
+    return grow ? PRTE_SUCCESS : PRTE_ERR_SILENT;
+}
+
 /* daemons callback when they start - need to listen for them */
 static void progress_daemons(prte_job_t *daemons,
                              bool show_progress)
 {
-    int i;
+    int i, rc;
     prte_job_t *jdata;
-    prte_proc_t *daemon;
-    prte_topology_t *t;
-    pmix_rank_t j, src;
 
     if (show_progress &&
         (0 == daemons->num_reported % 100 ||
@@ -1715,6 +1902,29 @@ static void progress_daemons(prte_job_t *daemons,
 
     if (daemons->num_procs == daemons->num_reported) {
         bool oneactivated = false;
+
+        /* settle the nodes' topologies before anything is told the
+         * daemons are in, so a refused node is never mapped onto */
+        if (prte_homo_nodes && 1 < daemons->num_procs) {
+            bool rolled_back;
+
+            rc = uniform_topology(daemons, &rolled_back);
+            if (PRTE_ERR_NOT_FOUND == rc) {
+                PRTE_ERROR_LOG(rc);
+            } else if (PRTE_SUCCESS != rc) {
+                if (PRTE_ERR_SILENT != rc) {
+                    PRTE_ERROR_LOG(rc);
+                }
+                PRTE_ACTIVATE_JOB_STATE(daemons, PRTE_JOB_STATE_FAILED_TO_START);
+                return;
+            } else if (rolled_back && pmix_list_is_empty(&prte_grow_campaigns)) {
+                /* the refused grow was all that was being launched, and
+                 * its rollback has answered everyone waiting on it - the
+                 * same place a grow whose daemon failed to start ends */
+                return;
+            }
+        }
+
         daemons->state = PRTE_JOB_STATE_DAEMONS_REPORTED;
         /* activate the daemons_reported state for all jobs
          * whose daemons were launched
@@ -1733,75 +1943,6 @@ static void progress_daemons(prte_job_t *daemons,
             /* must be launching a DVM - activate the state */
             PRTE_ACTIVATE_JOB_STATE(daemons, PRTE_JOB_STATE_DAEMONS_REPORTED);
         }
-        if (prte_homo_nodes && 1 < daemons->num_procs) {
-            // all the daemon nodes are declared identical, so they must all
-            // point at the topology reported by a DAEMON - not at our own,
-            // as prterun may be executing somewhere else entirely (e.g., a
-            // login node). Normally that is daemon rank=1, the only daemon
-            // that reports a topology under homo_nodes. However, rank 1 need
-            // not still exist - an elastic shrink can remove it - so take the
-            // topology from the first daemon that is still ALIVE and has one.
-            // The survivors inherited rank 1's topology when they reported in,
-            // so a daemon launched by a later grow (which reports no topology
-            // of its own, as it is not rank 1) still inherits the correct one.
-            //
-            // The aliveness test is what makes that fallback mean anything. A
-            // shrink deliberately keeps the departed daemon's proc object in
-            // the array - daemon vpids are never reused, so its rank stays
-            // reserved - and only unsets ALIVE and marks it TERMINATED. It
-            // leaves the proc's ->node back-pointer, and that node keeps the
-            // topology it was given. Scanning without checking ALIVE would
-            // therefore keep sourcing the topology from a daemon that left the
-            // DVM, which is both wrong in principle and indistinguishable from
-            // the hardcoded rank-1 behavior this replaced.
-            t = NULL;
-            src = PMIX_RANK_INVALID;
-            for (j = 1; j < daemons->num_procs; j++) {
-                daemon = (prte_proc_t *) pmix_pointer_array_get_item(daemons->procs, j);
-                if (NULL == daemon || !PRTE_FLAG_TEST(daemon, PRTE_PROC_FLAG_ALIVE) ||
-                    NULL == daemon->node || NULL == daemon->node->topology) {
-                    continue;
-                }
-                t = daemon->node->topology;
-                src = j;
-                break;
-            }
-            if (NULL == t) {
-                // no daemon has a topology - we have nothing to propagate and
-                // must not substitute our own, so leave things be
-                PRTE_ERROR_LOG(PRTE_ERR_NOT_FOUND);
-                return;
-            }
-            for (j = 1; j < daemons->num_procs; j++) {
-                if (j == src) {
-                    continue;
-                }
-                daemon = (prte_proc_t *) pmix_pointer_array_get_item(daemons->procs, j);
-                if (NULL == daemon || !PRTE_FLAG_TEST(daemon, PRTE_PROC_FLAG_ALIVE) ||
-                    NULL == daemon->node) {
-                    /* a departed daemon's node is no longer part of the DVM -
-                     * do not hand it a topology reference to hold */
-                    continue;
-                }
-                if (daemon->node->topology == t) {
-                    // already inherited it - recomputing the cpu filter from
-                    // the same topology would just yield the same bitmap
-                    continue;
-                }
-                /* the node holds a counted reference to its topology, so
-                 * drop the old one and take a reference on the new */
-                if (NULL != daemon->node->topology) {
-                    PMIX_RELEASE(daemon->node->topology);
-                }
-                PMIX_RETAIN(t);
-                daemon->node->topology = t;
-                /* update the node's available processors */
-                if (NULL != daemon->node->available) {
-                    hwloc_bitmap_free(daemon->node->available);
-                }
-                daemon->node->available = prte_hwloc_base_filter_cpus(t->topo);
-            }
-        }
     }
 }
 
@@ -1818,6 +1959,7 @@ void prte_plm_base_daemon_callback(int status, pmix_proc_t *sender, pmix_data_bu
     bool found, show_progress;
     char *alias;
     char *nodename = NULL;
+    char *cpus = NULL;
     pmix_byte_object_t pbo, bo;
     bool compressed;
     pmix_data_buffer_t datbuf, *data;
@@ -1859,7 +2001,7 @@ void prte_plm_base_daemon_callback(int status, pmix_proc_t *sender, pmix_data_bu
          * the name, the aliases, the topology, the launched flag. setup_vm
          * links the two when it creates the daemon, so a missing node means
          * this is not a daemon we launched; say so rather than dereferencing
-         * NULL and taking the HNP down with it */
+         * NULL */
         if (NULL == daemon->node) {
             PRTE_ERROR_LOG(PRTE_ERR_NOT_FOUND);
             prted_failed_launch = true;
@@ -1906,38 +2048,6 @@ void prte_plm_base_daemon_callback(int status, pmix_proc_t *sender, pmix_data_bu
             free(daemon->rml_uri);
         }
         daemon->rml_uri = strdup(cnctinfo.data.string);
-        PMIX_VALUE_DESTRUCT(&cnctinfo);
-
-        /* unload the rendezvous URI of that node's PMIx server. Nothing in
-         * PRRTE connects to it - daemons talk over the RML, using the URI
-         * above. We record it so that a TOOL can ask us where the server on
-         * a given node is (a hostname- or nodeid-qualified PMIX_SERVER_URI
-         * query). Storing it against the daemon's name is what makes that
-         * query work: it fetches with PMIx_Get() keyed on exactly this
-         * name, the same way the PMIX_PROC_URI above is fetched.
-         *
-         * A daemon that could not report one packs a NULL, which is not an
-         * error - the query then answers NOT_FOUND for that node, as it did
-         * for every node before this was collected at all. */
-        PMIX_VALUE_CONSTRUCT(&cnctinfo);
-        cnctinfo.type = PMIX_STRING;
-        idx = 1;
-        ret = PMIx_Data_unpack(NULL, buffer, &cnctinfo.data.string, &idx, PMIX_STRING);
-        if (PMIX_SUCCESS != ret) {
-            PMIX_ERROR_LOG(ret);
-            PMIX_VALUE_DESTRUCT(&cnctinfo);
-            prted_failed_launch = true;
-            goto CLEANUP;
-        }
-        if (NULL != cnctinfo.data.string) {
-            ret = PMIx_Store_internal(&dname, PMIX_SERVER_URI, &cnctinfo);
-            if (PMIX_SUCCESS != ret) {
-                PMIX_ERROR_LOG(ret);
-                PMIX_VALUE_DESTRUCT(&cnctinfo);
-                prted_failed_launch = true;
-                goto CLEANUP;
-            }
-        }
         PMIX_VALUE_DESTRUCT(&cnctinfo);
 
         /* unpack the node name */
@@ -2003,6 +2113,33 @@ void prte_plm_base_daemon_callback(int status, pmix_proc_t *sender, pmix_data_bu
             }
             PMIx_Argv_free(dalias);
             free(alias);
+        }
+
+        /* unpack the cpus the daemon may use. Every daemon sends them, but
+         * they only need keeping where no topology follows: under
+         * --uniform-nodes this node is about to be handed another node's
+         * topology, and progress_daemons() checks that the two agree once
+         * the one being handed out is known - which daemon 1's report need
+         * not have arrived to tell us yet */
+        idx = 1;
+        ret = PMIx_Data_unpack(NULL, buffer, &cpus, &idx, PMIX_STRING);
+        if (PMIX_SUCCESS != ret) {
+            PMIX_ERROR_LOG(ret);
+            prted_failed_launch = true;
+            goto CLEANUP;
+        }
+        if (prte_homo_nodes && 1 != daemon->name.rank && NULL != cpus) {
+            /* a daemon can report in more than once, so replace, never add */
+            prte_remove_attribute(&daemon->node->attributes, PRTE_NODE_REPORTED_CPUS);
+            ret = prte_set_attribute(&daemon->node->attributes, PRTE_NODE_REPORTED_CPUS,
+                                     PRTE_ATTR_LOCAL, cpus, PMIX_STRING);
+            if (PRTE_SUCCESS != ret) {
+                PRTE_ERROR_LOG(ret);
+                prted_failed_launch = true;
+                goto CLEANUP;
+            }
+        } else {
+            prte_remove_attribute(&daemon->node->attributes, PRTE_NODE_REPORTED_CPUS);
         }
 
         if (0 < pmix_output_get_verbosity(prte_plm_base_framework.framework_output)) {
@@ -2147,19 +2284,39 @@ void prte_plm_base_daemon_callback(int status, pmix_proc_t *sender, pmix_data_bu
                  * what that one reported.  A daemon whose hardware differs
                  * says the assertion was false, and every node but this one
                  * has been given the wrong hardware to be mapped and bound
-                 * against.  Nothing else would report it: the option's whole
-                 * effect is to stop asking.
+                 * against.  The other daemons report only the cpus they may
+                 * use, which progress_daemons() checks; this is the one place
+                 * a whole topology can be compared.
                  *
                  * Only when our own node is IN the allocation, because only
                  * then is our topology a statement about the allocation.  A
                  * launcher may be sitting on a login node that is legitimately
                  * unlike the compute nodes - which is exactly why the
                  * homo_nodes path adopts daemon 1's topology rather than ours
-                 * instead of comparing the two. */
+                 * instead of comparing the two.
+                 *
+                 * When it is the cpus that differ, say so: identical hardware
+                 * confined to different cpus (a job holding only part of each
+                 * node) is the likelier cause, and "different hardware" would
+                 * send the user looking for a difference that is not there. */
                 if (prte_homo_nodes && prte_hnp_is_allocated) {
-                    prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-prte-runtime.txt",
-                                   "uniform-nodes-mismatch", true,
-                                   daemon->node->name);
+                    char *ours = NULL;
+
+                    /* "cpus" is what this daemon reported above - the
+                     * allowed set of the topology it has just sent */
+                    if (NULL != cpus &&
+                        !prte_hwloc_base_allowed_cpus_match(prte_hwloc_topology, cpus, &ours)) {
+                        prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-prte-runtime.txt",
+                                       "uniform-nodes-cpus-mismatch", true,
+                                       daemon->node->name, cpus,
+                                       prte_process_info.nodename,
+                                       (NULL == ours) ? "(unknown)" : ours);
+                    } else {
+                        prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-prte-runtime.txt",
+                                       "uniform-nodes-mismatch", true,
+                                       daemon->node->name);
+                    }
+                    free(ours);
                     if (NULL != ptopo.source) {
                         free(ptopo.source);
                     }
@@ -2240,6 +2397,10 @@ void prte_plm_base_daemon_callback(int status, pmix_proc_t *sender, pmix_data_bu
         if (NULL != nodename) {
             free(nodename);
             nodename = NULL;
+        }
+        if (NULL != cpus) {
+            free(cpus);
+            cpus = NULL;
         }
 
         idx = 1;
@@ -2367,6 +2528,8 @@ int prte_plm_base_prted_append_basic_args(int *argc, char ***argv, char *ess, in
     char *skips[] = {
         "rmaps",
         "ras",
+        /* passed explicitly below, with the ID that goes with it */
+        "pmix_session_",
         NULL
     };
 
@@ -2444,6 +2607,21 @@ int prte_plm_base_prted_append_basic_args(int *argc, char ***argv, char *ess, in
         param = NULL;
     }
 
+    /* A daemon of a session-level server's DVM is one too, named by the
+     * same rendezvous ID - which only the controller computes. Passed both,
+     * so a daemon never claims the role without the ID it is named by */
+    if (prte_pmix_server_globals.session_server) {
+        pmix_argv_append(argc, argv, "--prtemca");
+        pmix_argv_append(argc, argv, "pmix_session_server");
+        pmix_argv_append(argc, argv, "1");
+        pmix_argv_append(argc, argv, "--prtemca");
+        pmix_argv_append(argc, argv, "pmix_session_rndz_id");
+        pmix_asprintf(&param, "%u", prte_pmix_server_globals.session_rndz_id);
+        pmix_argv_append(argc, argv, param);
+        free(param);
+        param = NULL;
+    }
+
     /* Tell the daemon whether this DVM is persistent. Only the HNP knows -
      * it is decided in prte(), which no daemon runs - and a daemon that is
      * not told simply assumes the default. Pass it only when true, since
@@ -2452,17 +2630,6 @@ int prte_plm_base_prted_append_basic_args(int *argc, char ***argv, char *ess, in
         pmix_argv_append(argc, argv, "--prtemca");
         pmix_argv_append(argc, argv, "prte_persistent");
         pmix_argv_append(argc, argv, "1");
-    }
-
-    /* Tell the daemon if connections between daemons are NOT to be
-     * authenticated - it would otherwise wait for a key nobody sends it, and
-     * refuse every peer that does not prove it holds one.  The key itself
-     * never goes here: a command line is visible to anything on the node
-     * (see src/util/prte_dvm_key.h for how it does travel). */
-    if (!prte_oob_authenticate) {
-        pmix_argv_append(argc, argv, "--prtemca");
-        pmix_argv_append(argc, argv, "prte_oob_authenticate");
-        pmix_argv_append(argc, argv, "0");
     }
 
     /* look for any envars that relate to us and pass
@@ -2711,6 +2878,10 @@ static int campaign_add_requester(prte_grow_campaign_t *camp, prte_session_t *se
  */
 static prte_grow_requester_t *pending_requesters = NULL;
 static int npending_requesters = 0;
+
+static void dvm_mod_notify(const pmix_proc_t *requester, const char *alloc_id,
+                           const char *req_id, bool success, pmix_status_t cause,
+                           bool grew);
 
 int prte_plm_base_add_grow_requester(const pmix_proc_t *requester,
                                      const char *alloc_id,
@@ -3142,7 +3313,7 @@ static int setup_virtual_machine(prte_job_t *jdata)
         if (NULL == (app = (prte_app_context_t *) pmix_pointer_array_get_item(jdata->apps, i))) {
             continue;
         }
-        if (PRTE_SUCCESS != (rc = prte_rmaps_base_filter_nodes(app, &nodes, false))
+        if (PRTE_SUCCESS != (rc = prte_rmaps_base_filter_nodes(jdata, app, &nodes, false))
             && rc != PRTE_ERR_TAKE_NEXT_OPTION) {
             PRTE_ERROR_LOG(rc);
             PMIX_LIST_DESTRUCT(&nodes);
@@ -3271,7 +3442,7 @@ process:
         }
         if (PMIX_RANK_VALID - 1 <= vpid) {
             /* no more daemons available */
-            prte_show_help(PRTE_JOB_NSPACE(jdata), "help-prte-rmaps-base.txt", "out-of-vpids", true);
+            prte_show_help_job(jdata, "help-prte-rmaps-base.txt", "out-of-vpids", true);
             PMIX_RELEASE(proc);
             free(new_vpids);
             PMIX_LIST_DESTRUCT(&nodes);
@@ -3352,18 +3523,28 @@ process:
     PMIX_LIST_DESTRUCT(&nodes);
 
     if (prte_process_info.num_daemons != daemons->num_procs) {
-        /* more daemons are being launched - update the routing tree to
-         * ensure that the HNP knows how to route messages via
-         * the daemon routing tree - this needs to be done
-         * here to avoid potential race conditions where the HNP
-         * hasn't unpacked its launch message prior to being
-         * asked to communicate.
-         */
         prte_process_info.num_daemons = daemons->num_procs;
 
-        /* ensure all routing plans are up-to-date - we need this
-         * so we know how to tree-spawn and/or xcast info */
-        prte_rml_compute_routing_tree();
+        /* Only the DVM's first launch moves the routing tree here.  plm/ssh
+         * tree-spawns that launch, and reads who launches whom off the tree,
+         * so the tree has to hold the new daemons before they are launched -
+         * and with nobody but us in it yet, there is no one for an early
+         * switch to mislead.
+         *
+         * A grow must not switch here.  Every existing daemon keeps the tree
+         * it has until the grow's WIREUP reaches it, and the WIREUP goes out
+         * only once every new daemon has reported (vm_ready).  A grow can
+         * place an existing daemon under a new one, so switching now has us
+         * forward anything we broadcast in the meantime to a new daemon we
+         * cannot reach yet - forward_lost then writes off its whole subtree,
+         * and the existing daemons in it never get the broadcast: a signal,
+         * a kill, a fence release.  Nothing in a grow needs the new tree
+         * before the WIREUP: a secondary launch is never tree-spawned, and
+         * the new daemons report to us directly.  So the switch is made in
+         * vm_ready, by the broadcast that tells everyone else to make it. */
+        if (1 >= prte_rml_base.n_dmns) {
+            prte_rml_compute_routing_tree();
+        }
     }
 
     /* mark that the daemon job changed */
@@ -3388,8 +3569,8 @@ process:
                              "%s plm:base:setup_vm grow required no new daemons",
                              PRTE_NAME_PRINT(PRTE_PROC_MY_NAME)));
         if (have_grow_requester) {
-            prte_plm_base_dvm_mod_notify(&grow_requester, grow_alloc_id,
-                                         grow_req_id, true, PMIX_SUCCESS);
+            dvm_mod_notify(&grow_requester, grow_alloc_id, grow_req_id, true,
+                           PMIX_SUCCESS, true);
         }
         free(new_vpids);
         return PRTE_SUCCESS;
@@ -3511,6 +3692,15 @@ void prte_plm_base_dvm_mod_notify(const pmix_proc_t *requester,
                                   bool success,
                                   pmix_status_t cause)
 {
+    dvm_mod_notify(requester, alloc_id, req_id, success, cause, false);
+}
+
+/* grew: only the grow that brought the allocation in carries its grant
+ * time, not a release naming it */
+static void dvm_mod_notify(const pmix_proc_t *requester, const char *alloc_id,
+                           const char *req_id, bool success, pmix_status_t cause,
+                           bool grew)
+{
 #if PRTE_HAVE_DVM_MOD_EVENTS
     pmix_status_t code = success ? PMIX_DVM_IS_READY : PMIX_ERR_DVM_MOD;
     pmix_info_t *rinfo;
@@ -3518,6 +3708,8 @@ void prte_plm_base_dvm_mod_notify(const pmix_proc_t *requester,
     pmix_proc_t ptarg;
     size_t nrinfo, idx;
     pmix_status_t rc;
+    struct timeval *granted = NULL;
+    struct timeval *submitted = NULL;
 
     /* Assemble a directed (custom-range) notification to the requester only,
      * mirroring the PMIX_ALLOC_TIMEOUT_WARNING delivery: custom range plus the
@@ -3540,6 +3732,22 @@ void prte_plm_base_dvm_mod_notify(const pmix_proc_t *requester,
     }
     if (!success) {
         nrinfo++;
+    }
+    /* the grant time, where known: a requester answered while queued learns
+     * of the grant only here */
+    if (grew && success && NULL != alloc_id) {
+        prte_session_t *session = prte_get_session_object_from_id(alloc_id);
+
+        if (NULL != session && 0 != session->granted.tv_sec) {
+            granted = &session->granted;
+            nrinfo++;
+            /* and when we received the request, on the same clock, so a
+             * requester on another host can place the grant on its own */
+            if (0 != session->submitted.tv_sec) {
+                submitted = &session->submitted;
+                nrinfo++;
+            }
+        }
     }
     PMIX_INFO_CREATE(rinfo, nrinfo);
     idx = 0;
@@ -3566,6 +3774,12 @@ void prte_plm_base_dvm_mod_notify(const pmix_proc_t *requester,
          * key) */
         PMIX_INFO_LOAD(&rinfo[idx++], PMIX_JOB_TERM_STATUS, &cause, PMIX_STATUS);
     }
+    if (NULL != granted) {
+        PMIX_INFO_LOAD(&rinfo[idx++], PMIX_ALLOC_GRANT_TIME, granted, PMIX_TIMEVAL);
+    }
+    if (NULL != submitted) {
+        PMIX_INFO_LOAD(&rinfo[idx++], PMIX_ALLOC_SUBMIT_TIME, submitted, PMIX_TIMEVAL);
+    }
     rc = PMIx_Notify_event(code, PRTE_PROC_MY_NAME, PMIX_RANGE_CUSTOM,
                            rinfo, nrinfo, NULL, NULL);
     if (PMIX_SUCCESS != rc && PMIX_OPERATION_SUCCEEDED != rc) {
@@ -3577,7 +3791,7 @@ void prte_plm_base_dvm_mod_notify(const pmix_proc_t *requester,
      * completion notification is compiled out per the spec's backward-
      * compatibility clause.  The DVM still grows/shrinks; only the event is
      * omitted. */
-    PRTE_HIDE_UNUSED_PARAMS(requester, alloc_id, req_id, success, cause);
+    PRTE_HIDE_UNUSED_PARAMS(requester, alloc_id, req_id, success, cause, grew);
 #endif
 }
 
@@ -3672,10 +3886,10 @@ void prte_plm_base_grow_drain(bool success)
             /* the specific daemon-failure status is not threaded down to this
              * layer yet, so report a generic cause on failure (reconcile by
              * passing the dying daemon's status as a follow-up) */
-            prte_plm_base_dvm_mod_notify(&camp->requesters[r].requester,
-                                         camp->requesters[r].alloc_id,
-                                         camp->requesters[r].req_id, success,
-                                         success ? PMIX_SUCCESS : PMIX_ERROR);
+            dvm_mod_notify(&camp->requesters[r].requester,
+                           camp->requesters[r].alloc_id,
+                           camp->requesters[r].req_id, success,
+                           success ? PMIX_SUCCESS : PMIX_ERROR, true);
         }
         PMIX_RELEASE(camp);
     }
@@ -3746,12 +3960,16 @@ void prte_plm_base_reset_dvm_node(prte_node_t *node)
  * DVM at its exact pre-grow membership rather than half-extended (spec
  * conformance #5).  `trigger` is the rank whose death triggered the failure;
  * the errmgr has already marked it not-alive and decremented num_daemons, and
- * its routing is repaired here.  Every *other* target is handled by whether a
- * daemon actually came up:
+ * its routing is repaired here.  It is PMIX_RANK_INVALID when no daemon died -
+ * the grow was refused although every daemon came up (see uniform_topology).
+ * Every *other* target is handled by whether a daemon actually came up:
  *
  *   - a target that started (PRTE_PROC_FLAG_ALIVE) is terminated using the same
- *     PRTE_DAEMON_SHRINK_CMD machinery the DVM shrink path uses; its departure
- *     is then reconciled on the normal daemon-loss path as it exits;
+ *     PRTE_DAEMON_SHRINK_CMD the DVM shrink path uses, sent to it directly.  It
+ *     is then marked departed, as a shrink's completion marks its targets, so
+ *     the comm failure its exit raises is the errmgr's harmless echo.  Left
+ *     alive, that exit would be taken for an unexpected loss: reported as a
+ *     node that died, the node marked down, and the departure counted then;
  *   - a target that never started has no daemon to signal, so its launch-time
  *     daemon-count bump is reverted here (no comm-failure event will arrive for
  *     it).
@@ -3782,7 +4000,9 @@ static void grow_rollback(prte_grow_campaign_t *camp, pmix_rank_t trigger)
     /* repair routing for the daemon whose loss triggered the failure — the
      * errmgr's own route_lost call is skipped because grow_target_failed()
      * reports the death as handled (so the errmgr does not abort the DVM) */
-    prte_rml_route_lost(trigger);
+    if (PMIX_RANK_INVALID != trigger) {
+        prte_rml_route_lost(trigger);
+    }
 
     for (t = 0; t < camp->ntargets; t++) {
         pmix_rank_t r = camp->targets[t];
@@ -3796,7 +4016,8 @@ static void grow_rollback(prte_grow_campaign_t *camp, pmix_rank_t trigger)
         node = dproc->node;
         if (r != trigger) {
             if (PRTE_FLAG_TEST(dproc, PRTE_PROC_FLAG_ALIVE)) {
-                /* a started daemon — terminate it via the shrink command */
+                /* a started daemon — terminate it via the shrink command,
+                 * and count it gone once told (see below) */
                 kill[nkill++] = r;
             } else {
                 /* never started: no comm-failure event will arrive, so revert
@@ -3822,27 +4043,48 @@ static void grow_rollback(prte_grow_campaign_t *camp, pmix_rank_t trigger)
         }
     }
 
-    if (0 < nkill) {
-        pmix_data_buffer_t msg;
+    /* Tell each started target to go, directly.  Not by broadcast: a failed
+     * grow never sent its WIREUP, so the targets are in nobody's routing tree
+     * - not even ours, which a grow leaves alone until the WIREUP (see
+     * prte_plm_base_setup_virtual_machine).  A broadcast would reach every
+     * existing daemon, none of which is named in it, and no target.  Each
+     * target has reported, so we have its contact info. */
+    for (t = 0; t < nkill; t++) {
+        pmix_data_buffer_t *msg;
         prte_daemon_cmd_flag_t cmd = PRTE_DAEMON_SHRINK_CMD;
-        pmix_status_t rc;
+        int32_t one = 1;
+        pmix_status_t prc;
+        int rc;
 
-        PMIX_DATA_BUFFER_CONSTRUCT(&msg);
-        rc = PMIx_Data_pack(NULL, &msg, &cmd, 1, PMIX_UINT8);
-        if (PMIX_SUCCESS == rc) {
-            rc = PMIx_Data_pack(NULL, &msg, &nkill, 1, PMIX_INT32);
+        PMIX_DATA_BUFFER_CREATE(msg);
+        prc = PMIx_Data_pack(NULL, msg, &cmd, 1, PMIX_UINT8);
+        if (PMIX_SUCCESS == prc) {
+            prc = PMIx_Data_pack(NULL, msg, &one, 1, PMIX_INT32);
         }
-        if (PMIX_SUCCESS == rc) {
-            rc = PMIx_Data_pack(NULL, &msg, kill, nkill, PMIX_PROC_RANK);
+        if (PMIX_SUCCESS == prc) {
+            prc = PMIx_Data_pack(NULL, msg, &kill[t], 1, PMIX_PROC_RANK);
         }
-        if (PMIX_SUCCESS == rc) {
-            if (PRTE_SUCCESS != (rc = prte_grpcomm_xcast(PRTE_RML_TAG_DAEMON, &msg))) {
-                PRTE_ERROR_LOG(rc);
+        if (PMIX_SUCCESS != prc) {
+            PMIX_ERROR_LOG(prc);
+            PMIX_DATA_BUFFER_RELEASE(msg);
+            continue;
+        }
+        PRTE_RML_SEND_DIRECT(rc, kill[t], msg, PRTE_RML_TAG_DAEMON);
+        if (PRTE_SUCCESS != rc) {
+            PRTE_ERROR_LOG(rc);
+            PMIX_DATA_BUFFER_RELEASE(msg);
+        }
+        /* Count it gone now that it has been told.  Marked as a shrink's
+         * completion marks its targets, the comm failure its exit raises is
+         * the errmgr's harmless echo (see above). */
+        dproc = (prte_proc_t *) pmix_pointer_array_get_item(daemons->procs, kill[t]);
+        if (NULL != dproc && PRTE_FLAG_TEST(dproc, PRTE_PROC_FLAG_ALIVE)) {
+            PRTE_FLAG_UNSET(dproc, PRTE_PROC_FLAG_ALIVE);
+            dproc->state = PRTE_PROC_STATE_TERMINATED;
+            if (0 < prte_process_info.num_daemons) {
+                --prte_process_info.num_daemons;
             }
-        } else {
-            PMIX_ERROR_LOG(rc);
         }
-        PMIX_DATA_BUFFER_DESTRUCT(&msg);
     }
     free(kill);
 }
@@ -3912,53 +4154,123 @@ static void grow_failed_release_cache(void)
     PMIX_DESTRUCT(&failed);
 }
 
+/* the in-flight grow campaign that is launching this daemon rank, if any */
+static prte_grow_campaign_t *grow_campaign_of(pmix_rank_t rank)
+{
+    prte_grow_campaign_t *camp;
+    int t;
+
+    PMIX_LIST_FOREACH(camp, &prte_grow_campaigns, prte_grow_campaign_t) {
+        for (t = 0; t < camp->ntargets; t++) {
+            if (camp->targets[t] == rank) {
+                return camp;
+            }
+        }
+    }
+    return NULL;
+}
+
+/* A grow campaign has failed: roll it back out of the DVM, drop its fence
+ * contribution, tell its requesters, and abort the pre-map held jobs.  The
+ * teardown is scoped to this campaign, so any concurrent grow keeps its own
+ * daemons and completes normally (spec conformance #5).  `trigger` is as for
+ * grow_rollback.  The campaign is released. */
+static void grow_campaign_failed(prte_grow_campaign_t *camp, pmix_rank_t trigger)
+{
+    int r;
+
+    pmix_list_remove_item(&prte_grow_campaigns, &camp->super);
+    prte_dvm_launch_fence -= camp->ntargets;
+    grow_rollback(camp, trigger);
+    for (r = 0; r < camp->nrequesters; r++) {
+        /* the specific failure status is not threaded down to this layer
+         * yet, so report a generic cause */
+        prte_plm_base_dvm_mod_notify(&camp->requesters[r].requester,
+                                     camp->requesters[r].alloc_id,
+                                     camp->requesters[r].req_id,
+                                     false, PMIX_ERROR);
+    }
+    PMIX_RELEASE(camp);
+    /* any grow failure fails the whole pre-map held-job set */
+    prte_plm_base_abort_premap_held();
+    /* and once no grow remains, so do the jobs parked waiting for one */
+    if (pmix_list_is_empty(&prte_grow_campaigns)) {
+        grow_failed_release_cache();
+    }
+}
+
+/* Tell whoever asked for a grow that it has been refused under
+ * --uniform-nodes, and why (see uniform_topology).
+ *
+ * Each is told by name, in its own namespace, never in the DVM's. A running
+ * persistent DVM says nothing on its own output: a message in its namespace
+ * goes to every tool connected to it, so a user who had nothing to do with
+ * the grow was told about it. And PMIx holds back a help message it has
+ * already shown under the same namespace and topic, counting it as a repeat,
+ * so the second user to ask for the node was never told why. A request made
+ * by the API is the campaign's requester; one made from the command line
+ * (--add-host, --add-hostfile, --activate) is the job parked in prte_cache
+ * until the grow resolves, told only when it is about to be failed
+ * (tell_cached). With nobody to name - a grow no request asked for - the DVM
+ * says it to everyone, as it always has. */
+static void grow_refusal_tell(prte_grow_campaign_t *camp, bool tell_cached, const char *node,
+                              const char *cpus, const char *src, const char *theirs)
+{
+    prte_job_t *jptr;
+    bool told = false;
+    int i;
+
+    for (i = 0; NULL != camp && i < camp->nrequesters; i++) {
+        prte_show_help_proc(&camp->requesters[i].requester, "help-prte-runtime.txt",
+                            "uniform-nodes-cpus-mismatch-grow", true, node, cpus, src, theirs);
+        told = true;
+    }
+    for (i = 0; tell_cached && i < prte_cache->size; i++) {
+        jptr = (prte_job_t *) pmix_pointer_array_get_item(prte_cache, i);
+        if (NULL != jptr && job_asked_to_grow(jptr)) {
+            prte_show_help_job(jptr, "help-prte-runtime.txt",
+                               "uniform-nodes-cpus-mismatch-grow", true, node, cpus, src, theirs);
+            told = true;
+        }
+    }
+    if (!told) {
+        prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-prte-runtime.txt",
+                       "uniform-nodes-cpus-mismatch-grow", true, node, cpus, src, theirs);
+    }
+}
+
 bool prte_plm_base_grow_target_failed(pmix_rank_t rank)
 {
     prte_grow_campaign_t *camp;
-    int t, r;
 
     /* Outside elastic mode there are no grow campaigns and the daemon loss is
      * the errmgr's to handle exactly as it always has — never report it as
-     * handled here, so the normal DVM-failure path is preserved. */
-    if (!prte_elastic_mode) {
+     * handled here, so the normal DVM-failure path is preserved.
+     *
+     * Nor until the DVM has started.  Its own bring-up is recorded as a
+     * campaign too (setup_virtual_machine makes one for any launch in elastic
+     * mode), but it is not a grow: there is no DVM to roll back to.  Claimed
+     * here, a daemon that failed to start took the whole bring-up with it -
+     * every daemon that did start was told to leave - and the DVM carried on
+     * as the HNP alone: a persistent DVM came up silently without any of the
+     * nodes it was started with, and prterun failed its job for a node "not in
+     * the allocation".  Left to the errmgr, the launch fails as it does
+     * outside elastic mode.  The bring-up's campaign is drained at the first
+     * VM_READY, which is also what latches prte_dvm_started. */
+    if (!prte_elastic_mode || !prte_dvm_started) {
         return false;
     }
 
     /* A daemon has died.  Only act if it was actually the target of an
      * in-progress grow campaign — an unrelated daemon loss must not consume
      * the launch fence (and must be left to the errmgr's normal handling).
-     * If it was a grow target, that campaign is compromised: roll it back out
-     * of the DVM, drop its fence contribution, notify its requester of the
-     * failure, and abort the pre-map held jobs.  The teardown is scoped to the
-     * matched campaign, so any concurrent grow keeps its own daemons and
-     * completes normally (spec conformance #5). */
-    PMIX_LIST_FOREACH(camp, &prte_grow_campaigns, prte_grow_campaign_t) {
-        for (t = 0; t < camp->ntargets; t++) {
-            if (camp->targets[t] != rank) {
-                continue;
-            }
-            pmix_list_remove_item(&prte_grow_campaigns, &camp->super);
-            prte_dvm_launch_fence -= camp->ntargets;
-            grow_rollback(camp, rank);
-            for (r = 0; r < camp->nrequesters; r++) {
-                /* the specific daemon-failure status is not threaded down to
-                 * this layer yet, so report a generic cause */
-                prte_plm_base_dvm_mod_notify(&camp->requesters[r].requester,
-                                             camp->requesters[r].alloc_id,
-                                             camp->requesters[r].req_id,
-                                             false, PMIX_ERROR);
-            }
-            PMIX_RELEASE(camp);
-            /* any grow failure fails the whole pre-map held-job set */
-            prte_plm_base_abort_premap_held();
-            /* and once no grow remains, so do the jobs parked waiting for one */
-            if (pmix_list_is_empty(&prte_grow_campaigns)) {
-                grow_failed_release_cache();
-            }
-            return true;
-        }
+     * If it was a grow target, that campaign is compromised: roll it back. */
+    camp = grow_campaign_of(rank);
+    if (NULL == camp) {
+        return false;
     }
-    return false;
+    grow_campaign_failed(camp, rank);
+    return true;
 }
 
 bool prte_plm_base_job_needs_remap(prte_job_t *jdata)

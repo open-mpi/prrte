@@ -269,16 +269,6 @@ AC_DEFUN([PRTE_CHECK_PMIX],[
                         [AC_MSG_RESULT([no])
                          AC_MSG_ERROR([PRRTE requires a PMIx that provides its access check (PMIX_CAP_ACCESS_CHECK). Please use a PMIx release of at least version $prte_pmix_min_version.])])
 
-    AC_MSG_CHECKING([for PMIx relayed-identity support])
-    PRTE_CHECK_PMIX_CAP([INFO_RELAYED],
-                        [AC_MSG_RESULT([yes])
-                         prte_pmix_have_info_relayed=1],
-                        [AC_MSG_RESULT([no])
-                         prte_pmix_have_info_relayed=0])
-    AC_DEFINE_UNQUOTED([PRTE_PMIX_HAVE_INFO_RELAYED],
-                       [$prte_pmix_have_info_relayed],
-                       [Whether PMIx keeps a PMIX_USERID/PMIX_GRPID a server marks PMIX_INFO_RELAYED, so a relayed request is attributed to the process that made it])
-
     AC_MSG_CHECKING([for PMIx command-line qualifier value support])
     PRTE_CHECK_PMIX_CAP([CLI_QUAL_VALUE],
                         [AC_MSG_RESULT([yes])],
@@ -288,6 +278,40 @@ AC_DEFUN([PRTE_CHECK_PMIX],[
                          AC_MSG_WARN([line qualifier - the text after its '=' - which cannot])
                          AC_MSG_WARN([be done correctly outside PMIx, as the option matcher])
                          AC_MSG_WARN([accepts any unambiguous prefix of a qualifier's name.])
+                         AC_MSG_ERROR([Please update PMIx and configure again])])
+
+    AC_MSG_CHECKING([for PMIx command-line shortcut support])
+    PRTE_CHECK_PMIX_CAP([CLI_SHORTCUTS],
+                        [AC_MSG_RESULT([yes])],
+                        [AC_MSG_RESULT([no])
+                         AC_MSG_WARN([PRRTE requires pmix_cmd_line_apply_shortcuts(), which])
+                         AC_MSG_WARN([this PMIx does not provide. It applies the options that])
+                         AC_MSG_WARN([are shorthand for MCA parameters, refusing one that])
+                         AC_MSG_WARN([conflicts with another setting of its parameter.])
+                         AC_MSG_ERROR([Please update PMIx and configure again])])
+
+    dnl The daemon hands PMIx its server module with PMIx_server_init2,
+    dnl naming the size of the structure it was compiled with, so that a
+    dnl library newer than our headers never reads past the end of it.
+    AC_MSG_CHECKING([for PMIx_server_init2])
+    PRTE_CHECK_PMIX_CAP([SERVER_MODULE_SIZE],
+                        [AC_MSG_RESULT([yes])],
+                        [AC_MSG_RESULT([no])
+                         AC_MSG_WARN([PRRTE requires PMIx_server_init2(), which this PMIx])
+                         AC_MSG_WARN([does not provide. It tells the library the size of])
+                         AC_MSG_WARN([the server module PRRTE was compiled with, so the])
+                         AC_MSG_WARN([library reads no further than that.])
+                         AC_MSG_ERROR([Please update PMIx and configure again])])
+
+    AC_MSG_CHECKING([for PMIx node-resource attributes])
+    PRTE_CHECK_PMIX_CAP([NODE_RESOURCES],
+                        [AC_MSG_RESULT([yes])],
+                        [AC_MSG_RESULT([no])
+                         AC_MSG_WARN([PRRTE requires the PMIx attributes that describe a node])
+                         AC_MSG_WARN([below the whole node: PMIX_AVAIL_CPUSET, PMIX_TOPOLOGY_INFO])
+                         AC_MSG_WARN([and PMIX_TOPOLOGY_DIFF in the answer to an allocation])
+                         AC_MSG_WARN([query, and PMIX_ALLOC_NODE_RESOURCES in a grant. This])
+                         AC_MSG_WARN([PMIx does not provide them.])
                          AC_MSG_ERROR([Please update PMIx and configure again])])
 
     dnl Every PRRTE framework states the interface version its components
@@ -425,6 +449,35 @@ AC_DEFUN([PRTE_CHECK_PMIX],[
     AC_DEFINE_UNQUOTED([PRTE_PMIX_IOF_FLOW_CONTROL],
                        [$prte_pmix_iof_flow_control],
                        [Whether PMIx supports PMIx_server_IOF_flow_control])
+
+    dnl A daemon retires each of its clients with the PMIx server as the
+    dnl client terminates. Against a PMIx that does not take a deregistered
+    dnl client out of its job's collectives, doing that before the server has
+    dnl read the client's closed socket would leave the rank an expected
+    dnl participant for good - so without the capability the daemon leaves
+    dnl it to the socket close, as it always did.
+    AC_MSG_CHECKING([whether PMIx deregistration takes a client out of collectives])
+    PRTE_CHECK_PMIX_CAP([DEREG_DEPARTS],
+                        [AC_MSG_RESULT([yes])
+                         prte_pmix_dereg_departs=1],
+                        [AC_MSG_RESULT([no])
+                         prte_pmix_dereg_departs=0])
+    AC_DEFINE_UNQUOTED([PRTE_PMIX_DEREG_DEPARTS],
+                       [$prte_pmix_dereg_departs],
+                       [Whether PMIx_server_deregister_client takes the rank out of its job's collectives])
+
+    dnl PMIx_server_register_nspace takes PMIX_NSPACE_UPDATE set true as an
+    dnl update to a namespace it already holds. Without the capability, an
+    dnl update is made by passing a negative nlocalprocs.
+    AC_MSG_CHECKING([for PMIx namespace update attribute])
+    PRTE_CHECK_PMIX_CAP([NSPACE_UPDATE],
+                        [AC_MSG_RESULT([yes])
+                         prte_pmix_nspace_update=1],
+                        [AC_MSG_RESULT([no])
+                         prte_pmix_nspace_update=0])
+    AC_DEFINE_UNQUOTED([PRTE_PMIX_NSPACE_UPDATE],
+                       [$prte_pmix_nspace_update],
+                       [Whether PMIx_server_register_nspace takes PMIX_NSPACE_UPDATE to mark an update])
 
     AC_MSG_CHECKING([for LTO compatibility])
     PRTE_CHECK_PMIX_CAP([LTO],

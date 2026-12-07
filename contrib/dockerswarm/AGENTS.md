@@ -61,7 +61,7 @@ It is **not** a Docker Swarm in the orchestration sense — just ten plain
 | `cluster-setup.sh` | Prepares a real cluster for `run-tests.sh cluster`: compiles the helper clients below into an existing PRRTE install, then checks every node is reachable, carries that install, and has node-local scratch. See §22. |
 | `Dockerfile` | Base image: toolchain, a baked PMIx, SSH wiring, and a node entrypoint. It does **not** contain PRRTE. |
 | `docker-compose.yml` | The ten nodes `prte-node1`..`prte-node10`, each mounting the shared `prte-build` volume. Every one of those names derives from `$PRTE_SWARM`, so two clones can each run a swarm — see §4. |
-| `elastic.c` | The elastic test client (`elastic` in the install): issues a PMIx allocation request and waits for the phase-two completion event. |
+| `elastic.c` | The elastic test client (`elastic` in the install): issues a PMIx allocation request and waits for the phase-two completion event. `release-id <id> --nodes <list>` releases part of an allocation, and `--hold <secs>` keeps the tool - whose namespace the allocation belongs to - alive afterwards. `--alloc-id <id>` names the allocation an `extend` extends, `--time <spec>` gives `PMIX_ALLOC_TIME` (with `release-id`, time given back), `--time-limit <spec>` gives `PMIX_ALLOC_TIME_LIMIT`, and `extend -` asks for no more nodes. `ELASTIC_TOOL_NSPACE` names the tool, for a server that accepts only tools that do. |
 | *(no file here)* | `build.sh` also compiles [`examples/dynamic.c`](../../examples/dynamic.c) from the main tree as `dynamic` — the only client in this harness that calls `PMIx_Spawn`, and so the only way to get a **parent/child job pair**. See §11. |
 | `dataserver.c` | A bare PMIx client for the publish/lookup service (`dataserver` in the install): publish/lookup/lookupwait/lookup2/lookup2wait/pubtimeout/unpublish. Drives `src/runtime/data_server`. See §13. |
 | `jobinfo.c` | A bare PMIx client for the **direct-modex** paths (`jobinfo` in the install): `publish`/`fetch`/`fetchkey`. Drives `src/prted/pmix/pmix_server_fence.c` from a daemon that hosts none of the target job's procs. |
@@ -70,7 +70,7 @@ It is **not** a Docker Swarm in the orchestration sense — just ten plain
 | `groupcon.c` | A bare PMIx client that drives a **group construct/destruct** (`groupcon` in the install): every rank contributes a local cid, asks for a context id, constructs, reads every peer's contribution back, destructs. Drives grpcomm's `grp_release` on daemons that merely *received* the broadcast. See §15. |
 | `groupinv.c` | A bare PMIx client that forms a group by **invitation** and asks for a context id (`groupinv` in the install). The highest rank leads, so mapped by node the leader is never the HNP - which is the point: that method runs no collective, so its leader asks for the id through job control and only the HNP holds the pool, so the request has to be relayed. Drives `PRTE_PMIX_GROUP_CTXID` in `src/prted/pmix`. See §15. |
 | `envspawn.c` | A PMIx client that spawns a child job carrying one of every **envar directive** (`envspawn` in the install): SET/ADD/UNSET/PREPEND/APPEND, pinned to a named host, with the child reporting the environment it actually got into a file on its own node. Those directives have no command-line surface — they arrive only on a spawn request — and `odls` applies them on whichever daemon forks the process, so the child has to land somewhere the parent is not. Drives `prte_odls_base_process_envars`. |
-| `roletool.c` | A PMIx tool that asks the DVM for what only some users may have (`roletool` in the install): the scheduler role, a spawn naming another job as its parent, a new session, a process set over another job's procs. It connects by URI rather than rendezvous file, so it can be run as a **second user** (`setpriv` to uid 65534) against a root DVM with `prte_pmix_no_foreign_tools` off. Drives the requester checks in `src/prted/pmix` (`test_requesters`). |
+| `roletool.c` | A PMIx tool that asks the DVM for what only some users may have (`roletool` in the install): the scheduler role, a spawn naming another job as its parent, a new session, a process set over another job's procs. It connects by URI rather than rendezvous file, so it can be run as a **second user** (`setpriv` to uid 65534) against a root DVM with `prte_pmix_no_foreign_tools` off. Drives the requester checks in `src/prted/pmix` (`test_requesters`). `claim <nspace> <rank>` connects under a name of its choosing, and a URI of `-` attaches to the node's own daemon: run from inside a job, it claims an unused rank of that job, which the master must refuse (`test_prted`) - or PMIx first, `PMIX_ERR_NOT_FOUND`, where it takes a tool only on a rank its host registered. |
 | `slowcat.c` | A deliberately **slow** stdin reader (`slowcat` in the install, no PMIx dependency): copies stdin to a file in small reads with a pause between them, so the daemon feeding it keeps hitting *partial* writes. That is the only way to reach the iof short-write path. |
 | `../scaling/scaletest.c` | A PMIx client that **times** a full-data fence and a bare barrier over the whole job (`scaletest` in the install). Not a pass/fail case — a measurement. See §18. It lives in [`contrib/scaling/`](../scaling/) because it is not container-specific: the same client is driven across a real allocation by `contrib/scaling/cluster-sweep.sh`, which is where the questions this harness *cannot* answer get measured. |
 | `mpinoop.c` | `MPI_Init` and `MPI_Finalize` and nothing else, so the only thing timed is the modex fence and the barrier behind it. Built only when `OMPI_SRC` is set — see §19. |
@@ -183,8 +183,8 @@ an `"OAC_HAVE_APPLE" redefined` error when the two trees were configured
 for different platforms; the quiet and far worse version is same-platform
 with a different `--with-pmix`.
 
-**A second source tree is refused, not cleaned.** `PMIX_SRC` and `OMPI_SRC`
-are bind-mounted read-only and configured VPATH just as this tree is, so an
+**A second source tree is refused, not cleaned.** `PMIX_SRC`, `OMPI_SRC` and
+`DSCHED_SRC` are bind-mounted read-only and configured VPATH just as this tree is, so an
 in-tree build in one of them is fatal for exactly the same reasons — but
 those trees are not ours to destroy: `build.sh` was pointed at the PRRTE
 tree and owns it, while `PMIX_SRC` is somebody's working tree lent to us.
@@ -611,7 +611,7 @@ those are what this phase asserts:
 - a job's **personality is resolved again on every daemon** (`odls` calls
   `detect_proxy` with the job's personality list), so a personality
   nobody claims must be refused with a diagnostic — and, on a persistent
-  DVM, refused without taking the HNP down.
+  DVM, refused with the HNP still running.
 
 **Topology handling (`src/hwloc`, `test_hwloc`)**: `src/hwloc` is a library
 of pure functions over a topology, so `test/unit/hwloc` covers nearly all of
@@ -639,7 +639,7 @@ phase asserts:
   runs against each node's topology in turn and rewrites the process-wide
   list as it goes, so one node cannot show whether the second got the same
   answer.
-- a **malformed cpu-set is refused without taking the HNP down**. An
+- a **malformed cpu-set is refused and the HNP keeps running**. An
   unresolvable entry came back as a NULL cpuset that nothing checked, so the
   diagnostic was followed by a segfault inside hwloc.
 - **`--display topo` over several topologies at once** — the only place that
@@ -697,40 +697,18 @@ is `proctable`, and it asserts:
   making is that the two placements agree. It also requires the two
   survivors to still read as alive, since a table that called everything
   terminated would satisfy the first half.
-- **every daemon serves every node's `PMIX_SERVER_URI`**. The consumer here
-  is a **tool**, not a daemon — daemons reach each other over the RML and
-  never form PMIx connections to one another; see `examples/tool.c --uri
-  <nodename>`. Each daemon ships its own server URI to the master in its
-  `PRTED_CALLBACK` rollup, and the master puts the whole set into the
-  `WIREUP` xcast alongside the nidmap, so the answer does not depend on
-  which daemon the tool attached to. (Before that the query asked for a key
-  nobody published and answered `NOT_FOUND` for every node but the one being
-  asked — the producing half of commit `6e481fbb95` was never written.)
-
-  The case asks a **non-master** daemon about three other nodes — the case
-  that needs the xcast rather than just the rollup — and requires three
-  **distinct** URIs, so an implementation that echoed the local server back
-  would not pass. It then checks the master and a non-master agree on a
-  third node's URI. An unknown node must come back with a specific status,
-  never the generic `PMIX_ERROR` that the wrong-direction conversion used to
-  manufacture out of every failure on this path.
-
-- a served URI is **actually reachable**. With `--prtemca
-  pmix_remote_connections 1` the servers bind a routable interface, and the
-  URI served for a *remote* node must carry that node's own address — not
-  loopback, and not the master's. Off (the default) every server binds
-  loopback, so the answer is truthful but only usable by a tool on that
-  node. This is the assertion that says the feature is worth having, and one
-  host cannot make it.
-
-- the URIs **follow the DVM across a grow and a shrink**. `vm_ready()` runs
-  on every `VM_READY` and re-sends the whole set, so a grow redistributes
-  with no code of its own — asserted rather than assumed. A shrink needs
-  nothing: the query resolves hostname → node → `node->daemon` and a shrink
-  NULLs that, so a departed node cannot be answered for at all. The case
-  shrinks node3 and requires its URI to stop being served while node2's is
-  unaffected, so that stays true rather than being an accident of the
-  current teardown order.
+- **a daemon reports its own `PMIX_SERVER_URI`, and no other node's**. The
+  consumer is a **tool**, not a daemon — daemons reach each other over the
+  RML and never form PMIx connections to one another. A PMIx server takes
+  connections from its own node only, so the DVM no longer collects every
+  daemon's URI (see `src/pmix/AGENTS.md`). The case asks a non-master
+  daemon for its own URI, unqualified and by its own node name, and
+  requires the two to match; then requires a non-master and the master
+  each to refuse the other's node with `PMIX_ERR_NOT_SUPPORTED`. One host
+  cannot show the refusal, since there every node is the local one. An
+  unknown node must come back with a specific status, never the generic
+  `PMIX_ERROR` that the wrong-direction conversion used to manufacture out
+  of every failure on this path.
 
 **The daemon body and the PMIx server host module (`src/prted`,
 `test_prted`)**: `src/prted` is where the DVM actually lives, and almost
@@ -751,6 +729,17 @@ that need a second daemon, plus two cheap startup-hardening cases:
   one killed both. It takes two jobs whose procs land on the *same* daemon,
   which means a persistent DVM and more than one node. This case does catch
   the regression: against the unfixed daemon both jobs die.
+- a **tool attached to a non-master daemon** — a `prun` on a compute node,
+  which finds that node's daemon and attaches there. Its job's output
+  reaches it only because the master relays each chunk to the tool's
+  daemon, so the case puts the tool on node3 and the ranks on node1 and
+  node2 and requires every line exactly once. It then requires the
+  displays the master writes itself (`--display map`, `--display
+  allocation`, a `donotlaunch` job's `--display bindings`) to arrive
+  there once each too, and the map once on the master's own node. Those
+  go through `prte_iof_base_output()`, not the job-output path, and used
+  to reach only the master's own PMIx server: against the unfixed master
+  the tool on node3 gets the hostnames and no display at all.
 - a **malformed `--singleton`** and a **`--prefix /`**. Both are startup
   paths that used to fault (the first inside PMIx, the second by
   overrunning a two-byte heap allocation), and both are one line to check
@@ -1154,9 +1143,9 @@ done
 ```
 
 **Every tool has its own session-dir prefix, and one missed prefix is enough.**
-`prte.<pid>` is the HNP, `prtrn.<pid>` is `prterun`, `prted.<pid>` is a
-bootstrapped daemon standing on its own, `prun.<pid>` is `prun` itself, and
-`ompi.<pid>` is anything run under the ompi personality. Each of them holds a
+`prte.XXXXXX` is the HNP, `prtrn.XXXXXX` is `prterun`, `prted.XXXXXX` is a
+bootstrapped daemon standing on its own, `prun.XXXXXX` is `prun` itself, and
+`ompi.XXXXXX` is anything run under the ompi personality. Each of them holds a
 `pmix.*` server rendezvous file, a system-level server drops `pmix.sys.<host>`
 straight into `/tmp`, and any one left behind makes the next tool report
 *"multiple possible servers … connection handles have been read from files
@@ -1263,6 +1252,18 @@ already exists (re-growing a shrunk node relies on it).
 `run-tests.sh` covers re-growing the same node, growing a different one
 afterwards, and that a grow leaves every node it was not given alone.
 
+**The connect-back failure was real, and it was a race.** A shrink used to
+be reported done - its phase-two event, and a scheduler's
+`PMIX_SESSION_RETURNED` - once every daemon had *received* it, while the
+departing daemon was still running and still held its node's PMIx session
+rendezvous. A grow onto the node in that window started a daemon that could
+not take the rendezvous, and it exited 1. The re-grow case above pauses
+between the shrink and the re-grow, which is why it never saw this. A
+scheduler always does: it grants a returned node to whatever is waiting for
+it at once. The report now waits for the departing daemons to go (see
+`src/mca/ras/AGENTS.md`), and "re-grow a node the moment its shrink is
+reported done" re-grows with no pause and runs a job on the node.
+
 **A daemon grown in after a shrink starts behind the DVM in two ways, and
 only one of them is about routing.** The suite covers both, in adjacent
 cases, because neither can see the other's defect:
@@ -1277,6 +1278,14 @@ cases, because neither can see the other's defect:
   group contribution it makes is dropped as stale, at any radix. Invisible
   to every case that launches `hostname`, which never fences — so that case
   runs a `fencer` job that spans the grown-in node.
+
+**A grow can also give an *existing* daemon a parent it has not heard of.**
+`test_grpcomm`'s "a grow that hands an existing daemon a new parent" builds
+that shape at `rml_base_radix 2` and runs a job on the re-parented daemon; at
+the default radix every parent is rank 0 and the shape cannot occur. Its
+sibling, "...a new parent it already knows", builds the shape where the new
+parent is an existing daemon displaced by a grown one - it needs all ten
+nodes, and it grows them one at a time so the vpids it names are certain.
 
 Still bound elastic commands with `timeout` in any new test: a grow that does
 not complete otherwise wedges the whole suite rather than failing one case.
@@ -2430,3 +2439,53 @@ Today: most phases need ≤4 nodes, `test_errmgr`/`test_grpcomm_ft`/
 user's daemons. It **can** reach another job of your own on the same node,
 which is why the preflight says so in plain words before the first case.
 Use `kill_stray` rather than writing a bare `pkill` into a case.
+
+## 23. A DVM a scheduler allocates (`DSCHED_SRC`, `test_seed_pool`, `test_sched_requests`)
+
+The harness has no scheduler of its own, and a DVM pointed at a PMIx
+scheduler (`--scheduler`, which selects `ras/pmix`) ordinarily starts on its
+head node alone: the scheduler hands out nodes by instantiating sessions, and
+nothing reads a hostfile. Two things together give it a multi-node DVM that
+a scheduler owns:
+
+```sh
+DSCHED_SRC=/path/to/dynasched ./build.sh   # builds dsched into /opt/prte/dsched
+```
+
+- **DynaSched**, a PMIx scheduler, built against the same PMIx as PRRTE (the
+  two talk through it, and DynaSched builds against PMIx internals). The
+  checkout must be autogen'd and not configured in-tree, as for `OMPI_SRC`.
+  Without it `test_seed_pool` skips.
+- **`ras_pmix_seed_pool`**, which starts the DVM on its `--hostfile`'s nodes
+  as the scheduler's to allocate.
+
+`test_seed_pool` starts a four-node DVM that way twice - once with `dsched`
+up first, so PRRTE attaches to it as it starts, and once with PRRTE first and
+`dsched` attaching with `--controller` - and checks that `dsched` takes all
+four nodes as its pool. It then drives the exchange nothing else here can: a
+release of *part* of a session, sent to PRRTE. PRRTE passes it to the
+scheduler, shrinks the node out of the DVM and reports it back
+(`PMIX_SESSION_RETURNED`); only then does the scheduler grant the node again,
+to a request that was waiting for it, and the DVM grows back onto it.
+
+`test_sched_requests` uses the same seeded DVM, with `dsched` first, for
+the rest of what a scheduler serves through PRRTE:
+- **an extension** (`elastic extend 1 --alloc-id <id>`), which the
+  scheduler applies with `PMIX_SESSION_EXTEND` before answering;
+- **growth before new work:** with nothing free, an extension that arrives
+  after a new request is still served first, when a node comes back;
+- **a release naming only a node** (`elastic shrink <node>`);
+- **a cancel** of a waiting request by its request id, and of a granted one,
+  which is answered `PMIX_ERR_EXISTS` with the id to release instead;
+- **a time limit** (`--time`), which PRRTE enforces by ending the session,
+  and an extension of time alone (`elastic extend - --alloc-id <id> --time
+  <spec>`), which is added to the limit rather than replacing it.
+- Where the PMIx defines `PMIX_SESSION_REDUCE`: **time given back**
+  (`elastic release-id <id> --time <spec>`), **a limit set outright**
+  (`--time-limit`), and **a release made to the scheduler directly**, which
+  PRRTE never hears of and the scheduler has to direct. `elastic` names
+  itself for that (`ELASTIC_TOOL_NSPACE`), as a scheduler accepts only tools
+  that do.
+
+`dsched` refuses to run as root unless told twice, as PRRTE does; the cases
+set `DSCHED_ALLOW_RUN_AS_ROOT` and its confirmation for the one process.

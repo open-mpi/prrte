@@ -131,8 +131,6 @@ static void _terminate_job(pmix_nspace_t jobid)
         return;
     }
 
-    prte_pmix_server_connection_job_failed(jobid);
-
     PMIX_CONSTRUCT(&procs, pmix_pointer_array_t);
     pmix_pointer_array_init(&procs, 1, 1, 1);
     PMIX_CONSTRUCT(&pobj, prte_proc_t);
@@ -141,6 +139,12 @@ static void _terminate_job(pmix_nspace_t jobid)
     prte_plm.terminate_procs(&procs);
     PMIX_DESTRUCT(&procs);
     PMIX_DESTRUCT(&pobj);
+
+    /* only once the kill is on its way: the news of this failure travels
+     * down the same daemon tree, so a process told of it is one whose
+     * daemon already has its orders - it cannot learn why it is going and
+     * carry on before they arrive */
+    prte_pmix_server_connection_job_failed(jobid);
 }
 
 static void job_errors(int fd, short args, void *cbdata)
@@ -239,8 +243,8 @@ static void job_errors(int fd, short args, void *cbdata)
              * daemons fail to start would only bury it. */
             if (PRTE_JOB_STATE_FAILED_TO_START == jdata->state
                 || PRTE_JOB_STATE_FAILED_TO_LAUNCH == jdata->state) {
-                prte_show_help(PRTE_JOB_NSPACE(jdata), "help-errmgr-base.txt", "failed-daemon-launch",
-                               true, prte_tool_basename);
+                prte_show_help_job(jdata, "help-errmgr-base.txt", "failed-daemon-launch",
+                                   true, prte_tool_basename);
             }
             prte_routing_is_enabled = false;
             PRTE_ACTIVATE_JOB_STATE(jdata, PRTE_JOB_STATE_DAEMONS_TERMINATED);
@@ -254,7 +258,7 @@ static void job_errors(int fd, short args, void *cbdata)
          * likely already output an error message */
         if (PRTE_JOB_STATE_ABORTED == jobstate && jdata->num_procs != jdata->num_reported) {
             prte_routing_is_enabled = false;
-            prte_show_help(PRTE_JOB_NSPACE(jdata), "help-errmgr-base.txt", "failed-daemon", true);
+            prte_show_help_job(jdata, "help-errmgr-base.txt", "failed-daemon", true);
         }
         /* there really isn't much else we can do since the problem
          * is in the DVM itself, so best just to terminate */
@@ -437,7 +441,9 @@ static void proc_errors(int fd, short args, void *cbdata)
              * DVM-shrink path relies on — its completion handler proactively
              * marks each target not-alive and sets its state to TERMINATED (see
              * ras_base_allocate.c), so the target's eventual real departure
-             * arrives here already handled.  The state test keeps this from
+             * arrives here already handled.  A rolled-back grow marks the
+             * started daemons it tells to leave the same way (grow_rollback
+             * in plm_base_launch_support.c).  The state test keeps this from
              * swallowing a FAILED_TO_START daemon (never alive, but its recorded
              * state is still below TERMINATED at this point) so that genuine
              * start failures are still handled below.  Gated on elastic mode so
@@ -450,6 +456,9 @@ static void proc_errors(int fd, short args, void *cbdata)
                                      "%s Comm failure for already-departed daemon %s - ignoring it",
                                      PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
                                      PRTE_NAME_PRINT(proc)));
+                /* ...but it is the news a completed shrink waits for: the
+                 * daemon has really gone, and with it its hold on the node */
+                prte_ras_base_daemon_departed(proc->rank);
                 goto cleanup;
             }
             /* mark the daemon as gone */
@@ -468,6 +477,10 @@ static void proc_errors(int fd, short args, void *cbdata)
              * over a failure the grow rollback has already absorbed. */
             if (prte_plm_base_grow_target_failed(proc->rank)) {
                 goto cleanup;
+            }
+            /* mark its node down, until a daemon reports from it again */
+            if (NULL != pptr->node) {
+                pptr->node->state = PRTE_NODE_STATE_DOWN;
             }
             /* NOTE: a daemon departing as part of a DVM *shrink* is not handled
              * here.  The collective shrink-completion handler tears each target
@@ -520,10 +533,10 @@ static void proc_errors(int fd, short args, void *cbdata)
                      * A daemon we have never placed has no node, and this
                      * message is the last thing that should turn a lost
                      * daemon into a segfault in the HNP */
-                    prte_show_help(PRTE_JOB_NSPACE(jdata), "help-errmgr-base.txt", "node-died", true,
-                                   PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), prte_process_info.nodename,
-                                   PRTE_NAME_PRINT(proc),
-                                   NULL == pptr->node ? "unknown" : pptr->node->name);
+                    prte_show_help_job(jdata, "help-errmgr-base.txt", "node-died", true,
+                                       PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), prte_process_info.nodename,
+                                       PRTE_NAME_PRINT(proc),
+                                       NULL == pptr->node ? "unknown" : pptr->node->name);
                 }
 
                 /* A daemon that never started while the DVM was first forming

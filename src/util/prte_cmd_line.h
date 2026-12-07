@@ -16,6 +16,7 @@
  *                         reserved.
  * Copyright (c) 2017-2022 IBM Corporation.  All rights reserved.
  * Copyright (c) 2021-2026 Nanook Consulting  All rights reserved.
+ * Copyright (c) 2026      SiPearl.  All rights reserved.
  * $COPYRIGHT$
  *
  * Additional copyrights may follow
@@ -77,6 +78,7 @@ BEGIN_C_DECLS
 #define PRTE_CLI_NO_READY_MSG           "no-ready-msg"              // none
 #define PRTE_CLI_DAEMONIZE              "daemonize"                 // none
 #define PRTE_CLI_SYSTEM_SERVER          "system-server"             // none
+#define PRTE_CLI_SCHEDULER              "scheduler"                 // required
 #define PRTE_CLI_SET_SID                "set-sid"                   // none
 #define PRTE_CLI_REPORT_PID             "report-pid"                // required
 #define PRTE_CLI_REPORT_URI             "report-uri"                // required
@@ -129,13 +131,13 @@ BEGIN_C_DECLS
 #define PRTE_CLI_MEM_ALLOC_KIND			"memory-alloc-kinds"        // required
 #define PRTE_CLI_GPU_SUPPORT			"gpu-support"				// required
 #define PRTE_CLI_TARGET_ALLOC           "alloc-id"                  // required
-#define PRTE_CLI_ALLOC_REFID            "alloc-refid"               // required
 #define PRTE_CLI_SESSION_ID             "session-id"                // required
 
 // Placement options
 #define PRTE_CLI_MAPBY                  "mapby"                     // required
 #define PRTE_CLI_RANKBY                 "rankby"                    // required
 #define PRTE_CLI_BINDTO                 "bindto"                    // required
+#define PRTE_CLI_MEMBIND                "membind"                   // required
 
 // Runtime options
 #define PRTE_CLI_RTOS                   "rtos"           			// required
@@ -196,6 +198,13 @@ BEGIN_C_DECLS
 // PRTE_CLI_SLOT, PRTE_CLI_NODE, PRTE_CLI_SPAN reused here
 #define PRTE_CLI_FILL       "fill"
 #define PRTE_CLI_OBJ        "object"
+
+// Memory binding directives
+// PRTE_CLI_NONE reused here
+#define PRTE_CLI_CAPACITY   "capacity"
+#define PRTE_CLI_LOCALITY   "locality"
+#define PRTE_CLI_BANDWIDTH  "bandwidth"
+#define PRTE_CLI_LATENCY    "latency"
 
 
 // Output directives
@@ -272,6 +281,7 @@ BEGIN_C_DECLS
 #define PRTE_CLI_INTERLEAVE "interleave"
 #define PRTE_CLI_SHARED     "shared"
 #define PRTE_CLI_NDEV       "ndev"
+#define PRTE_CLI_NIC        "nic"
 #define PRTE_CLI_REPORT     "report"
 #define PRTE_CLI_DISPALLOC  "displayalloc"
 // PRTE_CLI_DISPLAY reused here
@@ -352,7 +362,8 @@ typedef enum {
     PRTE_MAPQUAL_ORDERED,
     PRTE_MAPQUAL_INTERLEAVE,
     PRTE_MAPQUAL_SHARED,
-    PRTE_MAPQUAL_NDEV
+    PRTE_MAPQUAL_NDEV,
+    PRTE_MAPQUAL_NIC
 } prte_cli_mapqual_t;
 PRTE_EXPORT extern const pmix_cli_choice_t prte_cli_mapquals[];
 
@@ -391,6 +402,18 @@ typedef enum {
     PRTE_BINDER_PACKAGE
 } prte_cli_binder_t;
 PRTE_EXPORT extern const pmix_cli_choice_t prte_cli_binders[];
+
+/* --membind: the directive that chooses the node(s) a process' memory is
+ * bound to. These are PRRTE's directives, not the names of whatever
+ * implements them - prte_hwloc_base_parse_membind() translates them. */
+typedef enum {
+    PRTE_MEMBINDER_NONE,
+    PRTE_MEMBINDER_CAPACITY,
+    PRTE_MEMBINDER_LOCALITY,
+    PRTE_MEMBINDER_BANDWIDTH,
+    PRTE_MEMBINDER_LATENCY
+} prte_cli_membinder_t;
+PRTE_EXPORT extern const pmix_cli_choice_t prte_cli_membinders[];
 
 /* --bind-to: the qualifiers */
 typedef enum {
@@ -481,7 +504,8 @@ PRTE_EXPORT extern const pmix_cli_choice_t prte_cli_rtos_directives[];
  * message for that listing what it does accept, and the caller is the one
  * that knows which.
  *
- * @param nspace   the job the command line belongs to, for show_help
+ * @param jdata    the job the command line belongs to, for show_help - NULL
+ *                 for a tool's own command line or the DVM's
  * @param option   the option being parsed ("map-by"), for the message
  * @param input    the word as the user wrote it, with any "=value"
  * @param choices  the vocabulary
@@ -491,7 +515,8 @@ PRTE_EXPORT extern const pmix_cli_choice_t prte_cli_rtos_directives[];
  * @retval PRTE_ERR_NOT_FOUND  matches nothing - not yet reported
  * @retval PRTE_ERR_SILENT     reported
  */
-PRTE_EXPORT int prte_cli_match(const pmix_nspace_t nspace, const char *option,
+struct prte_job_t;
+PRTE_EXPORT int prte_cli_match(const struct prte_job_t *jdata, const char *option,
                                const char *input, const pmix_cli_choice_t *choices,
                                int *tag);
 

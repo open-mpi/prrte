@@ -84,6 +84,14 @@ PRTE_EXPORT void prte_plm_base_stack_trace_recv(int status, pmix_proc_t *sender,
                                                 prte_rml_tag_t tag, void *cbdata);
 
 PRTE_EXPORT int prte_plm_base_create_jobid(prte_job_t *jdata);
+/* Decide whom a job arriving in a launch request belongs to, from the
+ * request's sender and the process that asked for it (proxy). Returns
+ * PRTE_ERR_NOT_FOUND - and leaves the job ownerless - when that process's
+ * job is not one the master holds: there is then no user to run it as. */
+PRTE_EXPORT int prte_plm_base_job_owner(prte_job_t *jdata, const pmix_proc_t *sender,
+                                        const pmix_proc_t *proxy);
+/* Load nspace with the next "base@N" no job or tool of ours holds */
+PRTE_EXPORT int prte_plm_base_next_jobid(pmix_nspace_t nspace);
 PRTE_EXPORT int prte_plm_base_set_hnp_name(void);
 PRTE_EXPORT int prte_plm_base_setup_prted_cmd(int *argc, char ***argv);
 PRTE_EXPORT int prte_plm_base_setup_virtual_machine(prte_job_t *jdata);
@@ -126,6 +134,11 @@ PRTE_EXPORT int prte_plm_base_prted_exit_late(const pmix_proc_t *daemon);
 PRTE_EXPORT int prte_plm_base_prted_terminate_job(pmix_nspace_t jobid);
 PRTE_EXPORT int prte_plm_base_prted_kill_local_procs(pmix_pointer_array_t *procs);
 PRTE_EXPORT int prte_plm_base_prted_signal_local_procs(pmix_nspace_t job, int32_t signal);
+/* Signal the procs targets names - a job and rank each, PMIX_RANK_WILDCARD
+ * for the whole job - wherever they run, in one PRTE_DAEMON_SIGNAL_LOCAL_PROCS
+ * broadcast. No targets signals every proc of every job. */
+PRTE_EXPORT int prte_plm_base_prted_signal_targets(const pmix_proc_t *targets, size_t ntargets,
+                                                   int32_t signal);
 
 /*
  * communications utilities

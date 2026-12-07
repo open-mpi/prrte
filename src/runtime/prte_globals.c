@@ -94,12 +94,16 @@ static void campaign_construct(prte_shrink_campaign_t *p)
     p->alloc_id = NULL;
     p->req_id = NULL;
     p->have_requester = false;
+    p->session = NULL;
 }
 static void campaign_destruct(prte_shrink_campaign_t *p)
 {
     free(p->targets);
     free(p->alloc_id);
     free(p->req_id);
+    if (NULL != p->session) {
+        PMIX_RELEASE(p->session);
+    }
 }
 PMIX_CLASS_INSTANCE(prte_shrink_campaign_t, pmix_list_item_t,
                     campaign_construct, campaign_destruct);
@@ -136,10 +140,6 @@ PMIX_CLASS_INSTANCE(prte_grow_campaign_t, pmix_list_item_t,
  * false so that a daemon which somehow learns nothing sizes itself for the
  * job in front of it rather than for the largest case. */
 bool prte_persistent = false;
-/* Whether daemons of this DVM must prove they hold the DVM key before
- * another daemon will talk to them (src/util/prte_dvm_key.h).  On unless an
- * operator turns it off, and the HNP tells each daemon when it has been. */
-bool prte_oob_authenticate = true;
 /* A daemon's cue that plm/ssh is writing its DVM key down its stdin */
 bool prte_dvm_key_stdin = false;
 bool prte_allow_run_as_root = false;
@@ -154,7 +154,6 @@ bool prte_static_ports = false;
 char *prte_oob_static_ports = NULL;
 
 bool prte_keep_fqdn_hostnames = false;
-bool prte_have_fqdn_allocation = false;
 bool prte_show_resolved_nodenames = false;
 bool prte_do_not_resolve = false;
 int prte_hostname_cutoff = 1000;
@@ -285,6 +284,61 @@ prte_job_t *prte_get_job_data_object(const pmix_nspace_t job)
     return NULL;
 }
 
+/* The job a spawned job is linked under - on its children list, its spawn
+ * tree rooted where that job's is - or NULL for one with no parent job.
+ * That is the job of whoever asked for it (PRTE_JOB_LAUNCH_PROXY), never
+ * the daemons', and not the job whose name a tool holds when the tool asked
+ * for the job for itself (PRTE_JOB_NO_PARENT_PROC): a prun in a job script
+ * spawns no child of the script. A tool's own job is a parent here, as it
+ * always was - a tool's tree is rooted at the tool.
+ *
+ * Linking and unlinking both ask this, so they cannot disagree about whether
+ * a job is on a list. Returns a borrowed pointer. */
+prte_job_t *prte_get_spawn_parent(prte_job_t *jdata)
+{
+    pmix_proc_t *proxy = NULL;
+    prte_job_t *parent = NULL;
+
+    if (!prte_get_attribute(&jdata->attributes, PRTE_JOB_LAUNCH_PROXY, (void **) &proxy,
+                            PMIX_PROC) ||
+        NULL == proxy) {
+        return NULL;
+    }
+    if (!PMIX_CHECK_NSPACE_STRICT(proxy->nspace, PRTE_PROC_MY_NAME->nspace)) {
+        parent = prte_get_job_data_object(proxy->nspace);
+    }
+    PMIX_PROC_RELEASE(proxy);
+    if (NULL != parent && !PRTE_FLAG_TEST(parent, PRTE_JOB_FLAG_TOOL) &&
+        PRTE_ATTR_IS_TRUE(&jdata->attributes, PRTE_JOB_NO_PARENT_PROC)) {
+        parent = NULL;
+    }
+    return parent;
+}
+
+/* Did a tool ask for this job - a prun, say - as opposed to an application
+ * process, or the DVM itself? Such a job's results are the tool's: its output
+ * is delivered to it and its exit status returned to it, for it to act on.
+ * PRTE_JOB_DVM_JOB says the requester was a tool; prterun also marks its own
+ * job so when something launched prterun, but prterun is the requester there
+ * (the launch proxy is our own daemon), and that job is not a tool's. */
+bool prte_job_requested_by_tool(prte_job_t *jdata)
+{
+    pmix_proc_t *proxy = NULL;
+    bool tool;
+
+    if (NULL == jdata || !PRTE_ATTR_IS_TRUE(&jdata->attributes, PRTE_JOB_DVM_JOB)) {
+        return false;
+    }
+    if (!prte_get_attribute(&jdata->attributes, PRTE_JOB_LAUNCH_PROXY, (void **) &proxy,
+                            PMIX_PROC) ||
+        NULL == proxy) {
+        return false;
+    }
+    tool = !PMIX_CHECK_NSPACE_STRICT(proxy->nspace, PRTE_PROC_MY_NAME->nspace);
+    PMIX_PROC_RELEASE(proxy);
+    return tool;
+}
+
 int prte_set_job_data_object(prte_job_t *jdata)
 {
     prte_job_t *jptr;
@@ -323,7 +377,8 @@ int prte_set_job_data_object(prte_job_t *jdata)
     return PRTE_SUCCESS;
 }
 
-prte_session_t *prte_get_session_object(const uint32_t session_id)
+/* The registered session whose session id is session_id, pending or not */
+static prte_session_t *session_from_session_id(const uint32_t session_id)
 {
     prte_session_t *session;
     int i;
@@ -344,7 +399,23 @@ prte_session_t *prte_get_session_object(const uint32_t session_id)
     return NULL;
 }
 
-prte_session_t *prte_get_session_object_from_id(const char *id)
+prte_session_t *prte_get_session_object(const uint32_t session_id)
+{
+    prte_session_t *session = session_from_session_id(session_id);
+
+    if (NULL != session && PRTE_FLAG_TEST(session, PRTE_SESSION_FLAG_PENDING)) {
+        return NULL;
+    }
+    return session;
+}
+
+bool prte_session_id_in_use(const uint32_t session_id)
+{
+    return NULL != session_from_session_id(session_id);
+}
+
+/* The registered session whose PMIX_ALLOC_ID is id, pending or not */
+static prte_session_t *session_from_alloc_id(const char *id)
 {
     prte_session_t *session;
     int i;
@@ -370,6 +441,31 @@ prte_session_t *prte_get_session_object_from_id(const char *id)
         }
     }
     return NULL;
+}
+
+prte_session_t *prte_get_session_object_from_id(const char *id)
+{
+    prte_session_t *session = session_from_alloc_id(id);
+
+    if (NULL != session && PRTE_FLAG_TEST(session, PRTE_SESSION_FLAG_PENDING)) {
+        return NULL;
+    }
+    return session;
+}
+
+prte_session_t *prte_get_pending_session(const char *id)
+{
+    prte_session_t *session = session_from_alloc_id(id);
+
+    if (NULL != session && !PRTE_FLAG_TEST(session, PRTE_SESSION_FLAG_PENDING)) {
+        return NULL;
+    }
+    return session;
+}
+
+bool prte_session_alloc_id_in_use(const char *id)
+{
+    return NULL != session_from_alloc_id(id);
 }
 
 /* See the block comment in prte_globals.h.  These three are the gate between
@@ -403,7 +499,9 @@ int prte_get_allocation_session(const char *allocid, prte_session_t **session)
     if (NULL == allocid) {
         return PRTE_ERR_BAD_PARAM;
     }
-    *session = prte_get_session_object_from_id(allocid);
+    /* a pending allocation too: it is what the allocation queries report,
+     * alongside the granted ones */
+    *session = session_from_alloc_id(allocid);
     if (NULL == *session) {
         return PRTE_ERR_NOT_FOUND;
     }
@@ -445,32 +543,53 @@ int prte_get_proc_runtime_state(const prte_proc_t *proc, prte_proc_state_t *stat
     return PRTE_SUCCESS;
 }
 
-prte_session_t *prte_get_session_object_from_refid(const char *refid)
+int prte_get_session_object_from_refid(const char *nspace, const char *refid,
+                                       prte_session_t **session)
 {
-    prte_session_t *session;
+    prte_session_t *s;
     int i;
 
-    /* if the job data wasn't setup, we cannot provide the data */
-    if (NULL == prte_sessions) {
-        return NULL;
-    }
-    /* if the session ID is invalid, then reject it */
-    if (NULL == refid) {
-        return NULL;
+    *session = NULL;
+    if (NULL == prte_sessions || NULL == nspace || NULL == refid) {
+        return PRTE_ERR_NOT_FOUND;
     }
     for (i = 0; i < prte_sessions->size; i++) {
-        session = (prte_session_t *) pmix_pointer_array_get_item(prte_sessions, i);
-        if (NULL == session) {
+        s = (prte_session_t *) pmix_pointer_array_get_item(prte_sessions, i);
+        if (NULL == s || NULL == s->user_refid ||
+            PRTE_FLAG_TEST(s, PRTE_SESSION_FLAG_PENDING) ||
+            !PMIX_CHECK_NSPACE(s->requested_by.nspace, nspace) ||
+            0 != strcasecmp(s->user_refid, refid)) {
             continue;
         }
-        if (NULL == session->user_refid) {
-            continue;
+        if (NULL != *session) {
+            *session = NULL;
+            return PRTE_ERR_BAD_PARAM;
         }
-        if (0 == strcasecmp(session->user_refid, refid)) {
-            return session;
-        }
+        *session = s;
     }
-    return NULL;
+    return (NULL == *session) ? PRTE_ERR_NOT_FOUND : PRTE_SUCCESS;
+}
+
+void prte_session_set_requested_by(prte_session_t *session, const pmix_proc_t *proc)
+{
+    prte_job_t *job;
+    prte_app_context_t *app;
+
+    PMIX_XFER_PROCID(&session->requested_by, proc);
+    if (NULL != session->requested_cmd) {
+        free(session->requested_cmd);
+        session->requested_cmd = NULL;
+    }
+    /* a tool's job holds the command line it sent when it connected, if it
+     * sent one; an application's, the one it was started with */
+    job = prte_get_job_data_object(proc->nspace);
+    if (NULL == job || NULL == job->apps) {
+        return;
+    }
+    app = (prte_app_context_t *) pmix_pointer_array_get_item(job->apps, 0);
+    if (NULL != app && NULL != app->argv) {
+        session->requested_cmd = PMIx_Argv_join(app->argv, ' ');
+    }
 }
 
 /* Monotonic, never reused: a released session's slot is handed to the next
@@ -526,6 +645,16 @@ void prte_set_job_session(prte_job_t *jdata, prte_session_t *session)
     old = jdata->session;
     if (NULL != session) {
         PMIX_RETAIN(session);
+        /* Record the id where the daemons will find it. jdata->session is
+         * known only here on the HNP; the job's global attributes travel
+         * with it, and each daemon gives PMIx the job's session from this
+         * attribute when it registers the namespace. PMIx cannot work the
+         * session out for itself, so a job bound to one by any path - a
+         * spawn target included - has to carry it */
+        prte_set_attribute(&jdata->attributes, PRTE_JOB_SESSION_ID, PRTE_ATTR_GLOBAL,
+                           &session->session_id, PMIX_UINT32);
+    } else {
+        prte_remove_attribute(&jdata->attributes, PRTE_JOB_SESSION_ID);
     }
     jdata->session = session;
     if (NULL != old) {
@@ -1209,6 +1338,7 @@ static void session_con(prte_session_t *s)
     s->alloc_refid = NULL;
     s->alloc_module = NULL;
     memset(&s->timeout, 0, sizeof(struct timeval));
+    s->expires = 0;
     s->timer = NULL;
     s->results = NULL;
     s->nresults = 0;
@@ -1220,14 +1350,17 @@ static void session_con(prte_session_t *s)
     pmix_pointer_array_init(s->jobs, PRTE_GLOBAL_ARRAY_BLOCK_SIZE,
                             PRTE_GLOBAL_ARRAY_MAX_SIZE,
                             PRTE_GLOBAL_ARRAY_BLOCK_SIZE);
-    s->owners = NULL;
     PMIX_LOAD_NSPACE(s->owner, NULL);
     s->owner_job = NULL;
     PMIX_LOAD_PROCID(&s->requestor, NULL, PMIX_RANK_INVALID);
+    PMIX_LOAD_PROCID(&s->requested_by, NULL, PMIX_RANK_INVALID);
+    s->requested_cmd = NULL;
     s->owner_uid = PRTE_INVALID_UID;
     s->owner_gid = PRTE_INVALID_GID;
     s->inheritance = PRTE_INHERIT_DEFAULT_VALUE;
     s->acquisition = 0;
+    memset(&s->granted, 0, sizeof(struct timeval));
+    memset(&s->submitted, 0, sizeof(struct timeval));
 }
 static void session_des(prte_session_t *s)
 {
@@ -1260,6 +1393,9 @@ static void session_des(prte_session_t *s)
     if (NULL != s->alloc_module) {
         free(s->alloc_module);
     }
+    if (NULL != s->requested_cmd) {
+        free(s->requested_cmd);
+    }
 
     for (n=0; n < s->nodes->size; n++) {
         nd = (prte_node_t*)pmix_pointer_array_get_item(s->nodes, n);
@@ -1291,10 +1427,6 @@ static void session_des(prte_session_t *s)
     }
     PMIX_RELEASE(s->jobs);
 
-    if (NULL != s->owners) {
-        PMIx_Argv_free(s->owners);
-        s->owners = NULL;
-    }
     /* balance the PMIX_RETAIN taken in create_reservation */
     if (NULL != s->owner_job) {
         PMIX_RELEASE(s->owner_job);
@@ -1324,85 +1456,6 @@ static void session_des(prte_session_t *s)
 PMIX_CLASS_INSTANCE(prte_session_t,
                     pmix_object_t,
                     session_con, session_des);
-
-bool prte_session_is_owned_by(prte_session_t *session,
-                              const pmix_nspace_t nspace)
-{
-    prte_job_t *jdata;
-    int n;
-
-    /* the default session is usable by everyone */
-    if (NULL == session || session == prte_default_session) {
-        return true;
-    }
-    /* The scheduler is an implicit owner of every session - but only if
-     * there IS one. PMIX_CHECK_NSPACE answers "true" when either side is an
-     * empty nspace (that is its wildcard rule), and scheduler.nspace is
-     * empty until a scheduler connects. Testing it unguarded therefore
-     * declared every namespace to be the scheduler on every DVM running
-     * without one, which is the common case - and that turned the whole
-     * reservation ownership check into an unconditional "yes". */
-    if (!PMIX_NSPACE_INVALID(prte_pmix_server_globals.scheduler.nspace) &&
-        PMIX_CHECK_NSPACE(prte_pmix_server_globals.scheduler.nspace, nspace)) {
-        return true;
-    }
-    if (NULL != session->owners) {
-        for (n = 0; NULL != session->owners[n]; n++) {
-            if (PMIX_CHECK_NSPACE(session->owners[n], nspace)) {
-                return true;
-            }
-        }
-    }
-
-    /* The namespace test above is what keeps other JOBS in this DVM out of
-     * somebody else's allocation, and it is the whole answer for them. It is
-     * not the whole answer for a TOOL: a tool namespace is minted per
-     * invocation, so the reservation a user's first command created could
-     * never be named by their second one - and once that first command
-     * exited, its namespace was gone and the allocation was unreachable by
-     * anybody at all. The user is the other half of the identity here, so a
-     * tool presenting the uid the reservation was granted to may act on it:
-     * spawn into it, extend it, release it. An application job never reaches
-     * this - it is not a tool, and its namespace is its identity. */
-    if (PRTE_INVALID_UID == session->owner_uid) {
-        return false;
-    }
-    jdata = prte_get_job_data_object(nspace);
-    if (NULL == jdata ||
-        !PRTE_FLAG_TEST(jdata, PRTE_JOB_FLAG_TOOL) ||
-        PRTE_INVALID_UID == jdata->uid) {
-        return false;
-    }
-    return (jdata->uid == session->owner_uid);
-}
-
-void prte_session_add_owner(prte_session_t *session,
-                            const pmix_nspace_t nspace)
-{
-    int n;
-
-    /* the default session is owned by everyone - nothing to record */
-    if (NULL == session || session == prte_default_session) {
-        return;
-    }
-    /* An EMPTY namespace must never enter the owner set. PMIx_Check_nspace
-     * answers "true" whenever either side is empty - that is its wildcard
-     * rule - so an empty entry here makes prte_session_is_owned_by() say yes
-     * to every namespace that ever asks, silently retiring the reservation's
-     * ownership gate. A caller with nothing to record has nothing to grant. */
-    if (PMIX_NSPACE_INVALID(nspace)) {
-        return;
-    }
-    if (NULL != session->owners) {
-        for (n = 0; NULL != session->owners[n]; n++) {
-            if (PMIX_CHECK_NSPACE(session->owners[n], nspace)) {
-                /* already present */
-                return;
-            }
-        }
-    }
-    PMIx_Argv_append_nosize(&session->owners, nspace);
-}
 
 #if PRTE_PICKY_COMPILERS
 void prte_hide_unused_params(int x, ...)

@@ -23,7 +23,6 @@ dist_rst_DATA = \
     cli-add-host.rst \
     cli-add-hostfile.rst \
     cli-alloc-id.rst \
-    cli-alloc-refid.rst \
     cli-allow-run-as-root.rst \
     cli-app-prefix.rst \
     cli-app.rst \
@@ -48,6 +47,7 @@ dist_rst_DATA = \
     cli-leave-session-attached.rst \
     cli-map-by.rst \
     cli-max-restarts.rst \
+    cli-membind.rst \
     cli-memory-alloc-kinds.rst \
     cli-namespace.rst \
     cli-no-aggregate-help.rst \

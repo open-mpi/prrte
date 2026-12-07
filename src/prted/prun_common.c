@@ -800,15 +800,11 @@ int prun_common(pmix_cli_result_t *results,
         PMIX_INFO_LIST_ADD(ret, tinfo, PMIX_SERVER_NSPACE, opt->values[0], PMIX_STRING);
     }
 
-    /* set our session directory to something hopefully unique so
-     * our rendezvous files don't conflict with other prun/prte
-     * instances */
-    pmix_asprintf(&sessdir, "%s/%s.session.%s.%lu.%lu", pmix_tmp_directory(), prte_tool_basename,
-                  prte_process_info.nodename, (unsigned long) geteuid(), (unsigned long) getpid());
-    /* PMIx trusts the directory it is given, so this name - which anyone
-     * could predict - has to be seen to be ours before it is handed over;
-     * if it is taken, we are given another beside it.  We then own its
-     * removal: PMIx only removes a directory it made */
+    /* a session directory of our own, <tmpdir>/<tool>.XXXXXX, so our
+     * rendezvous files don't conflict with other prun/prte instances -
+     * prte_session_dir_create makes the name unique and gives it back.
+     * We then own its removal: PMIx only removes a directory it made */
+    pmix_asprintf(&sessdir, "%s/%s", pmix_tmp_directory(), prte_tool_basename);
     if (NULL == sessdir ||
         PRTE_SUCCESS != prte_session_dir_create(&sessdir, &sessdir_created)) {
         free(sessdir);
@@ -934,6 +930,13 @@ int prun_common(pmix_cli_result_t *results,
     /* we want to be notified upon job completion */
     flag = true;
     PMIX_INFO_LIST_ADD(ret, jinfo, PMIX_NOTIFY_COMPLETION, &flag, PMIX_BOOL);
+
+    /* and the DVM is to know a tool is asking. Our name may be an
+     * application process's - started from a job script, we took that
+     * process's identity from the environment - but the job we launch is
+     * not that process's child. A PMIx server that follows the Standard
+     * says so itself, and replaces this; one that does not passes it on */
+    PMIX_INFO_LIST_ADD(ret, jinfo, PMIX_REQUESTOR_IS_TOOL, &flag, PMIX_BOOL);
 
     /* pickup any relevant envars */
     ninfo = 4;
@@ -1310,7 +1313,6 @@ DONE:
 static const char *alloc_target_opts[] = {
     PRTE_CLI_SESSION_ID,
     PRTE_CLI_TARGET_ALLOC,
-    PRTE_CLI_ALLOC_REFID,
     NULL
 };
 
@@ -1579,7 +1581,7 @@ int prte_prun_parse_common_cli(void *jinfo, pmix_cli_result_t *results,
     }
     if (1 < ntargets) {
         prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-schizo-base.txt", "alloc-target-conflict", true,
-                       PRTE_CLI_SESSION_ID, PRTE_CLI_TARGET_ALLOC, PRTE_CLI_ALLOC_REFID);
+                       PRTE_CLI_SESSION_ID, PRTE_CLI_TARGET_ALLOC);
         PRTE_UPDATE_EXIT_STATUS(PRTE_ERR_FATAL);
         return PRTE_ERR_BAD_PARAM;
     }
@@ -1607,10 +1609,6 @@ int prte_prun_parse_common_cli(void *jinfo, pmix_cli_result_t *results,
     opt = pmix_cmd_line_get_param(results, PRTE_CLI_TARGET_ALLOC);
     if (NULL != opt) {
         PMIX_INFO_LIST_ADD(ret, jinfo, PMIX_ALLOC_ID, opt->values[0], PMIX_STRING);
-    }
-    opt = pmix_cmd_line_get_param(results, PRTE_CLI_ALLOC_REFID);
-    if (NULL != opt) {
-        PMIX_INFO_LIST_ADD(ret, jinfo, PMIX_ALLOC_REQ_ID, opt->values[0], PMIX_STRING);
     }
 
     /* give the schizo components a chance to add to the job info */

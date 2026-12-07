@@ -23,8 +23,8 @@
  *  - prte_get_session_object_from_refid() compared against
  *    session->user_refid without checking it for NULL, so a single
  *    reservation created without a user reference id (they are optional -
- *    the sibling lookup on alloc_refid does check) crashed every subsequent
- *    lookup by refid;
+ *    the sibling lookup on alloc_refid does check) made every subsequent
+ *    lookup by refid dereference a NULL;
  *  - prte_node_match() dereferenced prte_node_pool unconditionally when
  *    asked to search the global pool, which is a NULL pointer until
  *    prte_init has laid the global arrays out;
@@ -51,6 +51,12 @@
  *    stepped past the terminating NUL, and ranges excluded their upper
  *    bound.
  *
+ *  - a message about a request went to every tool connected to the DVM.
+ *    test_show_help_target checks whom the requester info array names as
+ *    its PMIX_LOG_TARGET: a job's launch proxy, followed up to the tool at
+ *    the top of the tree; the scheduler, with PMIX_REQUESTOR, for a
+ *    requester the DVM has no job for; nobody for the DVM's own job.
+ *
  * Everything is driven through the exported entry points, so the tests keep
  * working if the internals are rearranged.
  */
@@ -69,15 +75,18 @@
 #include "src/mca/ras/base/base.h"
 #include "src/mca/rmaps/rmaps_types.h"
 #include "src/pmix/pmix-internal.h"
+#include "src/prted/pmix/pmix_server_internal.h"
 #include "src/rml/oob/oob.h"
 #include "src/rml/rml.h"
 #include "src/runtime/prte_globals.h"
+#include "src/runtime/prte_node_index.h"
 #include "src/runtime/prte_progress_threads.h"
 #include "src/runtime/prte_worker_pool.h"
 #include "src/runtime/runtime.h"
 #include "src/util/attr.h"
 #include "src/util/nidmap.h"
 #include "src/util/proc_info.h"
+#include "src/util/prte_show_help.h"
 
 #include "src/runtime/data_server/ds.h"
 #include "src/runtime/data_server/prte_data_server.h"
@@ -290,7 +299,7 @@ static int test_job_catchup_skips_pending_launch(void)
 static int test_session_registry(void)
 {
     int failures = 0;
-    prte_session_t *s1, *s2, *dup;
+    prte_session_t *s1, *s2, *dup, *found;
 
     reset_globals();
 
@@ -298,10 +307,17 @@ static int test_session_registry(void)
     s1->session_id = 100;
     s1->alloc_refid = strdup("alloc-100");
     s1->user_refid = strdup("user-100");
+    /* a user refid names a session only to the job that requested it */
+    PMIX_LOAD_PROCID(&s1->requested_by, "ns-100", 0);
     CHECK("session: insert succeeds", PRTE_SUCCESS == prte_set_session_object(s1));
     CHECK("session: lookup by id", s1 == prte_get_session_object(100));
     CHECK("session: lookup by alloc refid", s1 == prte_get_session_object_from_id("alloc-100"));
-    CHECK("session: lookup by user refid", s1 == prte_get_session_object_from_refid("user-100"));
+    CHECK("session: lookup by user refid",
+          PRTE_SUCCESS == prte_get_session_object_from_refid("ns-100", "user-100", &found) &&
+              s1 == found);
+    CHECK("session: ...only for the job that requested it",
+          PRTE_ERR_NOT_FOUND == prte_get_session_object_from_refid("ns-200", "user-100", &found) &&
+              NULL == found);
 
     /* A reservation may carry an alloc id without a user reference id -
      * PMIX_ALLOC_REQ_ID is the requester's own optional label.  The refid
@@ -313,10 +329,13 @@ static int test_session_registry(void)
     s2->alloc_refid = strdup("alloc-200");
     /* user_refid deliberately left NULL */
     CHECK("session: second insert succeeds", PRTE_SUCCESS == prte_set_session_object(s2));
+    PMIX_LOAD_PROCID(&s2->requested_by, "ns-100", 0);
     CHECK("session: refid lookup survives a session with no user refid",
-          s1 == prte_get_session_object_from_refid("user-100"));
+          PRTE_SUCCESS == prte_get_session_object_from_refid("ns-100", "user-100", &found) &&
+              s1 == found);
     CHECK("session: refid lookup misses cleanly",
-          NULL == prte_get_session_object_from_refid("user-999"));
+          PRTE_ERR_NOT_FOUND == prte_get_session_object_from_refid("ns-100", "user-999", &found) &&
+              NULL == found);
     CHECK("session: alloc-id lookup still works alongside it",
           s2 == prte_get_session_object_from_id("alloc-200"));
     /* symmetrically, a session with no alloc_refid must not break that one */
@@ -324,7 +343,12 @@ static int test_session_registry(void)
 
     /* NULL keys are a miss, not a crash */
     CHECK("session: NULL alloc id misses", NULL == prte_get_session_object_from_id(NULL));
-    CHECK("session: NULL user refid misses", NULL == prte_get_session_object_from_refid(NULL));
+    CHECK("session: NULL user refid misses",
+          PRTE_ERR_NOT_FOUND == prte_get_session_object_from_refid("ns-100", NULL, &found) &&
+              NULL == found);
+    CHECK("session: NULL namespace misses",
+          PRTE_ERR_NOT_FOUND == prte_get_session_object_from_refid(NULL, "user-100", &found) &&
+              NULL == found);
     CHECK("session: unknown id misses", NULL == prte_get_session_object(4242));
 
     /* session ids are unique */
@@ -332,6 +356,107 @@ static int test_session_registry(void)
     dup->session_id = 100;
     CHECK("session: duplicate id refused", PRTE_EXISTS == prte_set_session_object(dup));
     PMIX_RELEASE(dup);
+
+    reset_globals();
+    return failures;
+}
+
+/* A session's grant time is served whenever it is not zero, so a new
+ * session must have none. Released and allocated again so the second may
+ * reuse the first's memory. */
+static int test_session_granted_unset(void)
+{
+    int failures = 0;
+    prte_session_t *s;
+
+    s = PMIX_NEW(prte_session_t);
+    s->granted.tv_sec = 12345;
+    s->granted.tv_usec = 678;
+    PMIX_RELEASE(s);
+    s = PMIX_NEW(prte_session_t);
+    CHECK("session: a new session has no grant time",
+          0 == s->granted.tv_sec && 0 == s->granted.tv_usec);
+    PMIX_RELEASE(s);
+    return failures;
+}
+
+/* Likewise the submit time, served beside it. */
+static int test_session_submitted_unset(void)
+{
+    int failures = 0;
+    prte_session_t *s;
+
+    s = PMIX_NEW(prte_session_t);
+    s->submitted.tv_sec = 12345;
+    s->submitted.tv_usec = 678;
+    PMIX_RELEASE(s);
+    s = PMIX_NEW(prte_session_t);
+    CHECK("session: a new session has no submit time",
+          0 == s->submitted.tv_sec && 0 == s->submitted.tv_usec);
+    PMIX_RELEASE(s);
+    return failures;
+}
+
+/* A pending session - an allocation the scheduler has queued and not granted
+ * (PRTE_SESSION_FLAG_PENDING) - holds no nodes, so the ordinary lookups must
+ * not hand it to anyone who would spawn onto it, extend, release or control
+ * it: naming it is "not found", as it was before the scheduler answered.
+ * Only the lookups that say so find it, and the id checks count it as taken,
+ * or a second session could be registered under an id that is about to be
+ * granted. Once granted it is found like any other. */
+static int test_session_pending(void)
+{
+    int failures = 0;
+    prte_session_t *s, *found;
+    prte_proc_type_t saved;
+    int rc;
+
+    reset_globals();
+
+    s = PMIX_NEW(prte_session_t);
+    s->session_id = 300;
+    s->alloc_refid = strdup("300");
+    s->user_refid = strdup("req-300");
+    PMIX_LOAD_PROCID(&s->requested_by, "ns-300", 0);
+    PRTE_FLAG_SET(s, PRTE_SESSION_FLAG_PENDING);
+    CHECK("pending: insert succeeds", PRTE_SUCCESS == prte_set_session_object(s));
+
+    CHECK("pending: hidden from the session-id lookup", NULL == prte_get_session_object(300));
+    CHECK("pending: hidden from the alloc-id lookup", NULL == prte_get_session_object_from_id("300"));
+    CHECK("pending: hidden from the req-id lookup",
+          PRTE_ERR_NOT_FOUND == prte_get_session_object_from_refid("ns-300", "req-300", &found) &&
+              NULL == found);
+    CHECK("pending: found by the pending lookup", s == prte_get_pending_session("300"));
+    CHECK("pending: the pending lookup misses an unknown id", NULL == prte_get_pending_session("301"));
+    CHECK("pending: the pending lookup misses NULL", NULL == prte_get_pending_session(NULL));
+    CHECK("pending: its session id is in use", prte_session_id_in_use(300));
+    CHECK("pending: its alloc id is in use", prte_session_alloc_id_in_use("300"));
+    CHECK("pending: an unknown session id is not", !prte_session_id_in_use(301));
+    CHECK("pending: an unknown alloc id is not", !prte_session_alloc_id_in_use("301"));
+
+    /* the allocation queries report it; listing its nodes does not, since
+     * it has none */
+    saved = prte_process_info.proc_type;
+    prte_process_info.proc_type = PRTE_PROC_MASTER;
+    found = NULL;
+    rc = prte_get_allocation_session("300", &found);
+    CHECK("pending: the allocation-session accessor finds it",
+          PRTE_SUCCESS == rc && s == found);
+    {
+        pmix_pointer_array_t *nodes = NULL;
+        CHECK("pending: the allocated-nodes accessor does not",
+              PRTE_ERR_NOT_FOUND == prte_get_allocated_nodes("300", &nodes) && NULL == nodes);
+    }
+    prte_process_info.proc_type = saved;
+
+    /* granted: found as any other session */
+    PRTE_FLAG_UNSET(s, PRTE_SESSION_FLAG_PENDING);
+    CHECK("granted: found by session id", s == prte_get_session_object(300));
+    CHECK("granted: found by alloc id", s == prte_get_session_object_from_id("300"));
+    CHECK("granted: found by req id from its requester",
+          PRTE_SUCCESS == prte_get_session_object_from_refid("ns-300", "req-300", &found) &&
+              s == found);
+    CHECK("granted: no longer found by the pending lookup", NULL == prte_get_pending_session("300"));
 
     reset_globals();
     return failures;
@@ -399,62 +524,31 @@ static int test_session_job_backref(void)
 static int test_session_ownership(void)
 {
     int failures = 0;
-    prte_session_t *s, *s2;
-    prte_session_t *saved_default;
+    prte_session_t *s;
+    uid_t owner = 4711, other = 4712;
 
     reset_globals();
-    saved_default = prte_default_session;
+    PMIX_CONSTRUCT(&prte_pmix_server_globals.users, pmix_list_t);
 
     s = PMIX_NEW(prte_session_t);
     s->session_id = 7;
     CHECK("owner: insert succeeds", PRTE_SUCCESS == prte_set_session_object(s));
 
-    /* a fresh reservation has no owners, so nobody may spawn into it */
-    CHECK("owner: an unowned reservation admits nobody", !prte_session_is_owned_by(s, NS("nsA")));
+    /* A reservation is its user's: whether a job may be placed on it, or
+     * the reservation changed, is a question about who asked, never about
+     * which namespace did. One whose requester presented no identity is
+     * root's and our own user's alone. */
+    CHECK("owner: an unowned reservation admits root", prte_pmix_server_session_permitted_uid(s, 0));
+    CHECK("owner: ...and our own user",
+          prte_pmix_server_session_permitted_uid(s, prte_process_info.euid));
+    CHECK("owner: ...and nobody else", !prte_pmix_server_session_permitted_uid(s, other));
+    s->owner_uid = owner;
+    CHECK("owner: its owner is admitted", prte_pmix_server_session_permitted_uid(s, owner));
+    CHECK("owner: another user is not", !prte_pmix_server_session_permitted_uid(s, other));
+    CHECK("owner: root still is", prte_pmix_server_session_permitted_uid(s, 0));
+    CHECK("owner: no session admits nobody", !prte_pmix_server_session_permitted_uid(NULL, 0));
 
-    prte_session_add_owner(s, NS("nsA"));
-    CHECK("owner: the added namespace is admitted", prte_session_is_owned_by(s, NS("nsA")));
-    CHECK("owner: others are still refused", !prte_session_is_owned_by(s, NS("nsB")));
-
-    /* adding twice must not grow the list - owners accumulates one entry per
-     * namespace spawned into the session, and a job can be spawned into the
-     * same session repeatedly */
-    prte_session_add_owner(s, NS("nsA"));
-    CHECK("owner: re-adding is a no-op", 1 == PMIx_Argv_count(s->owners));
-    prte_session_add_owner(s, NS("nsB"));
-    CHECK("owner: a second namespace appends", 2 == PMIx_Argv_count(s->owners));
-    CHECK("owner: and is admitted", prte_session_is_owned_by(s, NS("nsB")));
-
-    /* the default session belongs to everyone and records no owners */
-    prte_default_session = s;
-    CHECK("owner: the default session admits anyone", prte_session_is_owned_by(s, NS("nsZ")));
-    prte_session_add_owner(s, NS("nsZ"));
-    CHECK("owner: the default session records nothing", 2 == PMIx_Argv_count(s->owners));
-    prte_default_session = saved_default;
-
-    /* a NULL session is the default pool */
-    CHECK("owner: NULL session admits anyone", prte_session_is_owned_by(NULL, NS("nsZ")));
-
-    /* An EMPTY namespace must never be recorded as an owner, and the case
-     * that matters is a reservation whose owner list is still empty - with
-     * entries present, the wildcard below makes the empty one look like a
-     * duplicate and it is dropped by accident rather than on purpose.
-     *
-     * This is not hypothetical: a spawn request arrives with no namespace at
-     * all (the HNP names the job later, in prte_plm_base_setup_job), so the
-     * code that granted the spawned job ownership at request-vetting time
-     * handed in exactly this.  An empty entry does not merely fail to
-     * identify anybody - PMIx_Check_nspace treats an empty side as a
-     * wildcard, so it matches EVERY namespace and retires the reservation's
-     * ownership gate for good. */
-    s2 = PMIX_NEW(prte_session_t);
-    s2->session_id = 8;
-    CHECK("owner: second insert succeeds", PRTE_SUCCESS == prte_set_session_object(s2));
-    prte_session_add_owner(s2, NS(""));
-    CHECK("owner: an empty namespace is not recorded", 0 == PMIx_Argv_count(s2->owners));
-    CHECK("owner: an empty owner does not admit everybody",
-          !prte_session_is_owned_by(s2, NS("nsC")));
-
+    PMIX_LIST_DESTRUCT(&prte_pmix_server_globals.users);
     reset_globals();
     return failures;
 }
@@ -687,6 +781,161 @@ static int test_node_matching(void)
 }
 
 /* ------------------------------------------------------------------ */
+/* the node index                                                     */
+/* ------------------------------------------------------------------ */
+
+/* prte_node_index_t answers what the walks over a list or the pool answer,
+ * so it is checked against them: nodes are drawn from a handful of names,
+ * so that names and aliases collide and more than one node can match,
+ * including our own nodename and "localhost" (which prte_node_match()
+ * resolves to our nodename for node names but not for aliases). Every
+ * index answer must be the node the walk would have reached first, before
+ * and after nodes are taken out. */
+static const char *ni_names[] = {"n0", "n1", "n2", "n3", "n4", "n5", "localhost", NULL, NULL};
+
+static prte_node_t *ni_walk_node(pmix_list_t *list, prte_node_t *q)
+{
+    prte_node_t *nd;
+    int i;
+
+    if (NULL != list) {
+        PMIX_LIST_FOREACH(nd, list, prte_node_t) {
+            if (prte_nptr_match(q, nd)) {
+                return nd;
+            }
+        }
+        return NULL;
+    }
+    for (i = 0; i < prte_node_pool->size; i++) {
+        nd = (prte_node_t *) pmix_pointer_array_get_item(prte_node_pool, i);
+        if (NULL != nd && NULL != nd->name && prte_nptr_match(q, nd)) {
+            return nd;
+        }
+    }
+    return NULL;
+}
+
+static prte_node_t *ni_make(unsigned *seed)
+{
+    prte_node_t *nd;
+    int k, nal;
+
+    nd = make_node(ni_names[rand_r(seed) % 8]);
+    nal = rand_r(seed) % 3;
+    for (k = 0; k < nal; k++) {
+        PMIx_Argv_append_unique_nosize(&nd->aliases, ni_names[rand_r(seed) % 8]);
+    }
+    return nd;
+}
+
+static int ni_compare(prte_node_index_t *idx, pmix_list_t *list, unsigned *seed, const char *what)
+{
+    int failures = 0, q;
+    prte_node_t *probe;
+    char label[128];
+
+    for (q = 0; q < 8; q++) {
+        if (NULL == ni_names[q]) {
+            continue;
+        }
+        snprintf(label, sizeof(label), "node_index %s: name %s as prte_node_match", what,
+                 ni_names[q]);
+        CHECK(label, prte_node_index_match_name(idx, ni_names[q]) ==
+                         prte_node_match(list, ni_names[q]));
+    }
+    for (q = 0; q < 40; q++) {
+        probe = ni_make(seed);
+        snprintf(label, sizeof(label), "node_index %s: node %s as prte_nptr_match", what,
+                 probe->name);
+        CHECK(label, prte_node_index_match_node(idx, probe) == ni_walk_node(list, probe));
+        PMIX_RELEASE(probe);
+    }
+    return failures;
+}
+
+static int test_node_index(void)
+{
+    int failures = 0, round, i, n;
+    unsigned seed = 42;
+    prte_node_index_t idx;
+    pmix_list_t list;
+    prte_node_t *nd, *nodes[24];
+    pmix_list_item_t *item;
+
+    reset_globals();
+    ni_names[7] = prte_process_info.nodename;
+
+    for (round = 0; round < 20; round++) {
+        /* a list, in list order */
+        PMIX_CONSTRUCT(&list, pmix_list_t);
+        prte_node_index_construct(&idx);
+        n = 1 + rand_r(&seed) % 12;
+        for (i = 0; i < n; i++) {
+            nd = ni_make(&seed);
+            pmix_list_append(&list, &nd->super);
+        }
+        CHECK("node_index: index a list", PRTE_SUCCESS == prte_node_index_add_list(&idx, &list));
+        failures += ni_compare(&idx, &list, &seed, "list");
+        /* take some out - from the list and from the index */
+        for (i = 0; i < n / 2; i++) {
+            item = pmix_list_get_first(&list);
+            for (int k = rand_r(&seed) % (int) pmix_list_get_size(&list); 0 < k; k--) {
+                item = pmix_list_get_next(item);
+            }
+            prte_node_index_remove(&idx, (prte_node_t *) item);
+            pmix_list_remove_item(&list, item);
+            PMIX_RELEASE(item);
+        }
+        failures += ni_compare(&idx, &list, &seed, "list after removal");
+        /* a node appended, and another name given to one already there */
+        nd = ni_make(&seed);
+        pmix_list_append(&list, &nd->super);
+        prte_node_index_append(&idx, nd);
+        nd = (prte_node_t *) pmix_list_get_first(&list);
+        PMIx_Argv_append_unique_nosize(&nd->aliases, "n9");
+        prte_node_index_add_alias(&idx, nd, "n9");
+        CHECK("node_index list: an added alias is found",
+              prte_node_index_match_name(&idx, "n9") == prte_node_match(&list, "n9"));
+        failures += ni_compare(&idx, &list, &seed, "list after additions");
+        prte_node_index_destruct(&idx);
+        PMIX_LIST_DESTRUCT(&list);
+
+        /* the pool, in index order, with gaps */
+        n = 1 + rand_r(&seed) % 20;
+        for (i = 0; i < n; i++) {
+            nodes[i] = ni_make(&seed);
+            nodes[i]->index = pmix_pointer_array_add(prte_node_pool, nodes[i]);
+        }
+        for (i = 0; i < n; i += 3) {
+            pmix_pointer_array_set_item(prte_node_pool, nodes[i]->index, NULL);
+            PMIX_RELEASE(nodes[i]);
+        }
+        prte_node_index_construct(&idx);
+        CHECK("node_index: index the pool", PRTE_SUCCESS == prte_node_index_add_pool(&idx));
+        failures += ni_compare(&idx, NULL, &seed, "pool");
+        prte_node_index_destruct(&idx);
+        reset_globals();
+    }
+
+    /* a node with no name answers to nothing, aliases or not */
+    prte_node_index_construct(&idx);
+    nd = PMIX_NEW(prte_node_t);
+    PMIx_Argv_append_nosize(&nd->aliases, "n1");
+    prte_node_index_add(&idx, nd, 0);
+    CHECK("node_index: a nameless node is not found by its alias",
+          NULL == prte_node_index_match_name(&idx, "n1"));
+    CHECK("node_index: a NULL name misses", NULL == prte_node_index_match_name(&idx, NULL));
+    PMIX_RELEASE(nd);
+    prte_node_index_destruct(&idx);
+
+    ni_names[7] = NULL;
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_node_index\n");
+    }
+    return failures;
+}
+
+/* ------------------------------------------------------------------ */
 /* copy functions                                                     */
 /* ------------------------------------------------------------------ */
 
@@ -709,7 +958,7 @@ static int test_node_copy(void)
     src->slots_max = 128;
     src->slots_available = 60;
     src->session = sess;
-    prte_set_attribute(&src->attributes, PRTE_NODE_USERNAME, PRTE_ATTR_LOCAL,
+    prte_set_attribute(&src->attributes, PRTE_NODE_SERIAL_NUMBER, PRTE_ATTR_LOCAL,
                        "operator", PMIX_STRING);
 
     CHECK("nodecopy: copy succeeds", PRTE_SUCCESS == prte_node_copy(&cpy, src));
@@ -730,7 +979,8 @@ static int test_node_copy(void)
     CHECK("nodecopy: the copy answers to the alias too", prte_quickmatch(cpy, "bm07"));
     CHECK("nodecopy: session carried", sess == cpy->session);
     CHECK("nodecopy: attributes carried",
-          prte_get_attribute(&cpy->attributes, PRTE_NODE_USERNAME, (void **) &user, PMIX_STRING)
+          prte_get_attribute(&cpy->attributes, PRTE_NODE_SERIAL_NUMBER, (void **) &user,
+                             PMIX_STRING)
               && NULL != user && 0 == strcmp("operator", user));
     free(user);
 
@@ -1151,9 +1401,12 @@ static int test_node_pack_roundtrip(void)
     src->num_procs = 0xbeef;
     src->state = PRTE_NODE_STATE_UP;
     PRTE_FLAG_SET(src, PRTE_NODE_FLAG_OVERSUBSCRIBED);
-    prte_set_attribute(&src->attributes, PRTE_NODE_USERNAME, PRTE_ATTR_GLOBAL,
+    prte_set_attribute(&src->attributes, PRTE_NODE_SERIAL_NUMBER, PRTE_ATTR_GLOBAL,
                        "svc", PMIX_STRING);
-    prte_set_attribute(&src->attributes, PRTE_NODE_SERIAL_NUMBER, PRTE_ATTR_LOCAL, "wn", PMIX_STRING);
+    {
+        int port = 4242;
+        prte_set_attribute(&src->attributes, PRTE_NODE_PORT, PRTE_ATTR_LOCAL, &port, PMIX_INT);
+    }
 
     PMIX_DATA_BUFFER_CONSTRUCT(&buf);
     rc = prte_node_pack(&buf, src);
@@ -1173,12 +1426,12 @@ static int test_node_pack_roundtrip(void)
         CHECK("wire: the oversubscribed flag round-trips",
               PRTE_FLAG_TEST(dst, PRTE_NODE_FLAG_OVERSUBSCRIBED));
         CHECK("wire: a GLOBAL node attribute crosses",
-              prte_get_attribute(&dst->attributes, PRTE_NODE_USERNAME, (void **) &sval,
+              prte_get_attribute(&dst->attributes, PRTE_NODE_SERIAL_NUMBER, (void **) &sval,
                                  PMIX_STRING)
                   && NULL != sval && 0 == strcmp("svc", sval));
         free(sval);
         CHECK("wire: a LOCAL node attribute does not cross",
-              !prte_get_attribute(&dst->attributes, PRTE_NODE_SERIAL_NUMBER, NULL, PMIX_STRING));
+              !prte_get_attribute(&dst->attributes, PRTE_NODE_PORT, NULL, PMIX_INT));
         PMIX_RELEASE(dst);
     }
 
@@ -1240,7 +1493,6 @@ static int test_object_lifetimes(void)
     {
         prte_session_t *s = PMIX_NEW(prte_session_t);
 
-        CHECK("lifetime: a fresh session has no owners", NULL == s->owners);
         CHECK("lifetime: a fresh session has no index", -1 == s->index);
         CHECK("lifetime: a fresh session has the default inheritance",
               PRTE_INHERIT_DEFAULT_VALUE == s->inheritance);
@@ -1319,7 +1571,7 @@ static int test_session_teardown(void)
         nd->index = pmix_pointer_array_add(pool, nd);
 
         dflt = PMIX_NEW(prte_session_t);
-        dflt->session_id = UINT32_MAX;
+        dflt->session_id = 0;   /* as prte_init() makes it */
         PMIX_RELEASE(dflt->nodes);
         dflt->nodes = pool;
         CHECK("teardown: the default session registered",
@@ -1435,6 +1687,8 @@ static void ds_store_open(void)
     pmix_pointer_array_init(&prte_data_store.store, 1, INT_MAX, 1);
     PMIX_CONSTRUCT(&prte_data_store.pending, pmix_list_t);
     PMIX_CONSTRUCT(&prte_data_store.usage, pmix_list_t);
+    PMIX_CONSTRUCT(&prte_data_store.waiting, pmix_hash_table_t);
+    pmix_hash_table_init(&prte_data_store.waiting, 128);
 }
 
 static void ds_store_close(void)
@@ -1442,6 +1696,8 @@ static void ds_store_close(void)
     PMIX_DESTRUCT(&prte_data_store.store);
     PMIX_LIST_DESTRUCT(&prte_data_store.pending);
     PMIX_LIST_DESTRUCT(&prte_data_store.usage);
+    /* every test takes what it parked back off, so nothing is counted */
+    PMIX_DESTRUCT(&prte_data_store.waiting);
 }
 
 static prte_data_object_t *ds_store_item(const char *key, const char *val,
@@ -1746,6 +2002,8 @@ static void ds_purge_msg(const char *nspace, pmix_rank_t rank,
     PMIX_DATA_BUFFER_DESTRUCT(&buf);
 }
 
+static bool ds_stored(prte_data_object_t *data, int index);
+
 static int test_data_server_purge_parked(void)
 {
     int failures = 0;
@@ -1808,6 +2066,60 @@ static int test_data_server_purge_parked(void)
     PMIX_INFO_DESTRUCT(&info[0]);
     CHECK("purge: an int-typed PROC horizon drops the parked lookup", !ds_parked(c));
 
+    /* A purge a user asks for - PMIx_Unpublish naming no keys - takes only
+     * what that user owns, however the process it names is spelled: the
+     * PMIx server names the requester's user on every request, and that is
+     * the user the purge is held to.  Its own parked lookups go with it,
+     * nobody else's. */
+    {
+        prte_data_object_t *mine, *theirs;
+        prte_data_req_t *pm, *pt;
+        int imine, itheirs;
+        uint32_t me = 501, them = 502, grp = 20;
+
+        mine = ds_store_item("prte.test.purge.mine", "v", me, PMIX_PERSIST_NSPACE);
+        PMIX_LOAD_PROCID(&mine->owner, "purge.shared", 0);
+        theirs = ds_store_item("prte.test.purge.theirs", "v", them, PMIX_PERSIST_NSPACE);
+        PMIX_LOAD_PROCID(&theirs->owner, "purge.shared", 0);
+        imine = mine->index;
+        itheirs = theirs->index;
+        pm = ds_park("purge.shared", 0);
+        pm->uid = me;
+        pt = ds_park("purge.shared", 0);
+        pt->uid = them;
+
+        persist = PMIX_PERSIST_NSPACE;
+        PMIX_INFO_LOAD(&info[0], PMIX_USERID, &me, PMIX_UINT32);
+        PMIX_INFO_LOAD(&info[1], PMIX_GRPID, &grp, PMIX_UINT32);
+        {
+            pmix_info_t uinfo[3];
+
+            PMIX_INFO_XFER(&uinfo[0], &info[0]);
+            PMIX_INFO_XFER(&uinfo[1], &info[1]);
+            PMIX_INFO_LOAD(&uinfo[2], PMIX_PERSISTENCE, &persist, PMIX_PERSIST);
+            ds_purge_msg("purge.shared", PMIX_RANK_WILDCARD, uinfo, 3);
+            PMIX_INFO_DESTRUCT(&uinfo[0]);
+            PMIX_INFO_DESTRUCT(&uinfo[1]);
+            PMIX_INFO_DESTRUCT(&uinfo[2]);
+        }
+        PMIX_INFO_DESTRUCT(&info[0]);
+        PMIX_INFO_DESTRUCT(&info[1]);
+        CHECK("purge: a user's purge takes its own item", !ds_stored(mine, imine));
+        CHECK("purge: ...and leaves another user's", ds_stored(theirs, itheirs));
+        CHECK("purge: a user's purge drops its own parked lookup", !ds_parked(pm));
+        CHECK("purge: ...and leaves another user's", ds_parked(pt));
+
+        /* the DVM's own user may take what any user published */
+        me = (uint32_t) prte_process_info.euid;
+        PMIX_INFO_LOAD(&info[0], PMIX_USERID, &me, PMIX_UINT32);
+        PMIX_INFO_LOAD(&info[1], PMIX_PERSISTENCE, &persist, PMIX_PERSIST);
+        ds_purge_msg("purge.shared", PMIX_RANK_WILDCARD, info, 2);
+        PMIX_INFO_DESTRUCT(&info[0]);
+        PMIX_INFO_DESTRUCT(&info[1]);
+        CHECK("purge: the DVM's own user takes another user's item", !ds_stored(theirs, itheirs));
+        CHECK("purge: ...and its parked lookup", !ds_parked(pt));
+    }
+
     ds_store_close();
     return failures;
 }
@@ -1860,6 +2172,223 @@ static void ds_unpub_msg(const char *nspace, pmix_rank_t rank)
      * these tests have no RML */
     (void) prte_ds_unpublish(&sender, &buf, answer);
     PMIX_DATA_BUFFER_DESTRUCT(&buf);
+}
+
+/* A count of directives comes off the wire and sizes PMIX_INFO_CREATE before
+ * anything has checked it.  One chosen so that count * sizeof(pmix_info_t)
+ * wraps must not become a short array that the constructor loop runs off the
+ * end of: PMIx's calloc refuses the product, and the lookup has to come back
+ * with an error rather than go on with no array at all. */
+static int test_data_server_wire_count(void)
+{
+    int failures = 0;
+    pmix_data_buffer_t buf, answer;
+    pmix_proc_t requestor, sender;
+    size_t n = 1;
+    char *key = "prte.test.count";
+    pmix_status_t rc;
+
+    ds_store_open();
+    PMIX_DATA_BUFFER_CONSTRUCT(&buf);
+    PMIX_DATA_BUFFER_CONSTRUCT(&answer);
+    PMIX_LOAD_PROCID(&requestor, "count.job1", 0);
+    PMIx_Data_pack(NULL, &buf, &requestor, 1, PMIX_PROC);
+    PMIx_Data_pack(NULL, &buf, &n, 1, PMIX_SIZE);
+    PMIx_Data_pack(NULL, &buf, &key, 1, PMIX_STRING);
+    /* n * sizeof(pmix_info_t) wraps to a few bytes */
+    n = SIZE_MAX / sizeof(pmix_info_t) + 2;
+    PMIx_Data_pack(NULL, &buf, &n, 1, PMIX_SIZE);
+    PMIX_LOAD_PROCID(&sender, "prte-daemons", 1);
+    rc = prte_ds_lookup(&sender, 0, &buf, &answer);
+    CHECK("lookup: a directive count that wraps the allocation is refused",
+          PMIX_SUCCESS != rc);
+    PMIX_DATA_BUFFER_DESTRUCT(&buf);
+    PMIX_DATA_BUFFER_DESTRUCT(&answer);
+    ds_store_close();
+
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_data_server_wire_count\n");
+    }
+    return failures;
+}
+
+/* A lookup that waits for data (PMIX_WAIT) is parked until a publish
+ * answers it, its own timeout runs out or its process ends, and a process
+ * using PMIx_Lookup_nb could park any number. Each process may have
+ * prte_data_store.max_waiting parked at once; one beyond that is refused
+ * PMIX_ERR_OUT_OF_RESOURCE at once, and the count comes down as they
+ * leave. */
+static pmix_status_t ds_wait_lookup(const char *nspace, pmix_rank_t rank)
+{
+    pmix_data_buffer_t buf, *answer;
+    pmix_proc_t requestor, sender;
+    size_t n = 1;
+    char *key = "prte.test.never.published";
+    pmix_info_t info;
+    bool wait = true;
+    pmix_status_t rc;
+
+    PMIX_DATA_BUFFER_CONSTRUCT(&buf);
+    PMIX_LOAD_PROCID(&requestor, nspace, rank);
+    PMIx_Data_pack(NULL, &buf, &requestor, 1, PMIX_PROC);
+    PMIx_Data_pack(NULL, &buf, &n, 1, PMIX_SIZE);
+    PMIx_Data_pack(NULL, &buf, &key, 1, PMIX_STRING);
+    PMIX_INFO_LOAD(&info, PMIX_WAIT, &wait, PMIX_BOOL);
+    PMIx_Data_pack(NULL, &buf, &n, 1, PMIX_SIZE);
+    PMIx_Data_pack(NULL, &buf, &info, 1, PMIX_INFO);
+    PMIX_INFO_DESTRUCT(&info);
+    PMIX_LOAD_PROCID(&sender, "prte-daemons", 1);
+    /* a parked lookup disposes of the answer buffer itself */
+    PMIX_DATA_BUFFER_CREATE(answer);
+    rc = prte_ds_lookup(&sender, 0, &buf, answer);
+    if (PMIX_SUCCESS != rc) {
+        PMIX_DATA_BUFFER_RELEASE(answer);
+    }
+    PMIX_DATA_BUFFER_DESTRUCT(&buf);
+    return rc;
+}
+
+static size_t ds_parked_by(const char *nspace, pmix_rank_t rank)
+{
+    prte_data_req_t *req;
+    size_t count = 0;
+
+    PMIX_LIST_FOREACH(req, &prte_data_store.pending, prte_data_req_t) {
+        if (PMIX_CHECK_NSPACE(req->requestor.nspace, nspace) && rank == req->requestor.rank) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+static int test_data_server_max_waiting(void)
+{
+    int failures = 0, i;
+    int saved = prte_data_store.max_waiting;
+    prte_data_req_t *req;
+    pmix_proc_t a;
+    bool ok;
+
+    ds_store_open();
+    prte_data_store.max_waiting = 3;
+    PMIX_LOAD_PROCID(&a, "waiting.job1", 0);
+
+    ok = true;
+    for (i = 0; i < 3; i++) {
+        ok = ok && (PMIX_SUCCESS == ds_wait_lookup("waiting.job1", 0));
+    }
+    CHECK("max_waiting: a process parks up to the limit", ok && 3 == ds_parked_by("waiting.job1", 0));
+    fprintf(stdout, "-- the next case refuses a lookup; the message it prints is expected --\n");
+    CHECK("max_waiting: one beyond it is refused",
+          PMIX_ERR_OUT_OF_RESOURCE == ds_wait_lookup("waiting.job1", 0) &&
+              3 == ds_parked_by("waiting.job1", 0));
+    CHECK("max_waiting: another process of the same job is not",
+          PMIX_SUCCESS == ds_wait_lookup("waiting.job1", 1));
+
+    /* one answered: the process may wait on another */
+    PMIX_LIST_FOREACH(req, &prte_data_store.pending, prte_data_req_t) {
+        if (PMIX_CHECK_PROCID(&req->requestor, &a)) {
+            break;
+        }
+    }
+    prte_ds_unpark(req);
+    PMIX_RELEASE(req);
+    CHECK("max_waiting: one leaving lets the process wait again",
+          PMIX_SUCCESS == ds_wait_lookup("waiting.job1", 0) &&
+              3 == ds_parked_by("waiting.job1", 0));
+
+    /* the process's lookups purged: its count starts again from nothing */
+    prte_data_server_purge_local(&a, PMIX_PERSIST_PROC, UINT32_MAX);
+    CHECK("max_waiting: a purge takes the process's lookups",
+          0 == ds_parked_by("waiting.job1", 0) && 1 == ds_parked_by("waiting.job1", 1));
+    ok = true;
+    for (i = 0; i < 3; i++) {
+        ok = ok && (PMIX_SUCCESS == ds_wait_lookup("waiting.job1", 0));
+    }
+    CHECK("max_waiting: ...and its count with them", ok);
+
+    /* 0 removes the cap */
+    prte_data_store.max_waiting = 0;
+    CHECK("max_waiting: 0 removes the limit", PMIX_SUCCESS == ds_wait_lookup("waiting.job1", 0) &&
+                                                  4 == ds_parked_by("waiting.job1", 0));
+
+    while (NULL != (req = (prte_data_req_t *) pmix_list_get_first(&prte_data_store.pending)) &&
+           (pmix_list_item_t *) req != pmix_list_get_end(&prte_data_store.pending)) {
+        prte_ds_unpark(req);
+        PMIX_RELEASE(req);
+    }
+    CHECK("max_waiting: nothing is counted once nothing waits",
+          0 == pmix_hash_table_get_size(&prte_data_store.waiting));
+    prte_data_store.max_waiting = saved;
+    ds_store_close();
+
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_data_server_max_waiting\n");
+    }
+    return failures;
+}
+
+/* A count unpacked from a buffer is accepted only if the buffer still has at
+ * least that many bytes to unpack, and only if the int32_t count the unpack
+ * takes can hold it. */
+static int test_count_fits(void)
+{
+    int failures = 0;
+    pmix_data_buffer_t buf, empty;
+    pmix_info_t info[3];
+    size_t n = 3, got;
+    int32_t cnt = 1;
+    uint32_t u = 7;
+    int k;
+
+    PMIX_DATA_BUFFER_CONSTRUCT(&buf);
+    PMIX_DATA_BUFFER_CONSTRUCT(&empty);
+    for (k = 0; k < 3; k++) {
+        PMIX_INFO_LOAD(&info[k], "prte.test.key", &u, PMIX_UINT32);
+    }
+    PMIx_Data_pack(NULL, &buf, &n, 1, PMIX_SIZE);
+    PMIx_Data_pack(NULL, &buf, info, 3, PMIX_INFO);
+    for (k = 0; k < 3; k++) {
+        PMIX_INFO_DESTRUCT(&info[k]);
+    }
+
+    CHECK("zero always fits, even in no buffer", prte_pmix_count_fits(NULL, 0));
+    CHECK("zero fits an empty buffer", prte_pmix_count_fits(&empty, 0));
+    CHECK("one does not fit an empty buffer", !prte_pmix_count_fits(&empty, 1));
+    CHECK("no buffer holds anything", !prte_pmix_count_fits(NULL, 1));
+
+    CHECK("unpack the count", PMIX_SUCCESS == PMIx_Data_unpack(NULL, &buf, &got, &cnt, PMIX_SIZE));
+    CHECK("the packed count fits", prte_pmix_count_fits(&buf, got));
+    {
+        size_t left = buf.bytes_used - (size_t) (buf.unpack_ptr - buf.base_ptr);
+        CHECK("as many as the bytes left fits", prte_pmix_count_fits(&buf, left));
+        CHECK("one more than the bytes left does not", !prte_pmix_count_fits(&buf, left + 1));
+    }
+    CHECK("just under INT32_MAX does not fit a small message",
+          !prte_pmix_count_fits(&buf, (size_t) INT32_MAX - 1));
+    CHECK("SIZE_MAX does not fit", !prte_pmix_count_fits(&buf, SIZE_MAX));
+    CHECK("a negative int32_t count does not fit",
+          !prte_pmix_count_fits(&buf, (size_t) (int32_t) -1));
+
+    /* once the elements are unpacked, nothing is left */
+    {
+        pmix_info_t out[3];
+        cnt = 3;
+        CHECK("unpack the elements",
+              PMIX_SUCCESS == PMIx_Data_unpack(NULL, &buf, out, &cnt, PMIX_INFO));
+        for (k = 0; k < 3; k++) {
+            PMIX_INFO_DESTRUCT(&out[k]);
+        }
+    }
+    CHECK("nothing fits a drained buffer", !prte_pmix_count_fits(&buf, 1));
+
+    PMIX_DATA_BUFFER_DESTRUCT(&buf);
+    PMIX_DATA_BUFFER_DESTRUCT(&empty);
+
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_count_fits\n");
+    }
+    return failures;
 }
 
 static int test_data_server_unpublish_reach(void)
@@ -2300,7 +2829,7 @@ static int test_data_server_requestor(void)
     prte_job_t *toolj, *appj;
     pmix_proc_t owner, behalf;
     pmix_info_t info[3];
-    uint32_t uid, gid, claim;
+    uint32_t uid, gid, claim, other;
 
     reset_globals();
 
@@ -2312,17 +2841,31 @@ static int test_data_server_requestor(void)
 
     PMIX_LOAD_PROCID(&behalf, "far.away.job", 3);
 
-    /* a tool may act for somebody else */
+    /* a tool may act for a process of its own user. The uid is the one
+     * PMIx established for the tool, which naming no other user keeps */
+    PMIX_LOAD_PROCID(&owner, "relay.tool", 0);
+    uid = 7; gid = 9;
+    PMIX_INFO_LOAD(&info[0], PMIX_REQUESTOR, &behalf, PMIX_PROC);
+    prte_ds_check_requestor(&owner, &uid, &gid, info, 1);
+    CHECK("requestor: a tool's claim is honored", PMIX_CHECK_PROCID(&owner, &behalf));
+    CHECK("requestor: ...as its own user", 7 == uid && 9 == gid);
+    PMIX_INFO_DESTRUCT(&info[0]);
+
+    /* a claim from a request that names no user at all is not one anybody
+     * may make - the PMIx server names the user of every request a tool
+     * sends, so there is nobody to hold it to */
     PMIX_LOAD_PROCID(&owner, "relay.tool", 0);
     PMIX_INFO_LOAD(&info[0], PMIX_REQUESTOR, &behalf, PMIX_PROC);
     prte_ds_check_requestor(&owner, NULL, NULL, info, 1);
-    CHECK("requestor: a tool's claim is honored", PMIX_CHECK_PROCID(&owner, &behalf));
+    CHECK("requestor: a claim naming no user is refused",
+          PMIX_CHECK_NSPACE(owner.nspace, "relay.tool"));
     PMIX_INFO_DESTRUCT(&info[0]);
 
     /* an application process may not */
     PMIX_LOAD_PROCID(&owner, "some.app", 1);
+    uid = 7; gid = 9;
     PMIX_INFO_LOAD(&info[0], PMIX_REQUESTOR, &behalf, PMIX_PROC);
-    prte_ds_check_requestor(&owner, NULL, NULL, info, 1);
+    prte_ds_check_requestor(&owner, &uid, &gid, info, 1);
     CHECK("requestor: an application's claim is refused",
           PMIX_CHECK_NSPACE(owner.nspace, "some.app") && 1 == owner.rank);
     PMIX_INFO_DESTRUCT(&info[0]);
@@ -2330,33 +2873,98 @@ static int test_data_server_requestor(void)
     /* neither may a namespace we have never heard of - a job object is what
      * says what the caller is, and without one there is nothing to trust */
     PMIX_LOAD_PROCID(&owner, "unknown.job", 4);
+    uid = 7; gid = 9;
     PMIX_INFO_LOAD(&info[0], PMIX_REQUESTOR, &behalf, PMIX_PROC);
-    prte_ds_check_requestor(&owner, NULL, NULL, info, 1);
+    prte_ds_check_requestor(&owner, &uid, &gid, info, 1);
     CHECK("requestor: an unknown namespace's claim is refused",
           PMIX_CHECK_NSPACE(owner.nspace, "unknown.job"));
     PMIX_INFO_DESTRUCT(&info[0]);
 
     /* a directive of the wrong type is ignored rather than dereferenced */
     PMIX_LOAD_PROCID(&owner, "relay.tool", 0);
+    uid = 7; gid = 9;
     PMIX_INFO_LOAD(&info[0], PMIX_REQUESTOR, "not-a-procid", PMIX_STRING);
-    prte_ds_check_requestor(&owner, NULL, NULL, info, 1);
+    prte_ds_check_requestor(&owner, &uid, &gid, info, 1);
     CHECK("requestor: a mistyped directive is ignored",
           PMIX_CHECK_NSPACE(owner.nspace, "relay.tool"));
     PMIX_INFO_DESTRUCT(&info[0]);
 
+    /* a process of a job we hold is the job's owner's to name: a tool of
+     * one user naming a process of another's is refused, even naming no
+     * other uid; one naming a process of its own user's job is not */
+    {
+        prte_job_t *heldj = make_job("held.job");
+        pmix_proc_t held;
+        uint32_t heldowner = 8;
+
+        prte_set_attribute(&heldj->attributes, PRTE_JOB_OWNER_UID, PRTE_ATTR_GLOBAL,
+                           &heldowner, PMIX_UINT32);
+        CHECK("requestor: held job registered", PRTE_SUCCESS == prte_set_job_data_object(heldj));
+        PMIX_LOAD_PROCID(&held, "held.job", 2);
+        PMIX_LOAD_PROCID(&owner, "relay.tool", 0);
+        uid = 7; gid = 9;
+        PMIX_INFO_LOAD(&info[0], PMIX_REQUESTOR, &held, PMIX_PROC);
+        prte_ds_check_requestor(&owner, &uid, &gid, info, 1);
+        CHECK("requestor: a process of a job a different user owns may not be named",
+              PMIX_CHECK_NSPACE(owner.nspace, "relay.tool") && 7 == uid);
+        PMIX_LOAD_PROCID(&owner, "relay.tool", 0);
+        uid = 8; gid = 9;
+        prte_ds_check_requestor(&owner, &uid, &gid, info, 1);
+        CHECK("requestor: a process of the tool's own user's job may be named",
+              PMIX_CHECK_PROCID(&owner, &held) && 8 == uid);
+        PMIX_LOAD_PROCID(&owner, "relay.tool", 0);
+        uid = (uint32_t) prte_process_info.euid; gid = 9;
+        prte_ds_check_requestor(&owner, &uid, &gid, info, 1);
+        CHECK("requestor: the DVM's own user may name any job's process",
+              PMIX_CHECK_PROCID(&owner, &held));
+        PMIX_INFO_DESTRUCT(&info[0]);
+        pmix_pointer_array_set_item(prte_job_data, heldj->index, NULL);
+        PMIX_RELEASE(heldj);
+    }
+
     /* The identity a relay claims includes the uid and gid, and has to:
      * ownership is decided by the publishing user, and what PMIx appends to
      * a relayed request is the RELAYING daemon's identity, not the
-     * originating process's. */
+     * originating process's.  A tool running as our own user (or root) may
+     * claim anyone */
     claim = 4242;
     PMIX_LOAD_PROCID(&owner, "relay.tool", 0);
-    uid = 7; gid = 9;
+    uid = (uint32_t) prte_process_info.euid; gid = 9;
     PMIX_INFO_LOAD(&info[0], PMIX_REQUESTOR, &behalf, PMIX_PROC);
-    PMIX_INFO_LOAD(&info[1], PRTE_PUBLISH_REQ_UID, &claim, PMIX_UINT32);
-    PMIX_INFO_LOAD(&info[2], PRTE_PUBLISH_REQ_GID, &claim, PMIX_UINT32);
+    PMIX_INFO_LOAD(&info[1], PMIX_ORIGIN_USERID, &claim, PMIX_UINT32);
+    PMIX_INFO_LOAD(&info[2], PMIX_ORIGIN_GRPID, &claim, PMIX_UINT32);
     prte_ds_check_requestor(&owner, &uid, &gid, info, 3);
-    CHECK("requestor: a tool's claimed uid is honored", 4242 == uid);
-    CHECK("requestor: a tool's claimed gid is honored", 4242 == gid);
+    CHECK("requestor: a privileged tool's claimed uid is honored", 4242 == uid);
+    CHECK("requestor: a privileged tool's claimed gid is honored", 4242 == gid);
+    PMIX_INFO_DESTRUCT(&info[0]);
+    PMIX_INFO_DESTRUCT(&info[1]);
+    PMIX_INFO_DESTRUCT(&info[2]);
+
+    /* ...but being a tool is not enough to speak for another user - any
+     * user can connect one. A tool of some other user claiming a third is
+     * refused, process name and all */
+    other = (uint32_t) prte_process_info.euid + 1;
+    PMIX_LOAD_PROCID(&owner, "relay.tool", 0);
+    uid = other; gid = 9;
+    PMIX_INFO_LOAD(&info[0], PMIX_REQUESTOR, &behalf, PMIX_PROC);
+    PMIX_INFO_LOAD(&info[1], PMIX_ORIGIN_USERID, &claim, PMIX_UINT32);
+    PMIX_INFO_LOAD(&info[2], PMIX_ORIGIN_GRPID, &claim, PMIX_UINT32);
+    prte_ds_check_requestor(&owner, &uid, &gid, info, 3);
+    CHECK("requestor: another user's tool may not claim a third user", other == uid && 9 == gid);
+    CHECK("requestor: ...nor the process it names", PMIX_CHECK_NSPACE(owner.nspace, "relay.tool"));
+    PMIX_INFO_DESTRUCT(&info[0]);
+    PMIX_INFO_DESTRUCT(&info[1]);
+    PMIX_INFO_DESTRUCT(&info[2]);
+
+    /* it may speak for its own user, which claims nothing it lacks */
+    PMIX_LOAD_PROCID(&owner, "relay.tool", 0);
+    uid = other; gid = 9;
+    PMIX_INFO_LOAD(&info[0], PMIX_REQUESTOR, &behalf, PMIX_PROC);
+    PMIX_INFO_LOAD(&info[1], PMIX_ORIGIN_USERID, &other, PMIX_UINT32);
+    PMIX_INFO_LOAD(&info[2], PMIX_ORIGIN_GRPID, &claim, PMIX_UINT32);
+    prte_ds_check_requestor(&owner, &uid, &gid, info, 3);
+    CHECK("requestor: a tool may act for a process of its own user",
+          other == uid && 4242 == gid && PMIX_CHECK_PROCID(&owner, &behalf));
     PMIX_INFO_DESTRUCT(&info[0]);
     PMIX_INFO_DESTRUCT(&info[1]);
     PMIX_INFO_DESTRUCT(&info[2]);
@@ -2366,8 +2974,8 @@ static int test_data_server_requestor(void)
      * data it could remove */
     PMIX_LOAD_PROCID(&owner, "some.app", 1);
     uid = 7; gid = 9;
-    PMIX_INFO_LOAD(&info[0], PRTE_PUBLISH_REQ_UID, &claim, PMIX_UINT32);
-    PMIX_INFO_LOAD(&info[1], PRTE_PUBLISH_REQ_GID, &claim, PMIX_UINT32);
+    PMIX_INFO_LOAD(&info[0], PMIX_ORIGIN_USERID, &claim, PMIX_UINT32);
+    PMIX_INFO_LOAD(&info[1], PMIX_ORIGIN_GRPID, &claim, PMIX_UINT32);
     prte_ds_check_requestor(&owner, &uid, &gid, info, 2);
     CHECK("requestor: an application's claimed uid is refused", 7 == uid);
     CHECK("requestor: an application's claimed gid is refused", 9 == gid);
@@ -2409,9 +3017,11 @@ static int test_data_server_relay_directives(void)
     pmix_info_t in[5], *out = NULL;
     const pmix_info_t *hit;
     size_t nout = 0, count;
-    uint32_t reluid = 7, relgid = 9, claim = 4242;
+    uint32_t reluid, relgid = 9, claim = 4242;
 
     reset_globals();
+    /* a tool of our own user, trusted to relay for anyone */
+    reluid = (uint32_t) prte_process_info.euid;
     toolj = make_job("relay.tool");
     PRTE_FLAG_SET(toolj, PRTE_JOB_FLAG_TOOL);
     CHECK("relay: tool job registered", PRTE_SUCCESS == prte_set_job_data_object(toolj));
@@ -2423,7 +3033,7 @@ static int test_data_server_relay_directives(void)
      * own PMIx server appended after the claim */
     PMIX_INFO_LOAD(&in[0], "prte.test.relay.key", "v", PMIX_STRING);
     PMIX_INFO_LOAD(&in[1], PMIX_REQUESTOR, &behalf, PMIX_PROC);
-    PMIX_INFO_LOAD(&in[2], PRTE_PUBLISH_REQ_UID, &claim, PMIX_UINT32);
+    PMIX_INFO_LOAD(&in[2], PMIX_ORIGIN_USERID, &claim, PMIX_UINT32);
     PMIX_INFO_LOAD(&in[3], PMIX_USERID, &reluid, PMIX_UINT32);
     PMIX_INFO_LOAD(&in[4], PMIX_GRPID, &relgid, PMIX_UINT32);
     PMIX_LOAD_PROCID(&requestor, "relay.tool", 0);
@@ -2435,14 +3045,22 @@ static int test_data_server_relay_directives(void)
     CHECK("relay: ...naming the process the tool acted for",
           NULL != hit && PMIX_PROC == hit->value.type &&
           PMIX_CHECK_PROCID(hit->value.data.proc, &behalf));
-    hit = relay_find(out, nout, PRTE_PUBLISH_REQ_UID, &count);
+    hit = relay_find(out, nout, PMIX_ORIGIN_USERID, &count);
     CHECK("relay: one claimed uid goes out, the tool's claim",
           1 == count && NULL != hit && claim == hit->value.data.uint32);
-    hit = relay_find(out, nout, PRTE_PUBLISH_REQ_GID, &count);
+    hit = relay_find(out, nout, PMIX_ORIGIN_GRPID, &count);
     CHECK("relay: absent a claimed gid, the requester's own goes out",
           1 == count && NULL != hit && relgid == hit->value.data.uint32);
     hit = relay_find(out, nout, "prte.test.relay.key", &count);
     CHECK("relay: the published data goes out", 1 == count);
+    hit = relay_find(out, nout, PMIX_USERID, &count);
+    CHECK("relay: the identity PMIx stamped on the request does not go out", 0 == count);
+    /* and every entry that goes out is one that was filled: the raiser's
+     * data and the three claims, nothing left blank */
+    CHECK("relay: exactly the data and one claim go out", 4 == nout);
+    for (size_t e = 0; e < nout; e++) {
+        CHECK("relay: no entry goes out without a key", '\0' != out[e].key[0]);
+    }
     PMIX_INFO_FREE(out, nout);
 
     /* an application process claiming to act for somebody is named as
@@ -2455,7 +3073,7 @@ static int test_data_server_relay_directives(void)
           1 == count && NULL != hit && PMIX_PROC == hit->value.type &&
           PMIX_CHECK_NSPACE(hit->value.data.proc->nspace, "some.app") &&
           1 == hit->value.data.proc->rank);
-    hit = relay_find(out, nout, PRTE_PUBLISH_REQ_UID, &count);
+    hit = relay_find(out, nout, PMIX_ORIGIN_USERID, &count);
     CHECK("relay: ...under the uid its server gave",
           1 == count && NULL != hit && reluid == hit->value.data.uint32);
     PMIX_INFO_FREE(out, nout);
@@ -2705,6 +3323,216 @@ static int test_worker_pool(void)
 
 /* ------------------------------------------------------------------ */
 
+/* ------------------------------------------------------------------ */
+/* whom a message about a request is for                              */
+/* ------------------------------------------------------------------ */
+
+/* the procs a requester info array's PMIX_LOG_TARGET names, or NULL */
+static const pmix_data_array_t *info_target(const pmix_info_t *info, size_t ninfo)
+{
+    size_t n;
+
+    for (n = 0; n < ninfo; n++) {
+        if (PMIX_CHECK_KEY(&info[n], PMIX_LOG_TARGET) && PMIX_DATA_ARRAY == info[n].value.type) {
+            return info[n].value.data.darray;
+        }
+    }
+    return NULL;
+}
+
+/* does the array target exactly the one proc nspace:rank? */
+static bool targets_only(const pmix_info_t *info, size_t ninfo, const char *nspace,
+                         pmix_rank_t rank)
+{
+    const pmix_data_array_t *d = info_target(info, ninfo);
+    const pmix_proc_t *p;
+
+    if (NULL == d || PMIX_PROC != d->type || 1 != d->size) {
+        return false;
+    }
+    p = (const pmix_proc_t *) d->array;
+    return PMIX_CHECK_NSPACE(p->nspace, nspace) && rank == p->rank;
+}
+
+static const pmix_info_t *info_find(const pmix_info_t *info, size_t ninfo, const char *key)
+{
+    size_t n;
+
+    for (n = 0; n < ninfo; n++) {
+        if (PMIX_CHECK_KEY(&info[n], key)) {
+            return &info[n];
+        }
+    }
+    return NULL;
+}
+
+static void set_proxy(prte_job_t *jdata, const char *nspace, pmix_rank_t rank)
+{
+    pmix_proc_t proxy;
+
+    PMIX_LOAD_PROCID(&proxy, nspace, rank);
+    prte_set_attribute(&jdata->attributes, PRTE_JOB_LAUNCH_PROXY, PRTE_ATTR_GLOBAL, &proxy,
+                       PMIX_PROC);
+}
+
+static int test_show_help_target(void)
+{
+    int failures = 0;
+    prte_job_t *tool, *sched, *parent, *child, *own, *orphan, *self, *loopa, *loopb;
+    pmix_info_t *info;
+    size_t ninfo;
+    pmix_proc_t who;
+    const pmix_info_t *e;
+    pmix_info_t ids[2];
+    uint32_t u32;
+    uid_t uid;
+    gid_t gid;
+
+    reset_globals();
+    prte_pmix_server_globals.scheduler_connected = false;
+
+    tool = make_job("sh.tool");
+    PRTE_FLAG_SET(tool, PRTE_JOB_FLAG_TOOL);
+    prte_set_job_data_object(tool);
+    parent = make_job("sh.parent");
+    set_proxy(parent, "sh.tool", 0);
+    prte_set_job_data_object(parent);
+    /* spawned by rank 3 of the parent job, which the tool started */
+    child = make_job("sh.child");
+    set_proxy(child, "sh.parent", 3);
+    prte_set_job_data_object(child);
+    /* the DVM's own: nobody asked for it */
+    own = make_job("sh.own");
+    prte_set_job_data_object(own);
+    /* asked for by a process this DVM has no job for */
+    orphan = make_job("sh.orphan");
+    set_proxy(orphan, "sh.elsewhere", 5);
+    prte_set_job_data_object(orphan);
+    /* prterun: the HNP is the tool */
+    self = make_job("sh.self");
+    set_proxy(self, PRTE_PROC_MY_NAME->nspace, PRTE_PROC_MY_NAME->rank);
+    prte_set_job_data_object(self);
+    /* two jobs that name each other - nothing makes one, but nothing may
+     * spin on one either */
+    loopa = make_job("sh.loopa");
+    set_proxy(loopa, "sh.loopb", 0);
+    prte_set_job_data_object(loopa);
+    loopb = make_job("sh.loopb");
+    set_proxy(loopb, "sh.loopa", 0);
+    prte_set_job_data_object(loopb);
+
+    CHECK("target: a tool's job",
+          PRTE_SUCCESS == prte_requester_info_job(parent, &info, &ninfo) &&
+          targets_only(info, ninfo, "sh.tool", 0));
+    e = info_find(info, ninfo, PMIX_NSPACE);
+    CHECK("target: duplicates are scoped to the job",
+          NULL != e && PMIX_STRING == e->value.type &&
+          0 == strcmp(e->value.data.string, "sh.parent"));
+    CHECK("target: whose permissions travel with it",
+          NULL != info_find(info, ninfo, PMIX_USERID) &&
+          NULL != info_find(info, ninfo, PMIX_GRPID));
+    CHECK("target: no requestor for a tool of ours",
+          NULL == info_find(info, ninfo, PMIX_REQUESTOR));
+    PMIX_INFO_FREE(info, ninfo);
+
+    CHECK("target: a spawned job reaches the tool at the top",
+          PRTE_SUCCESS == prte_requester_info_job(child, &info, &ninfo) &&
+          targets_only(info, ninfo, "sh.tool", 0));
+    PMIX_INFO_FREE(info, ninfo);
+
+    CHECK("target: the DVM's own job has none",
+          PRTE_SUCCESS == prte_requester_info_job(own, &info, &ninfo) &&
+          NULL == info_target(info, ninfo));
+    PMIX_INFO_FREE(info, ninfo);
+
+    CHECK("target: nor does no job",
+          PRTE_SUCCESS == prte_requester_info_job(NULL, &info, &ninfo) &&
+          NULL == info_target(info, ninfo));
+    PMIX_INFO_FREE(info, ninfo);
+
+    CHECK("target: a requester with no job, and no scheduler, is itself",
+          PRTE_SUCCESS == prte_requester_info_job(orphan, &info, &ninfo) &&
+          targets_only(info, ninfo, "sh.elsewhere", 5) &&
+          NULL == info_find(info, ninfo, PMIX_REQUESTOR));
+    PMIX_INFO_FREE(info, ninfo);
+
+    CHECK("target: prterun's job is the HNP's",
+          PRTE_SUCCESS == prte_requester_info_job(self, &info, &ninfo) &&
+          targets_only(info, ninfo, PRTE_PROC_MY_NAME->nspace, PRTE_PROC_MY_NAME->rank));
+    PMIX_INFO_FREE(info, ninfo);
+
+    CHECK("target: a loop of jobs ends",
+          PRTE_SUCCESS == prte_requester_info_job(loopa, &info, &ninfo) &&
+          NULL != info_target(info, ninfo));
+    PMIX_INFO_FREE(info, ninfo);
+
+    CHECK("target: a tool's own job is the tool",
+          PRTE_SUCCESS == prte_requester_info_job(tool, &info, &ninfo) &&
+          targets_only(info, ninfo, "sh.tool", PMIX_RANK_WILDCARD));
+    PMIX_INFO_FREE(info, ninfo);
+
+    PMIX_LOAD_PROCID(&who, "sh.tool", 0);
+    CHECK("target: a tool's own request",
+          PRTE_SUCCESS == prte_requester_info_proc(&who, 11, 12, &info, &ninfo) &&
+          targets_only(info, ninfo, "sh.tool", 0));
+    prte_requester_ids(info, ninfo, &uid, &gid);
+    CHECK("target: the user and group given", 11 == uid && 12 == gid);
+    PMIX_INFO_FREE(info, ninfo);
+
+    PMIX_LOAD_PROCID(&who, "sh.parent", 1);
+    CHECK("target: an application's request reaches its tool",
+          PRTE_SUCCESS == prte_requester_info_proc(&who, 11, 12, &info, &ninfo) &&
+          targets_only(info, ninfo, "sh.tool", 0));
+    PMIX_INFO_FREE(info, ninfo);
+
+    CHECK("target: no requester is the DVM",
+          PRTE_SUCCESS == prte_requester_info_proc(NULL, 11, 12, &info, &ninfo) &&
+          NULL == info_target(info, ninfo));
+    PMIX_INFO_FREE(info, ninfo);
+
+    /* with a scheduler, a requester we have no job for came through it */
+    sched = make_job("sh.sched");
+    PRTE_FLAG_SET(sched, PRTE_JOB_FLAG_TOOL);
+    prte_set_job_data_object(sched);
+    PMIX_LOAD_PROCID(&prte_pmix_server_globals.scheduler, "sh.sched", 0);
+    prte_pmix_server_globals.scheduler_connected = true;
+
+    CHECK("target: through the scheduler",
+          PRTE_SUCCESS == prte_requester_info_job(orphan, &info, &ninfo) &&
+          targets_only(info, ninfo, "sh.sched", 0));
+    e = info_find(info, ninfo, PMIX_REQUESTOR);
+    CHECK("target: naming whom it is for",
+          NULL != e && PMIX_PROC == e->value.type &&
+          PMIX_CHECK_NSPACE(e->value.data.proc->nspace, "sh.elsewhere") &&
+          5 == e->value.data.proc->rank);
+    PMIX_INFO_FREE(info, ninfo);
+
+    CHECK("target: a tool of ours still directly",
+          PRTE_SUCCESS == prte_requester_info_job(parent, &info, &ninfo) &&
+          targets_only(info, ninfo, "sh.tool", 0) &&
+          NULL == info_find(info, ninfo, PMIX_REQUESTOR));
+    PMIX_INFO_FREE(info, ninfo);
+
+    prte_pmix_server_globals.scheduler_connected = false;
+    PMIX_LOAD_PROCID(&prte_pmix_server_globals.scheduler, NULL, PMIX_RANK_INVALID);
+
+    /* the ids of an array that names none, or names them wrongly, are ours */
+    prte_requester_ids(NULL, 0, &uid, &gid);
+    CHECK("ids: none named is our own",
+          prte_process_info.euid == uid && prte_process_info.egid == gid);
+    PMIX_INFO_LOAD(&ids[0], PMIX_USERID, "7", PMIX_STRING);
+    u32 = 8;
+    PMIX_INFO_LOAD(&ids[1], PMIX_GRPID, &u32, PMIX_UINT32);
+    prte_requester_ids(ids, 2, &uid, &gid);
+    CHECK("ids: a user of the wrong type is not taken",
+          prte_process_info.euid == uid && 8 == gid);
+    PMIX_INFO_DESTRUCT(&ids[0]);
+    PMIX_INFO_DESTRUCT(&ids[1]);
+
+    reset_globals();
+    return failures;
+}
+
 int main(void)
 {
     int rc, failures = 0;
@@ -2748,11 +3576,15 @@ int main(void)
 
     failures += test_job_registry();
     failures += test_session_registry();
+    failures += test_session_pending();
+    failures += test_session_granted_unset();
+    failures += test_session_submitted_unset();
     failures += test_session_ownership();
     failures += test_session_job_backref();
     failures += test_proc_lookups();
     failures += test_proc_runtime_authority();
     failures += test_node_matching();
+    failures += test_node_index();
     failures += test_node_copy();
     failures += test_app_copy();
     failures += test_map_copy();
@@ -2772,6 +3604,9 @@ int main(void)
     failures += test_data_server_collect();
     failures += test_data_server_cap();
     failures += test_data_server_purge_parked();
+    failures += test_data_server_max_waiting();
+    failures += test_data_server_wire_count();
+    failures += test_count_fits();
     failures += test_data_server_unpublish_reach();
     failures += test_data_server_same_range();
     failures += test_data_server_named_uint8();
@@ -2780,6 +3615,7 @@ int main(void)
     failures += test_job_catchup_skips_pending_launch();
     failures += test_worker_pool();
     failures += test_paramfile_ordering();
+    failures += test_show_help_target();
 
     if (paramfile_written) {
         unlink(paramfile);

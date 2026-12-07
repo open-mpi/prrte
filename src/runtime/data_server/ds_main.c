@@ -29,6 +29,8 @@
 #include "constants.h"
 #include "types.h"
 
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #ifdef HAVE_SYS_TIME_H
@@ -40,9 +42,11 @@
 #include "src/util/pmix_output.h"
 
 #include "src/mca/errmgr/errmgr.h"
+#include "src/prted/pmix/pmix_server_internal.h"
 #include "src/rml/rml.h"
 #include "src/runtime/prte_globals.h"
 #include "src/util/name_fns.h"
+#include "src/util/proc_info.h"
 #include "src/util/prte_show_help.h"
 
 #include "src/runtime/data_server/prte_data_server.h"
@@ -124,6 +128,26 @@ int prte_data_server_init(void)
 
     PMIX_CONSTRUCT(&prte_data_store.pending, pmix_list_t);
 
+    /* The most lookups one requesting PROCESS may have parked here.
+     *
+     * A PMIX_WAIT lookup waits until a publish answers it, its own
+     * PMIX_TIMEOUT runs out, or its process ends - and a process using
+     * PMIx_Lookup_nb may have any number of them, each holding its keys
+     * here and a request on its daemon, and each walked by every publish.
+     * Per process rather than per user: the ordinary case is one waiting
+     * lookup per process, and every rank of a large job may be waiting on
+     * the same name at once, which a per-user cap would refuse. */
+    prte_data_store.max_waiting = 64;
+    (void) pmix_mca_base_var_register("prte", "prte", "data", "server_max_waiting",
+                                      "Maximum number of lookups waiting for data (PMIX_WAIT) "
+                                      "that one process may have in a datastore at a time; one "
+                                      "beyond it is refused with PMIX_ERR_OUT_OF_RESOURCE.  0 "
+                                      "disables the cap",
+                                      PMIX_MCA_BASE_VAR_TYPE_INT,
+                                      &prte_data_store.max_waiting);
+    PMIX_CONSTRUCT(&prte_data_store.waiting, pmix_hash_table_t);
+    pmix_hash_table_init(&prte_data_store.waiting, 128);
+
     PRTE_RML_RECV(PRTE_NAME_WILDCARD, PRTE_RML_TAG_DATA_SERVER,
                   PRTE_RML_PERSISTENT, prte_data_server, NULL);
     /* requests that are about our own store, whatever else is configured */
@@ -159,6 +183,88 @@ void prte_data_server_finalize(void)
     PMIX_DESTRUCT(&prte_data_store.store);
     PMIX_LIST_DESTRUCT(&prte_data_store.pending);
     PMIX_LIST_DESTRUCT(&prte_data_store.usage);
+    {
+        void *key, *value, *in_node, *out_node;
+        size_t keysize;
+        pmix_status_t rc;
+
+        rc = pmix_hash_table_get_first_key_ptr(&prte_data_store.waiting, &key, &keysize,
+                                               &value, &in_node);
+        while (PMIX_SUCCESS == rc) {
+            free(value);
+            rc = pmix_hash_table_get_next_key_ptr(&prte_data_store.waiting, &key, &keysize,
+                                                  &value, in_node, &out_node);
+            in_node = out_node;
+        }
+        PMIX_DESTRUCT(&prte_data_store.waiting);
+    }
+}
+
+/* one process's parked lookups */
+typedef struct {
+    int count;
+    /* the refusal is reported once while the process has lookups parked */
+    bool warned;
+} prte_ds_waiting_t;
+
+static size_t waiting_key(const pmix_proc_t *proc, char *key, size_t size)
+{
+    int len = snprintf(key, size, "%s:%u", proc->nspace, (unsigned) proc->rank);
+
+    return (0 > len) ? 0 : ((size_t) len < size ? (size_t) len : size - 1);
+}
+
+bool prte_ds_park(prte_data_req_t *req)
+{
+    char key[PMIX_MAX_NSLEN + 16];
+    size_t klen = waiting_key(&req->requestor, key, sizeof(key));
+    prte_ds_waiting_t *w = NULL;
+
+    if (PMIX_SUCCESS != pmix_hash_table_get_value_ptr(&prte_data_store.waiting, key, klen,
+                                                      (void **) &w)) {
+        w = NULL;
+    }
+    if (NULL != w && 0 < prte_data_store.max_waiting &&
+        prte_data_store.max_waiting <= w->count) {
+        if (!w->warned) {
+            w->warned = true;
+            prte_show_help_proc(&req->requestor, "help-prte-data-server.txt",
+                                "datastore:max-waiting", true,
+                                prte_process_info.nodename, PMIX_NAME_PRINT(&req->requestor),
+                                prte_data_store.max_waiting);
+        }
+        return false;
+    }
+    if (NULL == w) {
+        w = (prte_ds_waiting_t *) calloc(1, sizeof(*w));
+        if (NULL == w ||
+            PMIX_SUCCESS != pmix_hash_table_set_value_ptr(&prte_data_store.waiting, key, klen, w)) {
+            free(w);
+            return false;
+        }
+    }
+    w->count++;
+    pmix_list_append(&prte_data_store.pending, &req->super);
+    return true;
+}
+
+void prte_ds_unpark(prte_data_req_t *req)
+{
+    char key[PMIX_MAX_NSLEN + 16];
+    size_t klen = waiting_key(&req->requestor, key, sizeof(key));
+    prte_ds_waiting_t *w = NULL;
+
+    pmix_list_remove_item(&prte_data_store.pending, &req->super);
+    if (PMIX_SUCCESS != pmix_hash_table_get_value_ptr(&prte_data_store.waiting, key, klen,
+                                                      (void **) &w) ||
+        NULL == w) {
+        return;
+    }
+    if (0 < --w->count) {
+        return;
+    }
+    pmix_hash_table_remove_value_ptr(&prte_data_store.waiting, key, klen);
+    free(w);
 }
 
 void prte_data_server(int status, pmix_proc_t *sender,
@@ -306,6 +412,7 @@ void prte_ds_check_requestor(pmix_proc_t *owner, uint32_t *uid, uint32_t *gid,
 {
     prte_job_t *jdata;
     const pmix_info_t *proc = NULL, *ruid = NULL, *rgid = NULL;
+    uint32_t relay, claimed;
     size_t n;
 
     /* The whole claim is read in one pass, and applied after the caller's
@@ -313,13 +420,16 @@ void prte_ds_check_requestor(pmix_proc_t *owner, uint32_t *uid, uint32_t *gid,
      * PMIX_USERID and PMIX_GRPID to every request it hands us, so a claimed
      * uid honored mid-scan would be overwritten by the relay's own a few
      * entries later.  Which of the two won would be a question about array
-     * order, which is no way to decide an identity. */
+     * order, which is no way to decide an identity.
+     *
+     * A relay says whom it acts for in PMIX_ORIGIN_USERID/_GRPID, which
+     * PMIx passes us untouched beside the relay's own identity. */
     for (n = 0; n < ninfo; n++) {
         if (PMIx_Check_key(info[n].key, PMIX_REQUESTOR)) {
             proc = &info[n];
-        } else if (PMIx_Check_key(info[n].key, PRTE_PUBLISH_REQ_UID)) {
+        } else if (PMIx_Check_key(info[n].key, PMIX_ORIGIN_USERID)) {
             ruid = &info[n];
-        } else if (PMIx_Check_key(info[n].key, PRTE_PUBLISH_REQ_GID)) {
+        } else if (PMIx_Check_key(info[n].key, PMIX_ORIGIN_GRPID)) {
             rgid = &info[n];
         }
     }
@@ -346,6 +456,41 @@ void prte_ds_check_requestor(pmix_proc_t *owner, uint32_t *uid, uint32_t *gid,
                             PRTE_NAME_PRINT(owner));
         return;
     }
+    /* Nor is being a tool enough to speak for another user: any user can
+     * connect one.  The tool's own uid - which PMIx established, and the
+     * caller has in *uid - has to be one that may relay for the user it
+     * names (prte_pmix_server_relay_permitted).  Naming no user names the
+     * tool's own, which claims nothing it does not have.  A process it
+     * names of a job we hold is held to the same rule against that job's
+     * owner, so a tool cannot pass a request off as one from another
+     * user's job. */
+    relay = (NULL == uid) ? UINT32_MAX : *uid;
+    claimed = relay;
+    if (UINT32_MAX == relay ||
+        (NULL != ruid &&
+         PMIX_SUCCESS != PMIx_Value_get_number(&ruid->value, &claimed, PMIX_UINT32)) ||
+        !prte_pmix_server_relay_permitted((uid_t) relay, (uid_t) claimed)) {
+        pmix_output_verbose(1, prte_data_store.output,
+                            "%s data server: %s may not act for another user - "
+                            "ignoring its claim",
+                            PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
+                            PRTE_NAME_PRINT(owner));
+        return;
+    }
+    if (NULL != proc && PMIX_PROC == proc->value.type && NULL != proc->value.data.proc) {
+        jdata = prte_get_job_data_object(proc->value.data.proc->nspace);
+        if (NULL != jdata &&
+            !prte_pmix_server_relay_permitted((uid_t) relay,
+                                              prte_pmix_server_job_owner(jdata))) {
+            pmix_output_verbose(1, prte_data_store.output,
+                                "%s data server: %s may not act for %s - "
+                                "ignoring its claim",
+                                PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
+                                PRTE_NAME_PRINT(owner),
+                                PMIX_NAME_PRINT(proc->value.data.proc));
+            return;
+        }
+    }
 
     if (NULL != proc && PMIX_PROC == proc->value.type && NULL != proc->value.data.proc) {
         pmix_output_verbose(1, prte_data_store.output,
@@ -355,10 +500,8 @@ void prte_ds_check_requestor(pmix_proc_t *owner, uint32_t *uid, uint32_t *gid,
                             PMIX_NAME_PRINT(proc->value.data.proc));
         PMIX_XFER_PROCID(owner, proc->value.data.proc);
     }
-    /* A purge asks about the process alone and passes no place to put
-     * these, so a claim it does not need is simply not read. */
-    if (NULL != uid && NULL != ruid && PMIX_UINT32 == ruid->value.type) {
-        *uid = ruid->value.data.uint32;
+    if (NULL != uid) {
+        *uid = claimed;
     }
     if (NULL != gid && NULL != rgid && PMIX_UINT32 == rgid->value.type) {
         *gid = rgid->value.data.uint32;
@@ -772,9 +915,9 @@ bool prte_ds_make_room(prte_data_object_t *data)
         }
         if (!u->warned) {
             u->warned = true;
-            prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-prte-data-server.txt", "datastore:evicting", true,
-                           PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), (unsigned long) data->uid,
-                           (unsigned long) prte_data_store.max_size);
+            prte_show_help_proc(&data->owner, "help-prte-data-server.txt", "datastore:evicting",
+                                true, PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), (unsigned long) data->uid,
+                                (unsigned long) prte_data_store.max_size);
         }
         pmix_output_verbose(1, prte_data_store.output,
                             "%s data server: evicting %s data from %s to stay within %lu bytes",

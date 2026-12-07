@@ -525,9 +525,13 @@ int prte_init(int *pargc, char ***pargv, prte_proc_type_t flags)
         error = "setup session array";
         goto error;
     }
-    /* Create a session object for the DVM and let it point to the node pool */
+    /* Create a session object for the DVM and let it point to the node
+     * pool. Its id is 0: the session holding the DVM's initial nodes, as
+     * the scheduler numbers its own from 1. UINT32_MAX is no session's id -
+     * PMIx reserves it for "not assigned", and session control for "every
+     * session" */
     prte_default_session = PMIX_NEW(prte_session_t);
-    prte_default_session->session_id = UINT32_MAX;
+    prte_default_session->session_id = 0;
     PMIX_RELEASE(prte_default_session->nodes);
     prte_default_session->nodes = prte_node_pool;
     ret = prte_set_session_object(prte_default_session);
@@ -559,6 +563,18 @@ int prte_init(int *pargc, char ***pargv, prte_proc_type_t flags)
     if (PRTE_SUCCESS != (ret = prte_schizo_base_select())) {
         error = "prte_schizo_base_select";
         goto error;
+    }
+
+    /* The master runs each personality's one-time setup here, before
+     * prte_ess.init() starts the PMIx server: the ompi personality sets
+     * environment variables, which is safe only while no PMIx thread can
+     * be reading the environment. Done at the first spawn that asks for
+     * it, as it used to be, it raced with that thread */
+    if (PRTE_PROC_IS_MASTER) {
+        if (PRTE_SUCCESS != (ret = prte_schizo_base_init_modules())) {
+            error = "prte_schizo_base_init_modules";
+            goto error;
+        }
     }
 
     /* open the ESS and select the correct module for this environment */

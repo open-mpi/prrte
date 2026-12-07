@@ -22,6 +22,7 @@
  * Copyright (c) 2021-2026 Nanook Consulting  All rights reserved.
  * Copyright (c) 2024      Triad National Security, LLC. All rights
  *                         reserved.
+ * Copyright (c) 2026      Barcelona Supercomputing Center (BSC-CNS).
  * $COPYRIGHT$
  *
  * Additional copyrights may follow
@@ -176,7 +177,7 @@ int prte_pmix_server_register_nspace(prte_job_t *jdata,
     /* Everything below is assembled by walking the job's map, and a job
      * object outlives its map: the map is released when the job completes
      * and the object itself not until cleanup_job, a later event.  A caller
-     * that reaches us in between would take the daemon down here.  The
+     * that reaches us in between would dereference a NULL map here.  The
      * caller that can hit that window - the wildcard direct-modex arm of
      * dmodex_req() - screens for it itself, because it owes its client an
      * answer rather than merely a survival; this is the backstop for the
@@ -192,11 +193,24 @@ int prte_pmix_server_register_nspace(prte_job_t *jdata,
         PRTE_ERROR_LOG(PRTE_ERR_OUT_OF_RESOURCE);
         return PRTE_ERR_OUT_OF_RESOURCE;
     }
-    uid = geteuid();
-    gid = getegid();
+    /* who this job's clients run as here - its owner when this daemon
+     * starts them as the owner, else ourselves. PMIx refuses a client that
+     * connects as anyone other than the user it was registered with. A job
+     * that may not run here has no clients here, and keeps our own */
+    {
+        bool change;
+
+        if (PRTE_SUCCESS != prte_pmix_server_job_run_as(jdata, &uid, &gid, &change)) {
+            uid = geteuid();
+            gid = getegid();
+        }
+    }
     topo.source = "hwloc";
 
-    /* pass the session ID */
+    /* pass the session ID. PMIx requires it (Standard v4.0 on) and cannot
+     * work it out: without it the job's session values are held as the
+     * job's alone and cannot be revised. Every job bound to a session
+     * carries it - prte_set_job_session() records it */
     ui32_ptr = &ui32;
     if (prte_get_attribute(&jdata->attributes, PRTE_JOB_SESSION_ID, (void **) &ui32_ptr,
                            PMIX_UINT32)) {
@@ -233,6 +247,25 @@ int prte_pmix_server_register_nspace(prte_job_t *jdata,
                 PMIX_INFO_LIST_RELEASE(info);
                 return prte_pmix_convert_status(ret);
             }
+#ifdef PMIX_USER_GRPIDS
+            /* and the groups the owner belongs to. PMIx never looks them
+             * up: these are what it judges the owner by, so they are looked
+             * up afresh for each job */
+            {
+                pmix_data_array_t *ugids = NULL;
+
+                ret = prte_pmix_server_owner_groups((uid_t) ownid, &ugids);
+                if (PMIX_SUCCESS == ret && NULL != ugids) {
+                    PMIX_INFO_LIST_ADD(ret, info, PMIX_USER_GRPIDS, ugids, PMIX_DATA_ARRAY);
+                    PMIX_DATA_ARRAY_FREE(ugids);
+                }
+                if (PMIX_SUCCESS != ret) {
+                    PMIX_ERROR_LOG(ret);
+                    PMIX_INFO_LIST_RELEASE(info);
+                    return prte_pmix_convert_status(ret);
+                }
+            }
+#endif
         }
         if (prte_get_attribute(&jdata->attributes, PRTE_JOB_OWNER_GID, (void **) &ownptr,
                                PMIX_UINT32)) {
@@ -329,10 +362,17 @@ int prte_pmix_server_register_nspace(prte_job_t *jdata,
                              * is never set and every collective involving the
                              * namespace hangs - and reports it as a hard
                              * error, so treating it as fatal here would fail a
-                             * registration that is in fact fine. */
+                             * registration that is in fact fine.  A PMIx that
+                             * updates a rank registered again says so with
+                             * PMIX_UPDATED instead. */
                             if (PMIX_ERR_DUPLICATE_KEY == ret) {
                                 ret = PMIX_SUCCESS;
                             }
+#ifdef PMIX_UPDATED
+                            if (PMIX_UPDATED == ret) {
+                                ret = PMIX_SUCCESS;
+                            }
+#endif
                             if (PMIX_SUCCESS != ret && PMIX_OPERATION_SUCCEEDED != ret) {
                                 /* Anything else means our own PMIx server will
                                  * refuse this proc's PMIx_Init, so forking it
@@ -761,6 +801,11 @@ int prte_pmix_server_register_nspace(prte_job_t *jdata,
         if (NULL != parent && PRTE_FLAG_TEST(parent, PRTE_JOB_FLAG_TOOL)) {
             parent = NULL;
         }
+        /* a tool holding an application process's name is still a tool -
+         * see PRTE_JOB_NO_PARENT_PROC */
+        if (PRTE_ATTR_IS_TRUE(&jdata->attributes, PRTE_JOB_NO_PARENT_PROC)) {
+            parent = NULL;
+        }
         if (NULL == parent) {
             /* release it here: the tail of this function only releases it
              * when a parent was found, so every rejecting path must clean up
@@ -1062,33 +1107,81 @@ errout:
     return rc;
 }
 
-/* add any info that the tool couldn't self-assign.  Follows the same
- * asynchronous completion contract as prte_pmix_server_register_nspace
- * above, with one difference the caller has to tolerate: when the job is
- * already known the callback fires synchronously, before this returns. */
-int prte_pmix_server_register_tool(prte_pmix_server_req_t *cd,
-                                   pmix_op_cbfunc_t cbfunc, void *cbdata)
+/* May a connecting tool take this rank of this namespace?  jdata is the
+ * namespace's job, or NULL for a namespace not yet known.  Both the master's
+ * own tool registration and its relay for a tool attached to another daemon
+ * ask this, so both refuse the same attaches.
+ *
+ * A tool may take a rank a job already has - one started from a job script
+ * inherits it - but may add one only to a tool's namespace: a tool's
+ * departure retires its rank only there, so a rank added to an application
+ * job would keep the job from ever completing.
+ * PRTE_EXISTS reaches the tool as PMIX_ERR_EXISTS, and its PMIx_tool_init
+ * fails - unless the refused name came from its environment, when PMIx
+ * connects it again under a namespace of its own.
+ *
+ * The rank is a subscript into jdata->procs, whose index is an int. A rank
+ * above INT_MAX - the sentinels among them - cannot be filed there at all,
+ * and pmix_pointer_array_set_item() refused it without anyone checking, so
+ * the proc was never found and the tool's job never retired. In a tool's
+ * own namespace the rank is also the size the array grows to, so it is
+ * held below prte_pmix_tool_rank_limit; in an application job it has to
+ * be a rank the job already has, which bounds it already.
+ *
+ * A namespace we hold is also the job's owner's: whatever later asks who a
+ * request came from by its namespace - the job a spawn belongs to, the
+ * process a data-server request names - takes the joining tool for that
+ * job. So uid, the user the tool's PMIx server established for its
+ * connection, must be one permitted on the job
+ * (prte_pmix_server_job_permitted). A tool refused for that is told the
+ * name exists, as for a rank it may not add, so one that took the name
+ * from its environment is connected again under a namespace of its own. */
+int prte_pmix_server_tool_may_join(prte_job_t *jdata, pmix_rank_t rank, uid_t uid)
 {
-    pmix_status_t ret;
+    if (PMIX_RANK_VALID <= rank || (pmix_rank_t) INT_MAX < rank) {
+        return PRTE_ERR_BAD_PARAM;
+    }
+    if (NULL != jdata && !prte_pmix_server_job_permitted(uid, jdata)) {
+        return PRTE_EXISTS;
+    }
+    if (NULL == jdata || PRTE_FLAG_TEST(jdata, PRTE_JOB_FLAG_TOOL)) {
+        if (prte_pmix_server_globals.tool_rank_limit <= rank) {
+            return PRTE_ERR_BAD_PARAM;
+        }
+        return PRTE_SUCCESS;
+    }
+    if (NULL == pmix_pointer_array_get_item(jdata->procs, rank)) {
+        return PRTE_EXISTS;
+    }
+    return PRTE_SUCCESS;
+}
+
+/* Record a tool's job: the job object PRRTE tracks the tool by, and
+ * retires when it departs.
+ *
+ * Nothing is registered with PMIx for it. PRRTE knows nothing of a tool's
+ * job beyond what the tool says, and the tool library sets the well-known
+ * values for itself - job size, local rank, hostname and the rest. PMIx
+ * also counts a namespace the host registers while it decides on a tool
+ * that named itself as a job of the host's, and refuses the tool, so a
+ * tool cannot take over a job of that name that the host starts
+ * meanwhile. */
+int prte_pmix_server_register_tool(prte_pmix_server_req_t *cd)
+{
     int rc;
-    uint32_t u32;
-    uint16_t u16;
     prte_job_t *jdata, *dmns;
     prte_app_context_t *app;
     prte_proc_t *proc, *dproc;
     prte_node_t *node;
-    void *ilist, *joblist;
-    pmix_data_array_t darray;
-    prte_pmix_reg_caddy_t *rcd;
 
     // see if we already did this
     jdata = prte_get_job_data_object(cd->target.nspace);
+    rc = prte_pmix_server_tool_may_join(jdata, cd->target.rank, cd->uid);
+    if (PRTE_SUCCESS != rc) {
+        return rc;
+    }
     if (NULL != jdata) {
-        // we did - the caller must tolerate the callback being
-        // invoked prior to our return
-        if (NULL != cbfunc) {
-            cbfunc(PMIX_SUCCESS, cbdata);
-        }
+        // we did
         return PRTE_SUCCESS;
     }
 
@@ -1101,15 +1194,7 @@ int prte_pmix_server_register_tool(prte_pmix_server_req_t *cd,
      * tool's job when it departs.  Filed at zero, a tool with any other rank
      * was never found there, so its namespace never terminated - and with
      * it, the inheritance disposition of any allocation it had reserved.
-     *
-     * Screen the rank before building anything.  It arrived from the
-     * connecting process, and the sentinel ranks are not subscripts: handing
-     * PMIX_RANK_UNDEF to pmix_pointer_array_set_item() asks it to grow to
-     * four billion entries. */
-    if (PMIX_RANK_VALID <= cd->target.rank) {
-        PRTE_ERROR_LOG(PRTE_ERR_BAD_PARAM);
-        return PRTE_ERR_BAD_PARAM;
-    }
+     * prte_pmix_server_tool_may_join() above has already screened it. */
 
     // create a job tracker for it
     jdata = PMIX_NEW(prte_job_t);
@@ -1158,13 +1243,18 @@ int prte_pmix_server_register_tool(prte_pmix_server_req_t *cd,
     PMIX_LOAD_PROCID(&proc->name, cd->target.nspace, cd->target.rank);
     proc->pid = cd->pid;
     proc->state = PRTE_PROC_STATE_RUNNING;
-    /* the sole proc of the sole app, alone on this node - say so on the job
-     * object as well as in the registration below, or a query reads the
-     * constructor's "undefined" back out of a proc we do know these about */
+    /* the sole proc of the sole app, alone on this node - say so, or a
+     * query reads the constructor's "undefined" back out of a proc we do
+     * know these about */
     proc->app_rank = 0;
     proc->local_rank = 0;
     proc->node_rank = 0;
-    pmix_pointer_array_set_item(jdata->procs, cd->target.rank, proc);
+    if (PMIX_SUCCESS != pmix_pointer_array_set_item(jdata->procs, cd->target.rank, proc)) {
+        PRTE_ERROR_LOG(PRTE_ERR_OUT_OF_RESOURCE);
+        PMIX_RELEASE(proc);
+        PMIX_RELEASE(jdata);
+        return PRTE_ERR_OUT_OF_RESOURCE;
+    }
     // find the node it is on - the tool is on our node, and our node is
     // whichever one carries our own daemon proc. Our vpid is not a subscript
     // into the node pool: the pool is indexed by node identity, and in a DVM
@@ -1188,282 +1278,5 @@ int prte_pmix_server_register_tool(prte_pmix_server_req_t *cd,
     proc->node = node;
     jdata->num_procs = 1;
 
-    // construct the data to register
-    joblist = PMIx_Info_list_start();
-    PMIX_INFO_LIST_ADD(ret, joblist, PMIX_JOBID, jdata->nspace, PMIX_STRING);
-    if (PMIX_SUCCESS != ret) {
-        PMIX_ERROR_LOG(ret);
-        PMIX_INFO_LIST_RELEASE(joblist);
-        rc = prte_pmix_convert_status(ret);
-        goto errout;
-    }
-    u32 = 1;
-    /* pass the number of nodes in the job */
-    PMIX_INFO_LIST_ADD(ret, joblist, PMIX_NUM_NODES, &u32, PMIX_UINT32);
-    if (PMIX_SUCCESS != ret) {
-        PMIX_ERROR_LOG(ret);
-        PMIX_INFO_LIST_RELEASE(joblist);
-        rc = prte_pmix_convert_status(ret);
-        goto errout;
-    }
-
-    /* job size */
-    PMIX_INFO_LIST_ADD(ret, joblist, PMIX_JOB_SIZE, &u32, PMIX_UINT32);
-    if (PMIX_SUCCESS != ret) {
-        PMIX_ERROR_LOG(ret);
-        PMIX_INFO_LIST_RELEASE(joblist);
-        rc = prte_pmix_convert_status(ret);
-        goto errout;
-    }
-
-    /* number of apps in this job */
-    PMIX_INFO_LIST_ADD(ret, joblist, PMIX_JOB_NUM_APPS, &u32, PMIX_UINT32);
-    if (PMIX_SUCCESS != ret) {
-        PMIX_ERROR_LOG(ret);
-        PMIX_INFO_LIST_RELEASE(joblist);
-        rc = prte_pmix_convert_status(ret);
-        goto errout;
-    }
-
-
-    // create the node info array
-    ilist = PMIx_Info_list_start();
-    /* start with the hostname */
-    PMIX_INFO_LIST_ADD(ret, ilist, PMIX_HOSTNAME, prte_process_info.nodename, PMIX_STRING);
-    if (PMIX_SUCCESS != ret) {
-        PMIX_ERROR_LOG(ret);
-        PMIX_INFO_LIST_RELEASE(ilist);
-        PMIX_INFO_LIST_RELEASE(joblist);
-        rc = prte_pmix_convert_status(ret);
-        goto errout;
-    }
-    /* add local size for this job */
-    u32 = 1;
-    PMIX_INFO_LIST_ADD(ret, ilist, PMIX_LOCAL_SIZE, &u32, PMIX_UINT32);
-    if (PMIX_SUCCESS != ret) {
-        PMIX_ERROR_LOG(ret);
-        PMIX_INFO_LIST_RELEASE(ilist);
-        PMIX_INFO_LIST_RELEASE(joblist);
-        rc = prte_pmix_convert_status(ret);
-        goto errout;
-    }
-    /* pass the local ldr */
-    PMIX_INFO_LIST_ADD(ret, ilist, PMIX_LOCALLDR, &cd->target.rank, PMIX_PROC_RANK);
-    if (PMIX_SUCCESS != ret) {
-        PMIX_ERROR_LOG(ret);
-        PMIX_INFO_LIST_RELEASE(ilist);
-        PMIX_INFO_LIST_RELEASE(joblist);
-        rc = prte_pmix_convert_status(ret);
-        goto errout;
-    }
-    /* add to the main payload */
-    PMIX_INFO_LIST_CONVERT(ret, ilist, &darray);
-    if (PMIX_SUCCESS != ret) {
-        PMIX_ERROR_LOG(ret);
-        PMIX_INFO_LIST_RELEASE(ilist);
-        PMIX_INFO_LIST_RELEASE(joblist);
-        rc = prte_pmix_convert_status(ret);
-        goto errout;
-    }
-    PMIX_INFO_LIST_ADD(ret, joblist, PMIX_NODE_INFO_ARRAY, &darray, PMIX_DATA_ARRAY);
-    if (PMIX_SUCCESS != ret) {
-        PMIX_ERROR_LOG(ret);
-        PMIX_INFO_LIST_RELEASE(ilist);
-        PMIX_INFO_LIST_RELEASE(joblist);
-        rc = prte_pmix_convert_status(ret);
-        goto errout;
-    }
-    PMIX_DATA_ARRAY_DESTRUCT(&darray);
-    PMIX_INFO_LIST_RELEASE(ilist);
-
-
-    // create the app info array
-    ilist = PMIx_Info_list_start();
-    /* start with the app number */
-    PMIX_INFO_LIST_ADD(ret, ilist, PMIX_APPNUM, &app->idx, PMIX_UINT32);
-    if (PMIX_SUCCESS != ret) {
-        PMIX_ERROR_LOG(ret);
-        PMIX_INFO_LIST_RELEASE(ilist);
-        PMIX_INFO_LIST_RELEASE(joblist);
-        rc = prte_pmix_convert_status(ret);
-        goto errout;
-    }
-    /* add the app size */
-    PMIX_INFO_LIST_ADD(ret, ilist, PMIX_APP_SIZE, &app->num_procs, PMIX_UINT32);
-    if (PMIX_SUCCESS != ret) {
-        PMIX_ERROR_LOG(ret);
-        PMIX_INFO_LIST_RELEASE(ilist);
-        PMIX_INFO_LIST_RELEASE(joblist);
-        rc = prte_pmix_convert_status(ret);
-        goto errout;
-    }
-    /* add the app leader */
-    PMIX_INFO_LIST_ADD(ret, ilist, PMIX_APPLDR, &app->first_rank, PMIX_PROC_RANK);
-    if (PMIX_SUCCESS != ret) {
-        PMIX_ERROR_LOG(ret);
-        PMIX_INFO_LIST_RELEASE(ilist);
-        PMIX_INFO_LIST_RELEASE(joblist);
-        rc = prte_pmix_convert_status(ret);
-        goto errout;
-    }
-    /* add the cmd line */
-    PMIX_INFO_LIST_ADD(ret, ilist, PMIX_APP_ARGV, cd->cmdline, PMIX_STRING);
-    if (PMIX_SUCCESS != ret) {
-        PMIX_ERROR_LOG(ret);
-        PMIX_INFO_LIST_RELEASE(ilist);
-        PMIX_INFO_LIST_RELEASE(joblist);
-        rc = prte_pmix_convert_status(ret);
-        goto errout;
-    }
-    /* add to the main payload */
-    PMIX_INFO_LIST_CONVERT(ret, ilist, &darray);
-    if (PMIX_SUCCESS != ret) {
-        PMIX_ERROR_LOG(ret);
-        PMIX_INFO_LIST_RELEASE(ilist);
-        PMIX_INFO_LIST_RELEASE(joblist);
-        rc = prte_pmix_convert_status(ret);
-        goto errout;
-    }
-    PMIX_INFO_LIST_ADD(ret, joblist, PMIX_APP_INFO_ARRAY, &darray, PMIX_DATA_ARRAY);
-    if (PMIX_SUCCESS != ret) {
-        PMIX_ERROR_LOG(ret);
-        PMIX_INFO_LIST_RELEASE(ilist);
-        PMIX_INFO_LIST_RELEASE(joblist);
-        rc = prte_pmix_convert_status(ret);
-        goto errout;
-    }
-    PMIX_DATA_ARRAY_DESTRUCT(&darray);
-    PMIX_INFO_LIST_RELEASE(ilist);
-
-
-    // create the proc info array
-    ilist = PMIx_Info_list_start();
-    /* must start with rank */
-    PMIX_INFO_LIST_ADD(ret, ilist, PMIX_RANK, &proc->name.rank, PMIX_PROC_RANK);
-    if (PMIX_SUCCESS != ret) {
-        PMIX_ERROR_LOG(ret);
-        PMIX_INFO_LIST_RELEASE(ilist);
-        PMIX_INFO_LIST_RELEASE(joblist);
-        rc = prte_pmix_convert_status(ret);
-        goto errout;
-    }
-    /* appnum */
-    u32 = 0;
-    PMIX_INFO_LIST_ADD(ret, ilist, PMIX_APPNUM, &u32, PMIX_UINT32);
-    if (PMIX_SUCCESS != ret) {
-        PMIX_ERROR_LOG(ret);
-        PMIX_INFO_LIST_RELEASE(ilist);
-        PMIX_INFO_LIST_RELEASE(joblist);
-        rc = prte_pmix_convert_status(ret);
-        goto errout;
-    }
-    /* app rank - the rank WITHIN the app, which for the only proc of the only
-     * app is zero however the tool numbered itself globally */
-    PMIX_INFO_LIST_ADD(ret, ilist, PMIX_APP_RANK, &proc->app_rank, PMIX_PROC_RANK);
-    if (PMIX_SUCCESS != ret) {
-        PMIX_ERROR_LOG(ret);
-        PMIX_INFO_LIST_RELEASE(ilist);
-        PMIX_INFO_LIST_RELEASE(joblist);
-        rc = prte_pmix_convert_status(ret);
-        goto errout;
-    }
-    /* local rank */
-    u16 = 0;
-    PMIX_INFO_LIST_ADD(ret, ilist, PMIX_LOCAL_RANK, &u16, PMIX_UINT16);
-    if (PMIX_SUCCESS != ret) {
-        PMIX_ERROR_LOG(ret);
-        PMIX_INFO_LIST_RELEASE(ilist);
-        PMIX_INFO_LIST_RELEASE(joblist);
-        rc = prte_pmix_convert_status(ret);
-        goto errout;
-    }
-    /* node rank */
-    PMIX_INFO_LIST_ADD(ret, ilist, PMIX_NODE_RANK, &u16, PMIX_UINT16);
-    if (PMIX_SUCCESS != ret) {
-        PMIX_ERROR_LOG(ret);
-        PMIX_INFO_LIST_RELEASE(ilist);
-        PMIX_INFO_LIST_RELEASE(joblist);
-        rc = prte_pmix_convert_status(ret);
-        goto errout;
-    }
-    /* Node ID.  This is the node's slot in the node pool, which is its
-     * identity across the DVM - not our own vpid.  The two coincide on a DVM
-     * that has never changed shape and diverge the moment one has (a departed
-     * daemon's vpid is retired, its pool slot is not), which is the same
-     * distinction the node lookup above is written for.  Publishing the vpid
-     * told the tool about whichever node happened to sit in that slot. */
-    PMIX_INFO_LIST_ADD(ret, ilist, PMIX_NODEID, &node->index, PMIX_UINT32);
-    if (PMIX_SUCCESS != ret) {
-        PMIX_ERROR_LOG(ret);
-        PMIX_INFO_LIST_RELEASE(ilist);
-        PMIX_INFO_LIST_RELEASE(joblist);
-        rc = prte_pmix_convert_status(ret);
-        goto errout;
-    }
-    /* add to the main payload */
-    PMIX_INFO_LIST_CONVERT(ret, ilist, &darray);
-    if (PMIX_SUCCESS != ret) {
-        PMIX_ERROR_LOG(ret);
-        PMIX_INFO_LIST_RELEASE(ilist);
-        PMIX_INFO_LIST_RELEASE(joblist);
-        rc = prte_pmix_convert_status(ret);
-        goto errout;
-    }
-    PMIX_INFO_LIST_ADD(ret, joblist, PMIX_PROC_INFO_ARRAY, &darray, PMIX_DATA_ARRAY);
-    if (PMIX_SUCCESS != ret) {
-        PMIX_ERROR_LOG(ret);
-        PMIX_INFO_LIST_RELEASE(ilist);
-        PMIX_INFO_LIST_RELEASE(joblist);
-        rc = prte_pmix_convert_status(ret);
-        goto errout;
-    }
-    PMIX_DATA_ARRAY_DESTRUCT(&darray);
-    PMIX_INFO_LIST_RELEASE(ilist);
-
-
-    /* register it */
-    PMIX_INFO_LIST_CONVERT(ret, joblist, &darray);
-    if (PMIX_SUCCESS != ret) {
-        PMIX_ERROR_LOG(ret);
-        PMIX_INFO_LIST_RELEASE(joblist);
-        rc = prte_pmix_convert_status(ret);
-        goto errout;
-    }
-    PMIX_INFO_LIST_RELEASE(joblist);
-
-    /* do not block waiting for the registration - the callback
-     * will thread-shift and then invoke the caller's callback on
-     * our progress thread */
-    rcd = PMIX_NEW(prte_pmix_reg_caddy_t);
-    rcd->pinfo = (pmix_info_t *) darray.array;
-    rcd->ninfo = darray.size;
-    rcd->cbfunc = cbfunc;
-    rcd->cbdata = cbdata;
-    /* marked registered by the completion, for the same reason as above:
-     * the flag has to mean PMIx holds this namespace, not that we finished
-     * describing it */
-    PMIX_RETAIN(jdata);
-    rcd->jdata = jdata;
-    ret = PMIx_server_register_nspace(cd->target.nspace, 1,
-                                      rcd->pinfo, rcd->ninfo,
-                                      regcbfunc, rcd);
-    if (PMIX_SUCCESS != ret) {
-        PMIX_ERROR_LOG(ret);
-        rc = prte_pmix_convert_status(ret);
-        /* the callback will never fire - releasing the caddy
-         * also releases the info array */
-        PMIX_RELEASE(rcd);
-        goto errout;
-    }
     return PRTE_SUCCESS;
-
-errout:
-    /* The job object went into the global array before any of this could
-     * fail, and nothing else knows it is there: the tool is about to be
-     * told its connection failed, so no client_finalized will ever retire
-     * this namespace and the DVM would carry a phantom tool job - and hold
-     * itself open for it - for the rest of the session.  Releasing it also
-     * takes it back out of the array. */
-    PMIX_RELEASE(jdata);
-    return rc;
 }

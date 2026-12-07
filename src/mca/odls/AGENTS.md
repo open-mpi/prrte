@@ -421,6 +421,28 @@ to `prte_event_base`.
   those two calls is load-bearing), checks the executable, and applies
   resource limits.
 
+  **The working directory and the executable are judged as the job's
+  owner.** `pmix_util_check_context_cwd()` and `_app()` decide where a job
+  runs and what it runs - `chdir()`, a fall back to the home directory
+  when the directory was not one the user asked for, a `PATH` search for a
+  naked name, `access(X_OK)` - as whoever calls them. For a job whose owner
+  is not the daemon's own user (`prte_pmix_server_job_run_as()` says
+  `change`), each is made in a child that is the owner
+  (`prte_odls_base_check_as_owner()`, through `prte_pmix_server_work_as()`)
+  and the daemon reads the answers back: the daemon itself goes into no
+  directory the user named, and the fallback is the *owner's* home, looked
+  up before the fork. Made as root, a directory or program only root could
+  reach passed, a naked name could resolve to a copy the owner cannot run,
+  and the fallback went to root's own home. **They are two children, at
+  the two places the checks have always been**: the directory in
+  `setup_path` (`check_cwd`), and the executable where `launch_local`
+  checks everyone's (`check_app`), once `prte_launch_environ`, the env
+  directives and `setup_fork` have made the job's environment complete.
+  Folding the executable into the first child searched for it before the
+  env directives were applied, so a `PATH` given with `-x` was not the one
+  searched. A job of the daemon's own user is checked in place as before,
+  and pays for no child.
+
   **`process_envars` owns the envar directives — all of them.** It runs
   for every personality whatever that personality's `setup_fork` does,
   which is why the schizo hook deliberately does not repeat them: applying
@@ -550,9 +572,32 @@ Three decisions the parent makes so the child has only the one call left:
   them back on for an imported one, so they say nothing there.
 - **Only `MPOL_DEFAULT` and `MPOL_BIND` are expressed**, because
   `prte_hwloc_base_map` only ever asks for `HWLOC_MEMBIND_DEFAULT` or
-  `HWLOC_MEMBIND_BIND|STRICT`. Anything else records `ENOSYS` rather than
-  guessing. If a third memory policy is ever added, this is what has to
-  grow with it.
+  `HWLOC_MEMBIND_BIND|STRICT`, and a memory binding by attribute asks for
+  `HWLOC_MEMBIND_BIND|STRICT` too. Anything else records `ENOSYS` rather
+  than guessing. If a third memory policy is ever added, this is what has
+  to grow with it.
+
+**Memory binding by directive (`--membind bandwidth`, etc.) changes only
+where the nodeset comes from.** Which directive applies to a child is
+resolved on the progress thread into `cd->membind_memattr` - the hwloc
+memory attribute that implements it, taken from the app's
+`PRTE_APP_MEMBIND`, else the job's `PRTE_JOB_MEMBIND`, else the
+`hwloc_default_membind` MCA default
+(`prte_hwloc_base_membind_resolve()`) - because it reads attribute lists,
+which a worker must not walk. It is applied only to a child the mapper
+gave a cpuset, explicit or derived; a child without one (`--bind-to none`,
+or the default binding dropped on an oversubscribed node) skips it without
+a word, because the HNP has already warned once per app on the same test
+(`prte_hwloc_base_membind_count_unbound()`). When it is set,
+`prte_odls_base_prepare_mempolicy()` takes the nodeset from
+`prte_hwloc_base_get_membind_nodeset()` (the local node(s) with the best
+value of the attribute as seen from the child's cpuset, among the
+topology's allowed nodes) instead of from the cpuset's local nodes, and the
+child still issues one `set_mempolicy` with a finished nodemask. A failure
+to compute one - including no usable node, recorded as
+`PRTE_ODLS_MEMATTR_NODATA` so `bind_errmsg()` can name it - is reported
+through `membind_prep_errno` under `mem_bind_failure_action`, like a
+failed bind, whatever the job-level binding word says.
 
 **A failure to apply the *default* policy is not a memory-binding failure.**
 With `mem_alloc_policy=none` — the default — the call is a reset to the
@@ -565,6 +610,55 @@ not the one that *refuses* to: Docker's default seccomp profile denies
 `set_mempolicy` with `EPERM`, and every bound launch inside a container
 announced that "the memory was left unbound", aborting the job outright
 under `mem_bind_failure_action=error`.
+
+### 6a. Who the child runs as — `spawn_caddy_credentials()` + `prte_odls_base_set_credentials()`
+
+A job's processes run as the user the job belongs to. Who that is, here, is
+`prte_pmix_server_job_run_as()` (`src/prted/pmix/pmix_server_access.c`),
+and it has three answers:
+
+| This daemon runs as | The job belongs to | The processes run as |
+|---|---|---|
+| anyone | that same user, or root's job on a non-root DVM | us, unchanged |
+| root | anyone else | **the owner**, with its group and groups |
+| not root | anyone else | **nobody** - the job is refused (`run-as-refused`) |
+
+The last row is the one that must never be "simplified" into running the job
+as ourselves: that is lending another user the DVM's privileges, which is
+what this exists to stop. The master refuses such a job at admission
+(`plm_base_receive.c`), so a daemon meets it only when something got past
+that; it refuses again rather than trusting it did not.
+
+Split across the fork like the binding, for the same reason:
+
+- **`spawn_caddy_credentials()`**, on the progress thread, resolves the uid
+  and gid and looks up the owner's groups (`prte_pmix_server_owner_groups`,
+  capped at `_SC_NGROUPS_MAX` - leaving groups out loses access, never gains
+  it). It runs once per job onto the prototype caddy and again in the
+  restart path, and `spawn_caddy_copy()` deep-copies the list; a copy that
+  cannot be made fails the launch rather than start a child without it.
+- **`prte_odls_base_set_credentials()`** (`odls_base_cred.c`), in the child,
+  makes the three calls and checks the result, reporting
+  `PRTE_ODLS_CHILD_ERR_CREDENTIALS` up the pipe on any failure. It may not
+  look anything up: `initgroups()` is a name-service lookup, which is not
+  async-signal-safe and can deadlock in a child forked from this
+  multithreaded daemon.
+
+Everything that names "the user this process runs as" to PMIx must give the
+same answer, or PMIx refuses the client at `PMIx_Init`: the client
+registration (`prte_pmix_server_register_nspace`, and the restart's
+`PMIx_server_register_client`, which uses `cd->cred_uid`), the setup
+application's `PMIX_USERID` (`get_add_procs_data`), and the check made when
+the client connects (`_client_conn` in `prted/pmix`). The job's session
+directories become the owner's too (`src/util/session_dir.c`), and a root
+daemon of a DVM open to other users opens its socket's path to them
+(`pmix_server.c`).
+
+`test_set_credentials` (`test/unit/odls`) drives the child half across a
+real fork - as root it checks the switch took and cannot be undone, as
+anyone else that a child unable to switch reports and dies.
+`test_run_as` (`test/unit/prted`) covers the decision, and the swarm's
+`test_run_as` the whole of it on two nodes.
 
 ### 7. Reaping children — `prte_odls_base_default_wait_local_proc()`
 
@@ -620,6 +714,20 @@ computed proc state.
 - **`prte_odls_base_default_restart_proc()`** — resets a single known
   child's state/flags and re-dispatches it through `prte_odls_base_spawn_proc`
   (same caddy/thread/IOF machinery as a first launch).
+  Before it dispatches, it also undoes what the old incarnation's
+  termination did to its job's collectives, and **whoever rewires this path
+  has to keep both**: it reports the return up the routing tree
+  (`prte_grpcomm_proc_restarted()` - left out, a survivable job's fences go
+  on treating the live process as departed and complete without it), and it
+  registers the rank with the PMIx server again (the termination accounting
+  deregisters it, and the server refuses a rank it does not have; this is
+  also what counts it back into the server's collectives). The order is
+  load-bearing: both happen before the new process exists, so the return
+  travels up the tree ahead of anything it contributes. What it does *not*
+  do is reset `PRTE_PROC_FLAG_RECORDED` or `num_terminated` - that
+  per-incarnation accounting is the rewire's to settle - which is why the
+  collective hooks in `state/prted` and `state/base` sit outside the
+  `RECORDED` guard.
 
 ---
 
@@ -800,13 +908,21 @@ computed proc state.
   rather than merely useless: `kill(0)` and `kill(-0)` are both "every
   process in the **caller's** group", i.e. the daemon signals *itself*, its
   other children, and under `prterun` the launching tool. A child sits at
-  pid 0 for real windows — before its fork, after a failed launch, and once
-  `kill_local_procs` has cleared it — and `prted_comm.c` asks the odls for
+  pid 0 for real windows — before its fork and after a failed launch — and
+  `prted_comm.c` asks the odls for
   **every local child of the named job, by name**, so those procs are
   handed to us as a matter of course. Both branches of
   `signal_local_procs` gate on `0 >= child->pid && ALIVE`, and both
   primitives refuse a non-positive pid on their own. Keep both layers: the
   cost of missing it once is a node's daemon killing itself.
+- **A child that is gone keeps its pid; `ALIVE` is what says it is gone.**
+  The reaper and the SIGKILL arm of `kill_local_procs` both clear
+  `PRTE_PROC_FLAG_ALIVE` and leave `child->pid` alone, because the report
+  of how the proc ended names it (`prte_quit.c`). That pid may by then
+  belong to an unrelated process, so anything that signals a child tests
+  `ALIVE` as well as the pid — `prte.c`'s `surekill()` included. The kill
+  path used to zero the pid instead, and an aborting rank was reported as
+  `PID 0`.
 - **A failing proc's `exit_code` is deliberately a *union* of the PMIx and
   PRRTE numbering schemes — do not "fix" it by converting.** Everything
   that reaches `PRTE_ODLS_SET_ERROR` (or sets `child->exit_code` directly)

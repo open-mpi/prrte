@@ -1,6 +1,7 @@
 /* -*- Mode: C; c-basic-offset:4 ; indent-tabs-mode:nil -*- */
 /*
  * Copyright (c) 2026      Nanook Consulting  All rights reserved.
+ * Copyright (c) 2026      SiPearl.  All rights reserved.
  * $COPYRIGHT$
  *
  * Additional copyrights may follow
@@ -84,6 +85,9 @@ const pmix_cli_choice_t prte_cli_mapquals[] = {
     /* a truth value; true when not given */
     PMIX_CLI_CHOICE(PRTE_CLI_SHARED, PRTE_MAPQUAL_SHARED, OPTVAL),
     PMIX_CLI_CHOICE(PRTE_CLI_NDEV, PRTE_MAPQUAL_NDEV, REQVAL),
+    /* NICs to give each GPU-mapped proc from its GPU's root complex;
+     * one when not given */
+    PMIX_CLI_CHOICE(PRTE_CLI_NIC, PRTE_MAPQUAL_NIC, OPTVAL),
     PMIX_CLI_CHOICE_END
 };
 
@@ -123,6 +127,15 @@ const pmix_cli_choice_t prte_cli_binders[] = {
     PMIX_CLI_CHOICE(PRTE_CLI_L3CACHE, PRTE_BINDER_L3CACHE, NOVAL),
     PMIX_CLI_CHOICE(PRTE_CLI_NUMA, PRTE_BINDER_NUMA, NOVAL),
     PMIX_CLI_CHOICE(PRTE_CLI_PACKAGE, PRTE_BINDER_PACKAGE, NOVAL),
+    PMIX_CLI_CHOICE_END
+};
+
+const pmix_cli_choice_t prte_cli_membinders[] = {
+    PMIX_CLI_CHOICE(PRTE_CLI_NONE, PRTE_MEMBINDER_NONE, NOVAL),
+    PMIX_CLI_CHOICE(PRTE_CLI_CAPACITY, PRTE_MEMBINDER_CAPACITY, NOVAL),
+    PMIX_CLI_CHOICE(PRTE_CLI_LOCALITY, PRTE_MEMBINDER_LOCALITY, NOVAL),
+    PMIX_CLI_CHOICE(PRTE_CLI_BANDWIDTH, PRTE_MEMBINDER_BANDWIDTH, NOVAL),
+    PMIX_CLI_CHOICE(PRTE_CLI_LATENCY, PRTE_MEMBINDER_LATENCY, NOVAL),
     PMIX_CLI_CHOICE_END
 };
 
@@ -224,7 +237,7 @@ const char *prte_cli_name(const pmix_cli_choice_t *choices, int tag)
     return NULL;
 }
 
-int prte_cli_match(const pmix_nspace_t nspace, const char *option,
+int prte_cli_match(const struct prte_job_t *jdata, const char *option,
                    const char *input, const pmix_cli_choice_t *choices,
                    int *tag)
 {
@@ -239,7 +252,7 @@ int prte_cli_match(const pmix_nspace_t nspace, const char *option,
             return PRTE_ERR_NOT_FOUND;
         case PMIX_CLI_MATCH_AMBIGUOUS:
             list = pmix_cli_match_list(input, choices, ',');
-            prte_show_help(nspace, "help-prte-util.txt", "cli-ambiguous", true,
+            prte_show_help_job(jdata, "help-prte-util.txt", "cli-ambiguous", true,
                            option, input, (NULL == list) ? "" : list);
             free(list);
             return PRTE_ERR_SILENT;
@@ -266,10 +279,10 @@ int prte_cli_match(const pmix_nspace_t nspace, const char *option,
         }
     }
     if (NULL != entry && PMIX_CLI_VALUE_NONE == entry->value) {
-        prte_show_help(nspace, "help-prte-util.txt", "cli-unexpected-value", true,
+        prte_show_help_job(jdata, "help-prte-util.txt", "cli-unexpected-value", true,
                        option, (NULL == name) ? input : name, input);
     } else {
-        prte_show_help(nspace, "help-prte-util.txt", "cli-missing-value", true,
+        prte_show_help_job(jdata, "help-prte-util.txt", "cli-missing-value", true,
                        option, (NULL == name) ? input : name, input,
                        (NULL == name) ? input : name);
     }

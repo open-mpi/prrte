@@ -37,7 +37,11 @@
 #ifdef HAVE_SYS_TYPES_H
 #    include <sys/types.h>
 #endif
+#ifdef HAVE_SYS_STAT_H
+#    include <sys/stat.h>
+#endif
 #include <fcntl.h>
+#include <limits.h>
 #ifdef HAVE_NETINET_IN_H
 #    include <netinet/in.h>
 #endif
@@ -130,7 +134,8 @@ static pmix_server_module_t pmix_server = {
     .group = pmix_server_group_fn,
     .allocate = pmix_server_alloc_fn,
     .client_connected2 = pmix_server_client_connected2_fn,
-    .session_control = pmix_server_session_ctrl_fn
+    .session_control = pmix_server_session_ctrl_fn,
+    .resource_block = pmix_server_resource_block_fn
 };
 
 typedef struct {
@@ -236,6 +241,7 @@ static char *prte_attrs_spawn[] = {"PMIX_PERSONALITY",
                                    "PMIX_MAPBY",
                                    "PMIX_RANKBY",
                                    "PMIX_BINDTO",
+                                   "PMIX_MEMBIND",
                                    "PMIX_CPUS_PER_PROC",
                                    "PMIX_CPU_LIST",
                                    "PMIX_NO_PROCS_ON_HEAD",
@@ -506,14 +512,6 @@ void pmix_server_register_params(void)
                                       PMIX_MCA_BASE_VAR_TYPE_BOOL,
                                       &prte_pmix_server_globals.tool_support);
 
-    /* whether or not to support remote connections */
-    prte_pmix_server_globals.remote_connections = false;
-    (void) pmix_mca_base_var_register("prte", "pmix", NULL, "remote_connections",
-                                      "Whether or not to support remote connections (the "
-                                      "listener then honors prte_if_include/prte_if_exclude)",
-                                      PMIX_MCA_BASE_VAR_TYPE_BOOL,
-                                      &prte_pmix_server_globals.remote_connections);
-
     /* whether a failure that terminates one job of a connected assemblage
      * terminates the rest of it.  The PMIx definition of "connected" asks a
      * host that terminates an application when one of its processes fails to
@@ -532,19 +530,21 @@ void pmix_server_register_params(void)
                                       PMIX_MCA_BASE_VAR_TYPE_BOOL,
                                       &prte_pmix_server_globals.require_pid_match);
 
-    /* whether or not to allow multiple clients with same ID to connect */
-    prte_pmix_server_globals.allow_client_clones = false;
-    (void) pmix_mca_base_var_register("prte", "pmix", NULL, "allow_client_clones",
-                                      "Whether or not to allow client clones",
-                                      PMIX_MCA_BASE_VAR_TYPE_BOOL,
-                                      &prte_pmix_server_globals.allow_client_clones);
-
     /* whether or not to drop a session-level tool rendezvous point */
     prte_pmix_server_globals.session_server = false;
     (void) pmix_mca_base_var_register("prte", "pmix", NULL, "session_server",
                                       "Whether or not to drop a session-level tool rendezvous point",
                                       PMIX_MCA_BASE_VAR_TYPE_BOOL,
                                       &prte_pmix_server_globals.session_server);
+
+    /* the ID naming its session-level rendezvous file - the controller
+     * computes one, and passes it to its daemons */
+    prte_pmix_server_globals.session_rndz_id = UINT_MAX;
+    (void) pmix_mca_base_var_register("prte", "pmix", NULL, "session_rndz_id",
+                                      "The ID naming this DVM's session-level PMIx rendezvous "
+                                      "file. Set by the DVM controller for its daemons",
+                                      PMIX_MCA_BASE_VAR_TYPE_UNSIGNED_INT,
+                                      &prte_pmix_server_globals.session_rndz_id);
 
     /* whether or not to drop a system-level tool rendezvous point */
     prte_pmix_server_globals.system_server = false;
@@ -560,6 +560,32 @@ void pmix_server_register_params(void)
                                       "from other users",
                                       PMIX_MCA_BASE_VAR_TYPE_BOOL,
                                       &prte_pmix_server_globals.no_foreign_tools);
+
+    /* the highest rank a tool may give itself in a namespace of its own */
+    prte_pmix_server_globals.tool_rank_limit = 1048576;
+    (void) pmix_mca_base_var_register("prte", "pmix", NULL, "tool_rank_limit",
+                                      "A tool connecting under a namespace of its own may "
+                                      "name itself only with a rank below this value. The "
+                                      "rank indexes the array the tool's job keeps its "
+                                      "processes in (default 1048576)",
+                                      PMIX_MCA_BASE_VAR_TYPE_UNSIGNED_INT,
+                                      &prte_pmix_server_globals.tool_rank_limit);
+
+    /* how long a request for data of a job we have not heard of waits */
+    prte_pmix_server_globals.dmdx_job_wait = 60;
+    (void) pmix_mca_base_var_register("prte", "pmix", NULL, "dmodex_job_wait",
+                                      "Seconds a request for the data of a job this daemon "
+                                      "has not yet heard of waits for the job to arrive "
+                                      "before it is answered as not found (default 60)",
+                                      PMIX_MCA_BASE_VAR_TYPE_UNSIGNED_INT,
+                                      &prte_pmix_server_globals.dmdx_job_wait);
+    prte_pmix_server_globals.dmdx_job_wait_max = 1024;
+    (void) pmix_mca_base_var_register("prte", "pmix", NULL, "dmodex_job_wait_max",
+                                      "How many requests for the data of jobs this daemon "
+                                      "has not yet heard of may wait at once. Beyond this, a "
+                                      "new one is answered as not found at once (default 1024)",
+                                      PMIX_MCA_BASE_VAR_TYPE_UNSIGNED_INT,
+                                      &prte_pmix_server_globals.dmdx_job_wait_max);
 
     /* the users a scheduler may run as, besides root and our own */
     prte_pmix_server_globals.scheduler_uids = NULL;
@@ -897,6 +923,77 @@ static void alloc_timeout_warning_hdlr(size_t evhdlr_registration_id, pmix_statu
 /*
  * Initialize global variables used w/in the server.
  */
+#if defined(PMIX_SOCKET_MODE)
+/* A PMIx server that takes its node's connections on a local socket makes
+ * it, and the directory of its own it puts it in beneath our session
+ * directory, for this user alone - and the session directory is this
+ * user's alone too (mkdtemp). So a DVM told to accept tools of other users
+ * could not be reached by one at all. Widen exactly the path to the socket:
+ * its mode lets anyone connect, which PMIx follows by letting anyone into
+ * its directory, and the session directory lets anyone pass through it -
+ * but not list it, and every directory we make inside it stays this
+ * user's alone (src/util/session_dir.c). What a tool that connects may
+ * then do is judged by the user PMIx authenticated for it.
+ *
+ * A PMIx without the directive listens on loopback TCP, which every local
+ * user can already reach, so there is nothing to widen. */
+static int open_to_foreign_tools(void *ilist)
+{
+    uint32_t mode = S_IRUSR | S_IWUSR | S_IRGRP | S_IWGRP | S_IROTH | S_IWOTH;
+    struct stat buf;
+    pmix_status_t prc;
+    int fd, rc = PRTE_SUCCESS;
+
+    /* through a descriptor, so the directory changed is the one checked */
+    fd = open(prte_process_info.top_session_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    if (0 > fd) {
+        rc = PRTE_ERR_FILE_OPEN_FAILURE;
+    } else {
+        if (0 != fstat(fd, &buf) || geteuid() != buf.st_uid ||
+            0 != fchmod(fd, (buf.st_mode & 07777) | S_IXGRP | S_IXOTH)) {
+            rc = PRTE_ERR_FILE_OPEN_FAILURE;
+        }
+        close(fd);
+    }
+    if (PRTE_SUCCESS != rc) {
+        PRTE_ERROR_LOG(rc);
+        return rc;
+    }
+
+    PMIX_INFO_LIST_ADD(prc, ilist, PMIX_SOCKET_MODE, &mode, PMIX_UINT32);
+    return prte_pmix_convert_status(prc);
+}
+#endif
+
+/* OMPI's job-family hash (opal_pmix_convert_nspace): the controller's
+ * namespace less its trailing "-<pid>" - "prte-<host>" - hashed, and the
+ * pid folded in. Unlike a job family it keeps all 32 bits, as nothing else
+ * shares the word, and it never answers 0 or UINT32_MAX: the latter is
+ * PRRTE's default session, and neither is taken as a real one */
+uint32_t prte_pmix_server_compute_rndz_id(const char *nspace, pid_t pid)
+{
+    const char *end, *c;
+    uint32_t hash = 0;
+
+    end = (NULL == nspace) ? NULL : strrchr(nspace, '-');
+    if (NULL == end) {
+        end = (NULL == nspace) ? NULL : nspace + strlen(nspace);
+    }
+    for (c = nspace; NULL != c && c < end; c++) {
+        hash += (uint32_t) (unsigned char) *c;
+        hash += (hash << 10);
+        hash ^= (hash >> 6);
+    }
+    hash += (hash << 3);
+    hash ^= (hash >> 11);
+    hash += (hash << 15);
+    hash ^= (uint32_t) pid;
+    if (0 == hash || UINT32_MAX == hash) {
+        hash = 1;
+    }
+    return hash;
+}
+
 int pmix_server_init(void)
 {
     int rc;
@@ -920,7 +1017,7 @@ int pmix_server_init(void)
     PMIX_CONSTRUCT(&prte_pmix_server_globals.departed_jobs, pmix_list_t);
     PMIX_CONSTRUCT(&prte_pmix_server_globals.users, pmix_list_t);
     PMIX_CONSTRUCT(&prte_pmix_server_globals.groups, pmix_list_t);
-    PMIX_CONSTRUCT(&prte_pmix_server_globals.connections, pmix_list_t);
+    prte_pmix_server_connection_init();
     PMIX_CONSTRUCT(&prte_pmix_server_globals.local_reqs, pmix_pointer_array_t);
     pmix_pointer_array_init(&prte_pmix_server_globals.local_reqs, 128, INT_MAX, 2);
     PMIX_CONSTRUCT(&prte_pmix_server_globals.remote_reqs, pmix_pointer_array_t);
@@ -946,7 +1043,6 @@ int pmix_server_init(void)
             return rc;
         }
     }
-
     PMIX_INFO_LIST_START(ilist);
 
     /* tell the server our hostname so we agree on it */
@@ -1025,6 +1121,36 @@ int pmix_server_init(void)
         rc = prte_pmix_convert_status(prc);
         return rc;
     }
+    /* A session-level server's rendezvous file is named by an ID of its
+     * host's choosing, PMIX_SESSION_RNDZ_ID: DVMs of different sessions
+     * share a node, and a tool asks for the one it wants. The controller
+     * computes the ID and hands it to its daemons. It is not passed as
+     * PMIX_SESSION_ID, which is the scheduler's ID of the session and what
+     * clients and tools read as such. A server told to be a session server
+     * without an ID cannot be, and says so rather than run as something
+     * else */
+    if (prte_pmix_server_globals.session_server) {
+        if (PRTE_PROC_IS_MASTER && UINT_MAX == prte_pmix_server_globals.session_rndz_id) {
+            prte_pmix_server_globals.session_rndz_id =
+                prte_pmix_server_compute_rndz_id(PRTE_PROC_MY_NAME->nspace, getpid());
+        }
+        if (UINT_MAX == prte_pmix_server_globals.session_rndz_id) {
+            prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-prted.txt", "session-server-no-id",
+                           true, prte_process_info.nodename);
+            PMIX_INFO_LIST_RELEASE(ilist);
+            return PRTE_ERR_SILENT;
+        }
+#ifdef PMIX_SESSION_RNDZ_ID
+        /* a PMIx without it names no session server's file by an ID */
+        uint32_t ui32 = (uint32_t) prte_pmix_server_globals.session_rndz_id;
+        PMIX_INFO_LIST_ADD(prc, ilist, PMIX_SESSION_RNDZ_ID, &ui32, PMIX_UINT32);
+        if (PMIX_SUCCESS != prc) {
+            PMIX_INFO_LIST_RELEASE(ilist);
+            rc = prte_pmix_convert_status(prc);
+            return rc;
+        }
+#endif
+    }
 
     if (PRTE_PROC_IS_MASTER) {
         // mark ourselves as a gateway server
@@ -1078,6 +1204,17 @@ int pmix_server_init(void)
             rc = prte_pmix_convert_status(prc);
             return rc;
         }
+#if defined(PMIX_SOCKET_MODE)
+        /* ...and saying so is not enough to let one in - see
+         * open_to_foreign_tools() */
+        if (flag) {
+            rc = open_to_foreign_tools(ilist);
+            if (PRTE_SUCCESS != rc) {
+                PMIX_INFO_LIST_RELEASE(ilist);
+                return rc;
+            }
+        }
+#endif
 
         /* if requested and persistent, tell the server that we are the system
          * controller - don't do this for the non-persistent mode */
@@ -1115,6 +1252,35 @@ int pmix_server_init(void)
             rc = prte_pmix_convert_status(prc);
             return rc;
         }
+        /* A DVM that takes other users' tools takes them at every daemon,
+         * not just at the master: a tool attaches to the daemon on its own
+         * node - a prun in a job script, the one its environment names -
+         * and the master decides what it may do, from the user PMIx
+         * establishes for its connection here (_toolconn, and the
+         * PRTE_PLM_TOOL_ATTACHED_CMD relay). Without saying so to PMIx, it
+         * refuses every tool not of our user before we are asked. */
+        flag = !prte_pmix_server_globals.no_foreign_tools;
+        PMIX_INFO_LIST_ADD(prc, ilist, PMIX_SERVER_ALLOW_FOREIGN_TOOLS,
+                           (void*)&flag, PMIX_BOOL);
+        if (PMIX_SUCCESS != prc) {
+            PMIX_INFO_LIST_RELEASE(ilist);
+            rc = prte_pmix_convert_status(prc);
+            return rc;
+        }
+#if defined(PMIX_SOCKET_MODE)
+        /* ...and those tools, and - for a daemon running as root - the
+         * processes it starts as other users (prte_pmix_server_job_run_as),
+         * must reach this daemon's socket, by the same path the master
+         * opens. PMIx still lets in only the processes it was told of, as
+         * the user it was told. */
+        if (flag) {
+            rc = open_to_foreign_tools(ilist);
+            if (PRTE_SUCCESS != rc) {
+                PMIX_INFO_LIST_RELEASE(ilist);
+                return rc;
+            }
+        }
+#endif
     }
 
     /* if requested, tell the server library to output our PMIx URI */
@@ -1146,43 +1312,11 @@ int pmix_server_init(void)
                            (void*)&prte_bind_progress_thread_reqd, PMIX_BOOL);
     }
 
-    /* tell if we allow remote tool connections */
-    PMIX_INFO_LIST_ADD(prc, ilist, PMIX_SERVER_REMOTE_CONNECTIONS,
-                       (void*)&prte_pmix_server_globals.remote_connections, PMIX_BOOL);
-    if (PMIX_SUCCESS != prc) {
-        PMIX_INFO_LIST_RELEASE(ilist);
-        rc = prte_pmix_convert_status(prc);
-        return rc;
-    }
-
-    /* A server that accepts remote tool connections listens on a network
-     * interface, and it has to be one the user permitted: the OOB honors
-     * prte_if_include/prte_if_exclude, and a tool listener that ignored them
-     * would still expose a port on an interface the user excluded.  Without
-     * remote connections the listener is on loopback, where no network
-     * selection applies - and passing one there would do harm, since PMIx
-     * then insists the list leave it a loopback interface, and an include
-     * list naming only real interfaces would fail the server's init. */
-    if (prte_pmix_server_globals.remote_connections) {
-        if (NULL != prte_if_include) {
-            PMIX_INFO_LIST_ADD(prc, ilist, PMIX_TCP_IF_INCLUDE, prte_if_include, PMIX_STRING);
-        } else if (NULL != prte_if_exclude) {
-            PMIX_INFO_LIST_ADD(prc, ilist, PMIX_TCP_IF_EXCLUDE, prte_if_exclude, PMIX_STRING);
-        }
-        if (PMIX_SUCCESS != prc) {
-            PMIX_INFO_LIST_RELEASE(ilist);
-            rc = prte_pmix_convert_status(prc);
-            return rc;
-        }
-    }
-
-    PMIX_INFO_LIST_ADD(prc, ilist, PMIX_ALLOW_CLIENT_CLONES,
-                      (void*)&prte_pmix_server_globals.allow_client_clones, PMIX_BOOL);
-    if (PMIX_SUCCESS != prc) {
-        PMIX_INFO_LIST_RELEASE(ilist);
-        rc = prte_pmix_convert_status(prc);
-        return rc;
-    }
+    /* The PMIx server takes connections from its own node only, on
+     * loopback, where no network selection applies - so the OOB's
+     * prte_if_include/prte_if_exclude are not passed to it: PMIx insists a
+     * list leave it a loopback interface, and an include list naming only
+     * real interfaces would fail the server's init. */
 
     /* if we were launched by a debugger, then we need to have
      * notification of our termination sent */
@@ -1231,14 +1365,48 @@ int pmix_server_init(void)
     info = (pmix_info_t*)darray.array;
     ninfo = darray.size;
 
-    /* setup the local server */
-    if (PMIX_SUCCESS != (prc = PMIx_server_init(&pmix_server, info, ninfo))) {
+    /* setup the local server. Tell PMIx how large our module is, so it
+     * takes exactly the members we were compiled with - a library built
+     * from newer headers than ours treats any member past them as NULL
+     * rather than reading beyond the end of our structure. */
+    if (PMIX_SUCCESS != (prc = PMIx_server_init2(&pmix_server, sizeof(pmix_server),
+                                                 info, ninfo))) {
         /* pmix will provide a nice show_help output here */
         PMIX_INFO_FREE(info, ninfo);
         return prte_pmix_convert_status(prc);
     }
     PMIX_INFO_FREE(info, ninfo);
     rc = PRTE_SUCCESS;
+
+    /* A persistent system controller asked PMIx to attach to a scheduler if
+     * one is around (PMIX_CONNECT_TO_SCHEDULER, above). PMIx does so inside
+     * PMIx_server_init and makes the scheduler its primary server, but says
+     * nothing to us - the tool-connected upcall that records a scheduler
+     * attaching to US never runs for a connection we made. Left unrecorded,
+     * the first request bound for the scheduler (prte_pmix_set_scheduler)
+     * tried to attach all over again and was refused PMIX_ERR_EXISTS, and a
+     * session-control directive from the scheduler was not recognized as
+     * the scheduler's. The primary server is the first PMIx lists. */
+    if (PRTE_PROC_IS_MASTER && prte_persistent && prte_pmix_server_globals.system_controller) {
+        pmix_proc_t *servers = NULL;
+        size_t nservers = 0;
+
+        prc = PMIx_tool_get_servers(&servers, &nservers);
+        if (PMIX_SUCCESS == prc && 0 < nservers && NULL != servers) {
+            PMIX_XFER_PROCID(&prte_pmix_server_globals.scheduler, &servers[0]);
+            prte_pmix_server_globals.scheduler_connected = true;
+            prte_pmix_server_globals.scheduler_lookup_done = true;
+            PMIX_XFER_PROCID(&prte_pmix_server_globals.primary_server, &servers[0]);
+            prte_pmix_server_globals.primary_server_set = true;
+            pmix_output_verbose(2, prte_pmix_server_globals.output,
+                                "%s attached to scheduler %s at startup",
+                                PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
+                                PRTE_NAME_PRINT(&servers[0]));
+        }
+        if (NULL != servers) {
+            PMIX_PROC_FREE(servers, nservers);
+        }
+    }
 
     /* find out what version of PMIx is being used - note that
      * it is NOT an error to not be able to retrieve this
@@ -1410,11 +1578,6 @@ void pmix_server_start(void)
          * state and the session table live only here */
         PRTE_RML_RECV(PRTE_NAME_WILDCARD, PRTE_RML_TAG_QUERY,
                       PRTE_RML_PERSISTENT, pmix_server_query_request, NULL);
-        /* setup recv for the membership of connected assemblages, which is
-         * held here because we are the one process that sees every proc in
-         * the DVM terminate */
-        PRTE_RML_RECV(PRTE_NAME_WILDCARD, PRTE_RML_TAG_CONNECTED,
-                      PRTE_RML_PERSISTENT, prte_pmix_server_connection_recv, NULL);
     }
 }
 
@@ -1427,6 +1590,9 @@ void pmix_server_finalize(void)
     pmix_output_verbose(2, prte_pmix_server_globals.output,
                         "%s Finalizing PMIX server",
                         PRTE_NAME_PRINT(PRTE_PROC_MY_NAME));
+
+    /* queries held for a DVM that never started get their answer */
+    prte_pmix_server_drop_early_queries();
 
     /* stop receives */
     PRTE_RML_CANCEL(PRTE_NAME_WILDCARD, PRTE_RML_TAG_DIRECT_MODEX);
@@ -1444,7 +1610,6 @@ void pmix_server_finalize(void)
         PRTE_RML_CANCEL(PRTE_NAME_WILDCARD, PRTE_RML_TAG_LOGGING);
         PRTE_RML_CANCEL(PRTE_NAME_WILDCARD, PRTE_RML_TAG_SCHED);
         PRTE_RML_CANCEL(PRTE_NAME_WILDCARD, PRTE_RML_TAG_QUERY);
-        PRTE_RML_CANCEL(PRTE_NAME_WILDCARD, PRTE_RML_TAG_CONNECTED);
     }
 
     /* finalize our local data server */
@@ -1505,7 +1670,7 @@ void pmix_server_finalize(void)
     PMIX_LIST_DESTRUCT(&prte_pmix_server_globals.psets);
     PMIX_LIST_DESTRUCT(&prte_pmix_server_globals.departed_jobs);
     PMIX_LIST_DESTRUCT(&prte_pmix_server_globals.groups);
-    PMIX_LIST_DESTRUCT(&prte_pmix_server_globals.connections);
+    prte_pmix_server_connection_finalize();
 
     /* shutdown the local server */
     prte_pmix_server_globals.initialized = false;
@@ -1979,6 +2144,11 @@ static void pmix_server_dmdx_recv(int status, pmix_proc_t *sender,
         PMIX_ERROR_LOG(prc);
         return;
     }
+    if (!prte_pmix_count_fits(buffer, ninfo)) {
+        prc = PMIX_ERR_BAD_PARAM;
+        PMIX_ERROR_LOG(prc);
+        return;
+    }
     if (0 < ninfo) {
         PMIX_INFO_CREATE(info, ninfo);
         cnt = ninfo;
@@ -2347,6 +2517,11 @@ static void pmix_server_dmdx_resp(int status, pmix_proc_t *sender,
             pret = prc;
             psz = 0;
         }
+        if (PMIX_SUCCESS == pret && !prte_pmix_count_fits(buffer, psz)) {
+            PMIX_ERROR_LOG(PMIX_ERR_BAD_PARAM);
+            pret = PMIX_ERR_BAD_PARAM;
+            psz = 0;
+        }
         if (PMIX_SUCCESS == pret && 0 < psz) {
             d->data = (char *) malloc(psz);
             if (NULL == d->data) {
@@ -2376,7 +2551,7 @@ static void pmix_server_dmdx_resp(int status, pmix_proc_t *sender,
      * it.  mdxcbfunc is the discriminator: PRTE_DMX_REQ is the only thing
      * that builds a direct-modex request and it always sets one, and no
      * other operation sets it at all. */
-    if (NULL != req && NULL == req->mdxcbfunc) {
+    if (NULL != req && (NULL == req->mdxcbfunc || req->awaiting_job)) {
         pmix_output_verbose(2, prte_pmix_server_globals.output,
                             "%s dmdx response for index %d found a %s request - dropping it",
                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), index,
@@ -2420,6 +2595,11 @@ static void pmix_server_dmdx_resp(int status, pmix_proc_t *sender,
          * the life of the DVM.  For allocate and session control that
          * release is also one of three on an object built to take two. */
         if (NULL == req->mdxcbfunc || PMIX_NSPACE_INVALID(req->tproc.nspace)) {
+            continue;
+        }
+        /* nor one waiting for its job to appear: it never sent a request,
+         * and it answers itself from its own timer */
+        if (req->awaiting_job) {
             continue;
         }
         if (PMIX_CHECK_PROCID(&req->tproc, &pproc)) {
@@ -2552,6 +2732,11 @@ static void pmix_server_log(int status, pmix_proc_t *sender,
         PMIX_ERROR_LOG(rc);
         goto respond;
     }
+    if (!prte_pmix_count_fits(buffer, req->ninfo)) {
+        rc = PMIX_ERR_BAD_PARAM;
+        PMIX_ERROR_LOG(rc);
+        goto respond;
+    }
     if (0 < req->ninfo) {
         req->copy = true;
         PMIX_INFO_CREATE(req->info, req->ninfo);
@@ -2567,6 +2752,11 @@ static void pmix_server_log(int status, pmix_proc_t *sender,
     cnt = 1;
     rc = PMIx_Data_unpack(NULL, buffer, &ndirs, &cnt, PMIX_SIZE);
     if (PMIX_SUCCESS != rc) {
+        PMIX_ERROR_LOG(rc);
+        goto respond;
+    }
+    if (!prte_pmix_count_fits(buffer, ndirs)) {
+        rc = PMIX_ERR_BAD_PARAM;
         PMIX_ERROR_LOG(rc);
         goto respond;
     }
@@ -2750,6 +2940,18 @@ static void _relayed_session_ctrl(int sd, short args, void *cbdata)
     prte_pmix_server_session_ctrl_local(req);
 }
 
+/* Pass a relayed resource-block definition on to the scheduler from the
+ * progress thread: doing so may attach to the scheduler, which is no work for
+ * an RML receive callback, so it is posted like the branches above */
+static void _relayed_resblk(int sd, short args, void *cbdata)
+{
+    prte_pmix_server_req_t *req = (prte_pmix_server_req_t *) cbdata;
+    PRTE_HIDE_UNUSED_PARAMS(sd, args);
+
+    PMIX_ACQUIRE_OBJECT(req);
+    prte_pmix_server_resource_block_forward(req);
+}
+
 static void send_alloc_resp(pmix_status_t status,
                             pmix_info_t info[], size_t ninfo,
                             void *cbdata,
@@ -2837,6 +3039,10 @@ static void pmix_server_sched(int status, pmix_proc_t *sender,
     prte_pmix_server_req_t *req = NULL;
     size_t ctxid;
     int refid;
+    pmix_resource_block_directive_t rbdir = 0;
+    char *block = NULL;
+    pmix_resource_unit_t *units = NULL;
+    size_t nunits = 0;
     PRTE_HIDE_UNUSED_PARAMS(status, tg, cbdata);
 
     /* unpack the command */
@@ -2881,6 +3087,38 @@ static void pmix_server_sched(int status, pmix_proc_t *sender,
             PMIX_ERROR_LOG(rc);
             goto reply;
         }
+    } else if (PRTE_PMIX_RESBLK == cmd) {
+        /* a resource-block definition: the directive, the block's name and
+         * its units - see the matching pack in prte_server_send_request() */
+        cnt = 1;
+        rc = PMIx_Data_unpack(NULL, buffer, &rbdir, &cnt, PMIX_RESBLOCK_DIRECTIVE);
+        if (PMIX_SUCCESS == rc) {
+            cnt = 1;
+            rc = PMIx_Data_unpack(NULL, buffer, &block, &cnt, PMIX_STRING);
+        }
+        if (PMIX_SUCCESS == rc && NULL == block) {
+            rc = PMIX_ERR_BAD_PARAM;
+        }
+        if (PMIX_SUCCESS == rc) {
+            cnt = 1;
+            rc = PMIx_Data_unpack(NULL, buffer, &nunits, &cnt, PMIX_SIZE);
+        }
+        if (PMIX_SUCCESS == rc && !prte_pmix_count_fits(buffer, nunits)) {
+            rc = PMIX_ERR_BAD_PARAM;
+        }
+        if (PMIX_SUCCESS == rc && 0 < nunits) {
+            units = PMIx_Resource_unit_create(nunits);
+            if (NULL == units) {
+                rc = PMIX_ERR_NOMEM;
+            } else {
+                cnt = (int32_t) nunits;
+                rc = PMIx_Data_unpack(NULL, buffer, units, &cnt, PMIX_RESOURCE_UNIT);
+            }
+        }
+        if (PMIX_SUCCESS != rc) {
+            PMIX_ERROR_LOG(rc);
+            goto reply;
+        }
     }
     /* a group context-id request carries no field of its own - see the
      * matching pack in prte_server_send_request() */
@@ -2889,6 +3127,11 @@ static void pmix_server_sched(int status, pmix_proc_t *sender,
     cnt = 1;
     rc = PMIx_Data_unpack(NULL, buffer, &ninfo, &cnt, PMIX_SIZE);
     if (PMIX_SUCCESS != rc) {
+        PMIX_ERROR_LOG(rc);
+        goto reply;
+    }
+    if (!prte_pmix_count_fits(buffer, ninfo)) {
+        rc = PMIX_ERR_BAD_PARAM;
         PMIX_ERROR_LOG(rc);
         goto reply;
     }
@@ -2950,6 +3193,34 @@ static void pmix_server_sched(int status, pmix_proc_t *sender,
         return;
     }
 
+    if (PRTE_PMIX_RESBLK == cmd) {
+        req = PMIX_NEW(prte_pmix_server_req_t);
+        pmix_asprintf(&req->operation, "RESOURCE BLOCK: %s %s",
+                      PMIx_Resource_block_directive_string(rbdir), block);
+        req->rbdir = rbdir;
+        req->block = block;
+        block = NULL;
+        req->units = units;
+        req->nunits = nunits;
+        units = NULL;
+        req->remote_index = refid;
+        req->copy = true;
+        req->info = info;
+        req->ninfo = ninfo;
+        PMIX_PROC_LOAD(&req->proxy, sender->nspace, sender->rank);
+        PMIX_PROC_LOAD(&req->tproc, source.nspace, source.rank);
+        /* answered through send_alloc_resp, which takes the reference the
+         * request was created with - so, as on the session-control branch
+         * below, no extra retain */
+        req->local_index = pmix_pointer_array_add(&prte_pmix_server_globals.local_reqs, req);
+        req->infocbfunc = send_alloc_resp;
+        req->cbdata = req;
+        prte_event_set(prte_event_base, &req->ev, -1, PRTE_EV_WRITE, _relayed_resblk, req);
+        PMIX_POST_OBJECT(req);
+        prte_event_active(&req->ev, PRTE_EV_WRITE, 1);
+        return;
+    }
+
     if (PRTE_PMIX_ALLOC_REQ == cmd) {
         req = PMIX_NEW(prte_pmix_server_req_t);
         pmix_asprintf(&req->operation, "ALLOCATE: %s",
@@ -2959,6 +3230,8 @@ static void pmix_server_sched(int status, pmix_proc_t *sender,
         req->copy = true;
         req->info = info;
         req->ninfo = ninfo;
+        /* a client's PMIx_Allocation_request, relayed by its daemon */
+        req->answer_when_queued = true;
         PMIX_PROC_LOAD(&req->proxy, sender->nspace, sender->rank);
         PMIX_PROC_LOAD(&req->tproc, source.nspace, source.rank);
         /* add this request to our local request tracker array. The
@@ -3049,6 +3322,10 @@ reply:
         send_sched_error(sender, refid, rc);
         if (0 < ninfo) {
             PMIX_INFO_FREE(info, ninfo);
+        }
+        free(block);
+        if (NULL != units) {
+            PMIx_Resource_unit_free(units, nunits);
         }
     } else {
         /* send an error response */
@@ -3152,6 +3429,8 @@ static void rqcon(prte_pmix_server_req_t *p)
 {
     p->event_active = false;
     p->cycle_active = false;
+    p->awaiting_job = false;
+    p->job_waits = 0;
     p->inprogress = false;
     p->timed_out = false;
     p->operation = NULL;
@@ -3164,15 +3443,24 @@ static void rqcon(prte_pmix_server_req_t *p)
     p->scheduler = false;
     p->copy = false;
     p->dvm_held = false;
+    p->answer_when_queued = false;
+    p->spawn_alloc = false;
+    memset(&p->submitted, 0, sizeof(p->submitted));
     p->moncopy = false;
     p->dircopy = false;
+    p->alloc_gid_named = false;
     p->local_index = -1;
     p->remote_index = -1;
-    p->uid = 0;
-    p->gid = 0;
+    /* nobody, until the PMIx server says who - not root */
+    p->uid = PRTE_INVALID_UID;
+    p->gid = PRTE_INVALID_GID;
     p->pid = 0;
     p->allocdir = 0;
     p->sessionID = UINT32_MAX;
+    p->rbdir = 0;
+    p->block = NULL;
+    p->units = NULL;
+    p->nunits = 0;
     p->info = NULL;
     p->ninfo = 0;
     p->monitor = NULL;
@@ -3226,6 +3514,12 @@ static void rqdes(prte_pmix_server_req_t *p)
     }
     if (NULL != p->info && p->copy) {
         PMIX_INFO_FREE(p->info, p->ninfo);
+    }
+    if (NULL != p->block) {
+        free(p->block);
+    }
+    if (NULL != p->units) {
+        PMIx_Resource_unit_free(p->units, p->nunits);
     }
     if (NULL != p->monitor && p->moncopy) {
         PMIX_INFO_FREE(p->monitor, 1);

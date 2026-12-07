@@ -45,7 +45,15 @@ Files:
    same set and must not re-insert it.
 3. Reads `SLURM_NODELIST` (checked against `max_envar_length` by
    `check_taint`) and the per-node task counts:
-   - default: `SLURM_TASKS_PER_NODE`, scaled by `SLURM_CPUS_PER_TASK`;
+   - default: `SLURM_TASKS_PER_NODE`, one slot per task. `SLURM_CPUS_PER_TASK`
+     is read and checked — a value that is not a positive number refuses the
+     allocation — but nothing uses it: the slot count is not scaled by it and
+     it does not become the job's cpus per process, so `-c 2` gives each
+     rank one cpu unless the user asks for `--map-by slot:pe=2`. Applying it
+     as the default `pe` is not a one-liner: SLURM counts a "CPU" as a
+     hwthread on most SMT configurations, PRRTE's `pe` counts cores unless
+     the job uses hwthreads as cpus, so `pe=N` taken literally asks for twice
+     the cores the job was given;
    - with `use_entire_allocation`: `SLURM_JOB_CPUS_PER_NODE` (a debug
      edge case where the tool got 1 task/node but should use it all).
 4. `prte_ras_slurm_discover` expands the compressed nodelist regex
@@ -95,7 +103,38 @@ deviation* and the framework guide.
   with `scontrol update job`, removing nodes by count or by name while
   protecting the node the HNP is running on.
 - **`PMIX_ALLOC_REQ_CANCEL`** → `serve_cancel_req`: cancels a pending
-  extend by request id, and answers it (see below).
+  extend, and answers it (see below). A pending request is named two ways.
+  By its `PMIX_ALLOC_ID` - the Slurm job id it was queued as, which the
+  requester is answered with at once and `PMIX_QUERY_ALLOC_IDS` lists - from
+  any process (`serve_cancel_by_alloc_id()`); that takes precedence when a
+  cancel carries both. And by the namespace that made it together with its
+  `PMIX_ALLOC_REQ_ID` - a req_id need not be unique, so it names a request
+  only to the job that made it, and two jobs may each have one pending
+  under the same req_id. Either way the record's user decides who may: it
+  records the user the PMIx server named for the extend that made it, and
+  only that user, root and the DVM's own user may cancel it
+  (`prte_ras_slurm_pending_req_permitted()`). A cancel naming an extend
+  Slurm has already granted, by id or by the requesting job's req_id, has
+  nothing to cancel. `answer_granted()` answers `PMIX_ERR_EXISTS` with the
+  `PMIX_ALLOC_ID` if the requester may release it
+  (`prte_pmix_server_session_permitted()`, the release rule), else not
+  found, so it reveals nothing the requester could not already list or
+  release. A req_id used for more than one granted extend is refused as
+  ambiguous (`ras-base:req-id-ambiguous`). The extend path's own cleanup
+  calls `prte_ras_slurm_cancel_pending_req()` directly.
+
+### Whom an extend is for: the DVM's own user, for now
+
+Every extend arrives carrying `PMIX_ALLOC_UID`/`GID`, the user and group
+the allocation is for (see "Whom an allocation is for" in the framework
+guide). `salloc` runs as the DVM's own user, so the job Slurm creates is
+that user's whoever asked, and this module says exactly that: its answer
+returns the DVM's uid and gid as `PMIX_ALLOC_UID`/`GID`, and every session
+`prte_ras_slurm_assign_new_session()` makes records them as its owner.
+Asking Slurm for the user and group the request names, and checking the
+job record says so, is not done; what it would take is written up on
+`prte_ras_slurm_serve_extend_req()`, for whoever maintains this component
+to decide.
 
 ### `PMIX_ALLOC_NEW` is a synonym for `PMIX_ALLOC_EXTEND`
 
@@ -213,6 +252,39 @@ No daemon runs on the new nodes until the grow campaign drains, so phase one
 reports `PMIX_OPERATION_IN_PROGRESS` with the allocation id and
 `PMIX_DVM_IS_READY` is the answer — the shape a release already has.
 
+**For a PMIx client, phase one comes as soon as Slurm has queued the job.**
+The allocation id is the Slurm job id, and `salloc` names the job the moment
+slurmctld has it, pending or not, so `answer_when_queued()` answers the
+request then, with the same four keys the grant would carry. The grant, or
+its failure - a cancel, a timeout, a node that could not be inserted - then
+arrives as the phase-two event, `PMIX_ERR_DVM_MOD` carrying the cause; the
+grow campaign sends `PMIX_DVM_IS_READY` as it always did. That is what lets
+a requester, or a process it passes the id to, cancel a request Slurm has
+queued, and it means a client's wait for phase two includes the time the job
+spends queued. So the session records the grant (`session->granted`), and
+the grow's `PMIX_DVM_IS_READY` and the allocation properties carry it as
+`PMIX_ALLOC_GRANT_TIME`. It is when `salloc_wait_cb` reaped salloc, which
+exits as the job leaves `PENDING`; `extend_wait_complete` copies it to the
+session, which only exists after several more Slurm queries. Beside it goes
+`PMIX_ALLOC_SUBMIT_TIME` (`session->submitted`), when the master received
+the request (`req->submitted`, stamped by `prte_ras_base_modify()`). Both are
+on the master's clock, so a requester on another host uses their
+difference. The stamp is taken before `salloc` runs, not when Slurm accepts
+the job, so Slurm's submission latency counts as time waited.
+
+- **Only for a request a PMIx client made** (`req->answer_when_queued`, set
+  by `pmix_server_alloc_fn()` and by the master's relay of one). The
+  allocation a spawn carries (`PMIX_SPAWN_ALLOC`) reads
+  `PMIX_OPERATION_IN_PROGRESS` as the grant and would launch onto nodes it
+  does not have yet, so it is answered at the grant, as before.
+- **Only with `PRTE_HAVE_DVM_MOD_EVENTS`.** Without the events phase one is
+  the only answer, and it stays at the grant.
+- **Once answered, the request is not answered again** (`trk->answered`).
+  `req->info` is then the array PMIx was handed, which it may still be
+  reading, so the completion leaves it alone; and the answer's release
+  callback has given back the request's `local_reqs` slot, so the completion
+  does not clear it either. The tracker's own reference keeps the request
+  alive until the completion is done.
 - **The campaign finds its requester through the nodes.** `extend_wait_complete`
   records `session->requestor` on the per-jobid tracking session, and
   `setup_virtual_machine` resolves it from the node's `PRTE_NODE_ALLOC_ID`
@@ -225,6 +297,35 @@ reports `PMIX_OPERATION_IN_PROGRESS` with the allocation id and
   it before any module sees it (`ras_base_allocate.c`).
 - **Both phase-one statuses are `#if PRTE_HAVE_DVM_MOD_EVENTS`.**
   `prte_plm_base_dvm_mod_notify` compiles away without the event codes.
+
+### A queued extend is a session of its own
+
+From the moment `salloc` names the job until it is granted or ends, the
+request is a `prte_session_t` flagged `PRTE_SESSION_FLAG_PENDING`
+(`prte_ras_slurm_register_pending_session()`): the Slurm job id as its
+`session_id` and `PMIX_ALLOC_ID`, the req_id where the user gave one, the
+requester as `requestor` and `requested_by`, the DVM's user as owner, and no
+nodes. `PMIX_QUERY_ALLOC_IDS` lists it and `PMIX_QUERY_ALLOC_PROPERTIES`
+reports it, with `PMIX_ALLOC_STATUS` = `PMIX_OPERATION_IN_PROGRESS` and
+`PMIX_ALLOC_RELEASABLE` false. Every other lookup skips it - see
+`src/runtime/AGENTS.md`.
+
+- **It lives exactly as long as the pending record.**
+  `prte_ras_slurm_pending_req_free()` is the one way out of a record - cancel,
+  remove, a failed submit, finalize - and it calls
+  `prte_ras_slurm_drop_pending_session()`, which releases the session only if
+  it is still pending. The registry holds the only reference.
+- **The grant takes it over.** `prte_ras_slurm_assign_new_session()` finds the
+  pending session, attaches the nodes and clears the flag, instead of
+  registering a second session under the same id (which
+  `prte_set_session_object()` would refuse). A failure there leaves it
+  pending, for the extend's cleanup to drop with the record. The record's
+  removal after a grant then finds nothing pending and leaves the session
+  alone.
+- **At finalize the table is gone first.** `prte_finalize` releases the
+  session table before it closes `ras`, so the drop that the finalize's
+  cancels make finds nothing - which is why it looks the session up rather
+  than holding a reference of its own.
 
 ### The salloc child outlives the call that forked it
 
@@ -449,10 +550,11 @@ adding a case. Two things that trip people up:
   `PMIX_ALLOC_RELEASE` with one of `NODE_LIST`/`NUM_NODES`/`ALLOC_ID`, and
   `PMIX_ALLOC_REQ_CANCEL`.
 - **An extend answers in two phases, like a release.** Phase one reports
-  `PMIX_OPERATION_IN_PROGRESS` with the allocation id once Slurm grants;
-  `PMIX_DVM_IS_READY` (or `PMIX_ERR_DVM_MOD`) follows when the grow campaign
-  drains and the daemons are wired up. A case asserting on the phase-one
-  status has to expect that, not `PMIX_SUCCESS`.
+  `PMIX_OPERATION_IN_PROGRESS` with the allocation id once Slurm has
+  *queued* the job; `PMIX_DVM_IS_READY` (or `PMIX_ERR_DVM_MOD`) follows when
+  the grow campaign drains and the daemons are wired up, or when the request
+  fails. A case asserting on the phase-one status has to expect that, not
+  `PMIX_SUCCESS` - and must not read the `ALLOC_ID` in phase one as a grant.
 
 Some slot counts are asserted from `ras_base_verbose` output rather than
 from the node pool: the verbose line is what *this component* computed,

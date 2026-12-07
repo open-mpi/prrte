@@ -21,6 +21,20 @@
 #
 # This is the US/English general help file for PRTE's prun.
 #
+[agent-unencrypted]
+The remote-launch agent cannot be used to start PRRTE daemons:
+
+  node:   %s
+  agent:  %s
+
+Each daemon is given the DVM's key on its standard input, which the
+agent carries to the remote node. This agent sends what it forwards
+unencrypted, so the key would cross the network as plain text.
+PRRTE therefore does not launch through rsh or remsh.
+
+Use ssh as the agent (the default; select another with the
+"plm_ssh_agent" MCA parameter), or launch through a resource manager.
+#
 [agent-not-found]
 The value of the MCA parameter "plm_ssh_agent" was set to a path
 that could not be found:
@@ -39,12 +53,13 @@ This value has automatically be reset to 1; processing will continue.
 #
 [deadlock-params]
 The ssh launcher has been given a number of %d concurrent daemons to
-launch and is in a debug-daemons option. However, the total number of
-daemons to launch (%d) is greater than this value. This is a scenario that
-will cause the system to deadlock.
+launch, and has been told to keep each daemon's session open
+(--debug-daemons, --debug-daemons-file or --leave-session-attached).
+However, the total number of daemons to launch (%d) is greater than this
+value. This is a scenario that will cause the system to deadlock.
 
-To avoid deadlock, either increase the number of concurrent daemons, or
-remove the debug-daemons flag.
+To avoid deadlock, either increase the number of concurrent daemons
+(plm_ssh_num_concurrent), or remove that option.
 #
 [cmd-line-too-long]
 The cmd line to launch remote daemons is too long:

@@ -19,7 +19,7 @@ source files compiled straight into `libprrte`.
 | `hwloc-internal.h` | The whole public surface. Binding-policy word and its macros, the two cached-data classes, the globals, and every prototype. |
 | `hwloc.c` | MCA parameter registration, open/close, the `--bind-to` parser, the default-binding chooser, and the print-buffer ring. |
 | `hwloc_base_util.c` | Everything that takes a topology as an argument: topology acquisition, the NUMA summary, object counting/lookup, cpu-set and slot-list parsing, and the binding/topology renderers. |
-| `help-prte-hwloc-base.txt` | `show_help` content for this directory. Remember the [GOLDEN RULE](../../AGENTS.md) about regenerating `prte_show_help_content.*` after touching it. |
+| `help-prte-hwloc-base.txt` | `show_help` content for this directory. Compiled into the binary; a plain `make` in a git clone regenerates it (see the [top-level guide](../../AGENTS.md)). |
 
 Everything here is a **pure function of a topology plus a string**. There is
 no state beyond the globals listed below and the data cached on a topology's
@@ -31,7 +31,7 @@ is the property to preserve.
 | Caller | What it wants |
 |--------|---------------|
 | `ess/hnp`, `plm/base` | `prte_hwloc_base_get_topology()`, `_filter_cpus()`, `_setup_summary()` — acquiring the local topology and receiving remote ones |
-| `rmaps/*` | `_get_nbobjs_by_type()`, `_get_obj_by_type()`, `_generate_cpuset()`, `_cpu_list_parse()`, `_reset_counters()`, `_has_cores()`/`_core_cpus()`, `prte_hwloc_obj_data_t` |
+| `rmaps/*` | `_get_nbobjs_by_type()`, `_get_obj_by_type()`, `_generate_cpuset()`, `_cpu_list_parse()`, `_reset_counters()`, `_has_cores()`/`_core_cpus()`, `_host_bridge()` (the PCI root complex a device is under, for grouping `ndev` devices), `prte_hwloc_obj_data_t` |
 | `ras/simulator` | `_get_npus()`, `_filter_cpus()` — the only caller of `_get_npus()`, which fabricates a node's slot count from a synthetic topology |
 | `odls/base` | `prte_hwloc_base_map` / `_mbfa` (the memory-policy globals) and `_cset2str()` |
 | `runtime/data_type_support`, `ras/base` | `_cset2str()`, `_cpuset2ranges()`, `prte_hwloc_get_binding_info()`, `prte_hwloc_print()` — every `--display` variant |
@@ -422,7 +422,7 @@ wraps it and is what produces `prte_node_t.available`.
   tokenizes to the single id `1`. The grammar cannot express a negative id.
 - **`prte_hwloc_base_filter_cpus()` never returns NULL.** Its result goes
   straight into `prte_node_t.available`, which the mapper copies and
-  intersects without checking; a NULL there took the HNP down inside hwloc.
+  intersects without checking; hwloc dereferenced a NULL there and faulted.
   An unresolvable cpu-set yields an **empty** set, so the node offers
   nothing and the mapper reports it through its normal path — the user has
   already been told which entry failed.
@@ -584,6 +584,16 @@ as a mapping failure — the harness passes `--rtos donotlaunch`, and
 **Not covered anywhere:** `prte_hwloc_base_get_topology()`'s *sensing* path
 (it reads the real machine), and `prte_hwloc_print()` against a machine wide
 enough to fill its cpuset buffer — a few thousand PUs.
+
+The sensing path does one thing the file path deliberately does not: it
+calls PMIx's `pmix_hwloc_add_driver_identities()`, which records each NVIDIA
+GPU's identity from the driver's `/proc/driver/nvidia/gpus/<busid>/information`
+where hwloc had no NVML to record it. That is what lets `--map-by
+device=gpu` name GPUs on a distribution's hwloc, and it has to happen here -
+on the topology this node sensed, before the daemon sends it to the HNP - and
+never on a topology file, which may describe another machine. The function
+itself is tested in PMIx (`test/unit/hwloc_devices.c`) and its effect on the
+mapper in `test/unit/rmaps/test_devices.c`, both through a fake procfs root.
 
 ---
 

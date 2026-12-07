@@ -11,9 +11,14 @@ referenced throughout.
 
 `ssh` is the **default, always-available fallback launcher**, priority
 **10** (MCA `plm_ssh_priority`, the lowest of all `plm` components). It
-starts `prted` daemons by forking a remote-shell agent — `ssh` or `rsh`
-by default, or `qrsh`/`llspawn`/`pbs_tmrsh` when it detects the
-corresponding batch environment. It is the reference implementation: the
+starts `prted` daemons by forking a remote-shell agent — `ssh` by
+default, or `qrsh`/`llspawn` when it detects the corresponding batch
+environment. It does **not** use `pbs_tmrsh`: that is not a remote shell -
+the mom runs its arguments with no shell, the job's environment and no
+stdin - so a daemon started through it never gets its DVM key. Inside a PBS
+job [`plm/tm`](../tm/AGENTS.md) launches; with `--prtemca plm ssh` this
+component launches with plain `ssh`, and PBS then does not account for the
+remote daemons. It is the reference implementation: the
 only component that does a **tree-based fan-out** (`remote_spawn`), and
 the one to read to understand the whole framework. It targets any
 environment without a native launcher (bare clusters, workstations), and
@@ -46,11 +51,8 @@ The query decides *which agent* to use and offers the module at priority
      `using_qrsh`.
    - **LoadLeveler** (`LOADL_STEP_ID`, unless `disable_llspawn`) → agent
      `llspawn`, sets `using_llspawn`.
-   - **PBS** (`PBS_ENVIRONMENT` + `PBS_JOBID`, unless `disable_tmrsh`) →
-     agent `pbs_tmrsh` (absolute path `PRTE_PBSTRMSH_PATH`), sets
-     `using_tmrsh`.
 3. Fall back to looking up the `plm_ssh_agent` list (default
-   `"ssh : rsh"` — a colon-delimited preference list) in PATH via
+   `"ssh"`; it may be a colon-delimited preference list) in PATH via
    `ssh_launch_agent_lookup` → `prte_plm_ssh_search`. Each agent is
    located as a shell would locate it: a bare name (`ssh`) on the PATH,
    an absolute path as given, and a relative path (`./myssh`,
@@ -95,8 +97,8 @@ on `PRTE_JOB_STATE_LAUNCH_DAEMONS`:
    enqueue nodes whose daemon is one of *my* routing children
    (`prte_rml_base.children`); otherwise enqueue all. Skip nodes that
    already have a daemon (`PRTE_NODE_FLAG_DAEMON_LAUNCHED`). For each
-   node: substitute the node name (with optional `user@host` and `-p
-   <port>` from node attributes) and the real vpid into the template
+   node: substitute the node name (and `-p <port>` from node attributes)
+   and the real vpid into the template
    argv, wrap it in a `prte_plm_ssh_caddy_t`, and append to
    `launch_list`.
 6. Set the job to `DAEMONS_LAUNCHED`, force `no_tree_spawn = true` (so
@@ -141,8 +143,7 @@ This is the intricate part. It assembles the argv passed to the agent:
 Drains `launch_list` up to `num_concurrent` (default **128**) at a time.
 For each caddy it registers a `prte_wait_cb` (SIGCHLD → `ssh_wait_daemon`)
 on the daemon proc, then `fork()`s. The child calls **`ssh_child`**:
-make stdin the read end of a pipe (or `/dev/null` with
-`prte_oob_authenticate` off), close inherited fds, reset signal
+make stdin the read end of a pipe, close inherited fds, reset signal
 handlers to default and unblock signals, then `execve` the agent. The
 parent writes the **DVM key** down that pipe and closes it: ssh carries
 it, over its encrypted channel, to the remote prted's stdin, which the
@@ -151,7 +152,19 @@ prted reads before it daemonizes (`setup_launch` adds
 the remote daemon that stays private to the DVM's user - the remote
 command is the ssh process's argv here and the shell's there, both
 visible to `ps` - so do not move the key onto the command line, and an
-agent that cannot forward stdin cannot launch an authenticated DVM. See
+agent that cannot forward stdin cannot launch a DVM.
+Nor can one whose channel is unencrypted: the key would cross the network
+as plain text. `launch_agent_setup` marks `rsh` and `remsh`
+(`agent_unencrypted`), and `setup_launch` always refuses them with
+`agent-unencrypted` - there, and not when the agent is chosen, so a DVM
+that never launches a remote daemon is unaffected. Authentication cannot be
+turned off, so there is no configuration in which PRRTE launches through
+rsh, and `rsh` is not in the default agent list. Under Grid Engine the
+agent is `qrsh -inherit`, which is never given `-nostdin`: with it, no
+daemon would receive its key.
+How private qrsh's channel is depends on the site's Grid Engine
+configuration (`qrsh_command`/`rsh_command`, or the builtin transport), which
+PRRTE cannot see. See
 `src/util/prte_dvm_key.h`. Both
 sides `setpgid` the child into its own process group so a `Ctrl-C` to
 the HNP doesn't `SIGINT` the ssh processes (which would litter the
@@ -226,14 +239,14 @@ their MCA vars (`plm_ssh_*`):
 | `num_concurrent` (128) | Max simultaneous ssh forks. |
 | `priority` (10) | Selection priority. |
 | `no_tree_spawn` (false) | Disable the fan-out; flat launch from HNP. |
-| `agent` (`"ssh : rsh"`) | Preference-ordered agent list. |
+| `agent` (`"ssh"`) | Preference-ordered agent list. |
 | `agent_argv` / `agent_path` | Resolved agent + its args. |
 | `ssh_args` | Extra args appended to the agent. |
 | `assume_same_shell` (true) | Skip the remote `echo $SHELL` probe. |
 | `pass_libpath` | Prepend a path to the remote `LD_LIBRARY_PATH`. |
 | `chdir` | `cd` on the remote node before exec'ing prted. |
-| `force_ssh`, `disable_qrsh`/`disable_llspawn`/`disable_tmrsh`, `daemonize_qrsh`/`daemonize_llspawn` | RM-detection and daemonize toggles. |
-| `using_qrsh`/`using_llspawn`/`using_tmrsh` | Set by `query` when the batch env is detected. |
+| `force_ssh`, `disable_qrsh`/`disable_llspawn`, `daemonize_qrsh`/`daemonize_llspawn` | RM-detection and daemonize toggles. (`disable_tmrsh` went with the `pbs_tmrsh` support it disabled; `--prtemca plm ssh` is how to keep `plm/tm` out of a PBS job.) |
+| `using_qrsh`/`using_llspawn` | Set by `query` when the batch env is detected. |
 
 `prte_plm_ssh_caddy_t` — the per-daemon launch item on `launch_list`:
 carries `argc`/`argv` (the fully-substituted command) and the `daemon`
@@ -257,7 +270,10 @@ process exits — see the ownership note below.
   must keep that check.
 - **Tree-spawn only launches routing children.** The `children` loop in
   `launch_daemons` and `remote_spawn` depends on the RML routing tree
-  being current — `setup_vm` recomputes it, so don't reorder that.
+  being current — `setup_vm` recomputes it for the primary launch, so don't
+  reorder that. It deliberately does *not* recompute it for a grow (see
+  `plm/base/AGENTS.md`, "When the HNP's routing tree moves"), which is safe
+  only because of the next rule.
 - **Force `no_tree_spawn = true` after the primary launch.** Secondary/
   dynamic launches must be flat; the two force-assignments in
   `launch_daemons` and `remote_spawn` are load-bearing.

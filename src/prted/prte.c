@@ -148,6 +148,18 @@ static void epipe_signal_callback(int fd, short args, void *cbdata);
 static int prep_singleton(const char *name);
 static bool keepalive = false;
 
+/* The options that are shorthand for MCA parameters (see
+ * pmix_cmd_line_apply_shortcuts). --scheduler names the scheduler to
+ * attach to in the forms dsched's --controller names a controller */
+static const pmix_cli_shortcut_t prte_shortcuts[] = {
+    {PRTE_CLI_SYSTEM_SERVER, NULL, PRTE_CLI_PRTEMCA, "PRTE_MCA_", "pmix_system_server", "1"},
+    {PRTE_CLI_SCHEDULER, "pid:", PRTE_CLI_PRTEMCA, "PRTE_MCA_", "ras_pmix_server_pid", NULL},
+    {PRTE_CLI_SCHEDULER, "uri:", PRTE_CLI_PRTEMCA, "PRTE_MCA_", "ras_pmix_uri", NULL},
+    {PRTE_CLI_SCHEDULER, "ns:", PRTE_CLI_PRTEMCA, "PRTE_MCA_", "ras_pmix_nspace", NULL},
+    {PRTE_CLI_SCHEDULER, "system", PRTE_CLI_PRTEMCA, "PRTE_MCA_", "ras_pmix_system_scheduler", "1"},
+    {NULL, NULL, NULL, NULL, NULL, NULL}
+};
+
 /* NOTE: these callbacks execute on the PMIx progress thread. They
  * therefore capture their arguments and shift the wakeup onto our
  * event base - the waiters below drive prte_event_base while
@@ -332,6 +344,32 @@ int prte_parse_singleton_id(const char *name, pmix_nspace_t nspace, pmix_rank_t 
     free(ptr);
     *rank = (pmix_rank_t) rk;
     return PRTE_SUCCESS;
+}
+
+/* Put each value of the prefix option `key` on our command line onto
+ * `jobdata` under `infokey`, as the app parser would have - unless the app
+ * parser already put that prefix there */
+static void prefix_from_cli(pmix_cli_result_t *results, pmix_list_t *jobdata, const char *key,
+                            const char *infokey)
+{
+    prte_info_item_t *item;
+    pmix_cli_item_t *opt;
+    int n;
+
+    PMIX_LIST_FOREACH(item, jobdata, prte_info_item_t) {
+        if (PMIx_Check_key(item->info.key, infokey)) {
+            return;
+        }
+    }
+    opt = pmix_cmd_line_get_param(results, key);
+    if (NULL == opt || NULL == opt->values) {
+        return;
+    }
+    for (n = 0; NULL != opt->values[n]; n++) {
+        item = PMIX_NEW(prte_info_item_t);
+        PMIX_INFO_LOAD(&item->info, infokey, opt->values[n], PMIX_STRING);
+        pmix_list_append(jobdata, &item->super);
+    }
 }
 
 PRTE_EXPORT int prte(int argc, char *argv[])
@@ -544,6 +582,16 @@ PRTE_EXPORT int prte(int argc, char *argv[])
             return rc;
         }
     }
+
+    /* the options that are shorthand for MCA parameters. Each is a
+     * command-line setting of its parameter: it overrides the environment
+     * and the parameter files, and conflicts with a different setting of
+     * the same parameter on the command line. Done before we daemonize, so
+     * that a conflict is reported where it can be seen */
+    if (PMIX_SUCCESS != pmix_cmd_line_apply_shortcuts(&results, prte_shortcuts)) {
+        PMIX_DESTRUCT(&results);
+        return PRTE_ERR_SILENT;
+    }
    /* Did the user specify a default hostfile? */
     opt = pmix_cmd_line_get_param(&results, PRTE_CLI_DEFAULT_HOSTFILE);
     if (NULL != opt) {
@@ -691,10 +739,6 @@ PRTE_EXPORT int prte(int argc, char *argv[])
         prte_state_base.ready_msg = true;
     }
 
-    if (pmix_cmd_line_is_taken(&results, PRTE_CLI_SYSTEM_SERVER)) {
-        /* we should act as system-level PMIx server */
-        PMIx_Setenv("PRTE_MCA_pmix_system_server", "1", true, &environ);
-    }
     /* always act as session-level PMIx server */
     PMIx_Setenv("PRTE_MCA_pmix_session_server", "1", true, &environ);
     /* if we were asked to report a uri, set the MCA param to do so */
@@ -912,6 +956,14 @@ PRTE_EXPORT int prte(int argc, char *argv[])
         PRTE_UPDATE_EXIT_STATUS(PRTE_ERR_FATAL);
         goto DONE;
     }
+
+    /* The app parser puts every prefix it finds onto the jobdata list -
+     * but it runs only when there may be an app: never under --daemonize,
+     * and with no app given it returns before it reads any option. A
+     * persistent DVM's --prefix and --pmix-prefix are then on our own
+     * command line alone, and the daemons were started without them */
+    prefix_from_cli(&results, &jobdata, PRTE_CLI_PREFIX, "PRTE_PREFIX");
+    prefix_from_cli(&results, &jobdata, PRTE_CLI_PMIX_PREFIX, PMIX_PREFIX);
 
     /* check if we were given multiple prefixes on the cmd line,
      * and if so, are any of them different from each other. The
@@ -1142,14 +1194,16 @@ PRTE_EXPORT int prte(int argc, char *argv[])
     /* setup to capture job-level info */
     PMIX_INFO_LIST_START(jinfo);
 
-    /* Carry over the mapping/ranking/binding directives the app parser
-     * determined belong to the job rather than to any one app - a directive
-     * given once applies to the whole job, however many apps were given.
+    /* Carry over the mapping/ranking/binding and memory-binding directives
+     * the app parser determined belong to the job rather than to any one
+     * app - a directive given once applies to the whole job, however many
+     * apps were given.
      * The rest of the jobdata list (prefixes) is examined separately above. */
     PMIX_LIST_FOREACH(iprteinfo, &jobdata, prte_info_item_t) {
         if (PMIx_Check_key(iprteinfo->info.key, PMIX_MAPBY) ||
             PMIx_Check_key(iprteinfo->info.key, PMIX_RANKBY) ||
-            PMIx_Check_key(iprteinfo->info.key, PMIX_BINDTO)) {
+            PMIx_Check_key(iprteinfo->info.key, PMIX_BINDTO) ||
+            PMIx_Check_key(iprteinfo->info.key, PMIX_MEMBIND)) {
             PMIX_INFO_LIST_XFER(ret, jinfo, &iprteinfo->info);
         }
     }
@@ -1542,7 +1596,10 @@ static void surekill(void)
     if (NULL != prte_local_children) {
         for (n=0; n < prte_local_children->size; n++) {
             child = (prte_proc_t*)pmix_pointer_array_get_item(prte_local_children, n);
-            if (NULL != child && 0 < child->pid) {
+            /* a child that is no longer alive keeps its pid for the
+             * record, and that pid may since belong to somebody else */
+            if (NULL != child && 0 < child->pid &&
+                PRTE_FLAG_TEST(child, PRTE_PROC_FLAG_ALIVE)) {
                 pid = child->pid;
 #if HAVE_SETPGID
                 {

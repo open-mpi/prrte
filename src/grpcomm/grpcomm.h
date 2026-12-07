@@ -75,6 +75,11 @@ typedef struct {
     size_t ninfo;
     pmix_info_cbfunc_t cbfunc;
     void *cbdata;
+    /* PMIX_LOCAL_PARTICIPANTS from the upcall, packed - with this daemon's
+     * rank, since PMIX_RANK_LOCAL_PEERS means this node - before the
+     * thread-shift; pknown is false when the server sent no list */
+    pmix_byte_object_t pbo;
+    bool pknown;
 } prte_pmix_grp_caddy_t;
 PRTE_EXPORT PMIX_CLASS_DECLARATION(prte_pmix_grp_caddy_t);
 
@@ -123,12 +128,25 @@ PRTE_EXPORT int prte_grpcomm_xcast(prte_rml_tag_t tag, pmix_data_buffer_t *msg);
 PRTE_EXPORT int prte_grpcomm_xcast_nb(prte_rml_tag_t tag, pmix_data_buffer_t *msg,
                                       prte_grpcomm_xcast_complete_fn_t cbfunc, void *cbdata);
 
+/* What a fence is being run for.  A connect and a disconnect are fences as
+ * far as the collective goes, but the DVM master has to act on each exactly
+ * once when it converges - recording or dropping the assemblage - so the
+ * collective carries which one it is.  UNKNOWN is "no contribution has said
+ * yet", not a fourth purpose. */
+typedef enum {
+    PRTE_GRPCOMM_FENCE_FOR_UNKNOWN = 0,
+    PRTE_GRPCOMM_FENCE_FOR_FENCE,
+    PRTE_GRPCOMM_FENCE_FOR_CONNECT,
+    PRTE_GRPCOMM_FENCE_FOR_DISCONNECT
+} prte_grpcomm_fence_purpose_t;
+
 /* Non-blocking allgather/barrier across the daemons hosting procs.  A barrier
  * supplies no data.  cbfunc is invoked with the gathered buffer on completion.
  * Returns PRTE_SUCCESS once the request has been queued. */
 PRTE_EXPORT int prte_grpcomm_fence(const pmix_proc_t procs[], size_t nprocs,
                                    const pmix_info_t info[], size_t ninfo, char *data,
-                                   size_t ndata, pmix_modex_cbfunc_t cbfunc, void *cbdata);
+                                   size_t ndata, prte_grpcomm_fence_purpose_t purpose,
+                                   pmix_modex_cbfunc_t cbfunc, void *cbdata);
 
 /* PMIx group construct/destruct/cancel.  Basically a fence, but with enough
  * differences - context-id assignment, membership assembly, bootstrap - to
@@ -152,6 +170,29 @@ PRTE_EXPORT int prte_grpcomm_group(pmix_group_operation_t op, char *grpid,
  * refused with PRTE_ERR_NOT_SUPPORTED rather than quietly served; relay the
  * request to the master instead. */
 PRTE_EXPORT int prte_grpcomm_assign_context_id(size_t *ctxid);
+
+/* A process this daemon hosts has terminated.
+ *
+ * For a survivable job (PRTE_JOB_RECOVERABLE or PRTE_JOB_CONTINUOUS) this
+ * records the departure, tells our parent in the routing tree, and re-tests
+ * every fence in flight: a fence over a whole namespace counts each daemon
+ * hosting one of its processes, and once a daemon's processes of the job are
+ * all gone its PMIx server will never contribute for them, so the rollup has
+ * to stop waiting on that subtree. Any other job ends with its first loss,
+ * and nothing is done for it. Call it once per process, from the state
+ * machine's termination accounting, and only for a local process - the
+ * routing tree is what orders a departure behind a contribution the same
+ * process made earlier. */
+PRTE_EXPORT void prte_grpcomm_proc_terminated(const pmix_proc_t *proc);
+
+/* A process this daemon hosts has been started again under its old name.
+ *
+ * Undoes prte_grpcomm_proc_terminated: the process is a participant again,
+ * so every daemon that heard it had departed has to hear that it is back -
+ * otherwise a fence would stop waiting for a live process and complete
+ * without it. Call it before the new incarnation is launched, so the news
+ * travels up the routing tree ahead of anything it contributes. */
+PRTE_EXPORT void prte_grpcomm_proc_restarted(const pmix_proc_t *proc);
 
 /* The collective recovery epoch this daemon is currently at.
  *

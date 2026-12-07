@@ -33,6 +33,7 @@
 #include "prte_config.h"
 #include "types.h"
 
+#include "src/class/pmix_hash_table.h"
 #include "src/class/pmix_list.h"
 #include "src/mca/mca.h"
 #include "src/mca/base/pmix_mca_base_framework.h"
@@ -77,6 +78,11 @@ typedef struct {
     char *file;
     // default number of pe's per proc
     uint16_t default_pes;
+    /* the most procs a node may hold: max_procs_per_slot times its slots,
+     * but never fewer than max_procs_per_node_floor. Zero per slot means
+     * no limit beyond what a node rank can name */
+    unsigned int max_procs_per_slot;
+    unsigned int max_procs_per_node_floor;
     // some general storage values
     hwloc_cpuset_t available, baseset;  // scratch for binding calculation
     char *default_mapping_policy;
@@ -93,6 +99,12 @@ typedef struct {
      * counts go back when the map is done. Emptied by
      * prte_rmaps_base_restore_resized() at the end of every map. */
     pmix_list_t resized_nodes;
+    /* the same entries keyed by node, so recording one and finding a
+     * node's original count are not a walk of the list: a hostfile capping
+     * every node recorded each of them, and walking the list for every one
+     * made filtering a job's nodes quadratic. Set up on first use. */
+    pmix_hash_table_t resized_index;
+    bool resized_indexed;
 } prte_rmaps_base_t;
 
 /* one entry of prte_rmaps_base.resized_nodes: the node is borrowed, since
@@ -144,8 +156,10 @@ PRTE_EXPORT void prte_rmaps_base_record_resize(prte_node_t *node, int32_t slots)
  * than one that succeeded. */
 PRTE_EXPORT void prte_rmaps_base_restore_resized(void);
 
-PRTE_EXPORT int prte_rmaps_base_filter_nodes(prte_app_context_t *app, pmix_list_t *nodes,
-                                             bool remove);
+/* A hostfile app names is read as the owner of jdata, the job app belongs
+ * to - passed rather than taken from app->job, which only some paths set. */
+PRTE_EXPORT int prte_rmaps_base_filter_nodes(prte_job_t *jdata, prte_app_context_t *app,
+                                             pmix_list_t *nodes, bool remove);
 
 PRTE_EXPORT int prte_rmaps_base_set_default_mapping(prte_job_t *jdata,
                                                     prte_rmaps_options_t *options);

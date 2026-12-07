@@ -224,9 +224,8 @@ typedef void (*prte_rml_buffer_callback_fn_t)(int status, pmix_proc_t *peer,
  * src/util/prte_show_help.c for why a prted cannot emit its own */
 #define PRTE_RML_TAG_SHOW_HELP            82
 
-/* the membership of a PMIx_Connect assemblage, on its way to the DVM master,
- * which is where it is held - see src/prted/pmix/pmix_server_connect.c */
-#define PRTE_RML_TAG_CONNECTED            83
+/* 83 was PRTE_RML_TAG_CONNECTED: the DVM master now records an assemblage
+ * where the connect's fence converges, so no daemon reports one */
 
 /* A PMIx query a daemon cannot answer, on its way to the DVM master, and the
  * master's answer coming back.  A prted holds only the identity half of the
@@ -239,6 +238,21 @@ typedef void (*prte_rml_buffer_callback_fn_t)(int status, pmix_proc_t *peer,
  * for. */
 #define PRTE_RML_TAG_QUERY                85
 #define PRTE_RML_TAG_QUERY_RESP           86
+
+/* Processes of a survivable job that have terminated, on their way up the
+ * routing tree.  A fence over a whole namespace counts every daemon hosting
+ * one of its processes, and a daemon whose processes have all gone has no
+ * PMIx server left to contribute for it - so each daemon tells its parent
+ * which processes below it have departed, and a subtree whose participants
+ * have all departed stops being waited for.  See grpcomm_departed.c. */
+#define PRTE_RML_TAG_FENCE_DEPARTED       87
+
+/* A group operation that has run out of time: a daemon asks the controller
+ * to expire it, and the controller tells every daemon to hand up what its
+ * PMIx server holds. See "One deadline" in src/grpcomm/AGENTS.md. */
+#define PRTE_RML_TAG_GROUP_EXPIRE         88
+/* the same, for a fence, connect or disconnect */
+#define PRTE_RML_TAG_FENCE_EXPIRE         89
 
 #define PRTE_RML_TAG_MAX                 100
 
@@ -285,9 +299,9 @@ PMIX_CLASS_DECLARATION(prte_rml_recv_cb_t);
  * whichever send that turns out to be.
  *
  * Nothing about the transport had to change to allow this: the OOB reads
- * base_ptr/bytes_used and keeps all of its per-destination progress
- * (sdptr/sdbytes/hdr_sent) in the send object, so several sends can read one
- * buffer concurrently.  The one rule is the obvious one - a shared payload is
+ * base_ptr/bytes_used and keeps all of its per-destination progress (how
+ * far it has got, and the message's tag) in the send object, so several
+ * sends can read one buffer concurrently.  The one rule is the obvious one - a shared payload is
  * immutable from the moment it is first handed to a send.
  */
 typedef struct {

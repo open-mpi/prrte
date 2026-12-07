@@ -40,6 +40,7 @@
 #include "src/util/pmix_output.h"
 
 #include "src/mca/errmgr/errmgr.h"
+#include "src/prted/pmix/pmix_server_internal.h"
 #include "src/rml/rml.h"
 #include "src/runtime/prte_globals.h"
 #include "src/util/attr.h"
@@ -190,8 +191,9 @@ static void resolve_publisher(prte_data_object_t *data)
     ui32ptr = &data->session_id;
     if (!prte_get_attribute(&jdata->attributes, PRTE_JOB_SESSION_ID,
                             (void **) &ui32ptr, PMIX_UINT32)) {
-        /* no allocation of its own: the default session, which ends when
-         * the DVM does and therefore never needs a purge of its own */
+        /* a job bound to no session (prte_set_job_session() records the
+         * id of any it is bound to - the default session's included, which
+         * ends when the DVM does and so is never purged on its own) */
         data->session_id = UINT32_MAX;
     }
 }
@@ -353,8 +355,9 @@ pmix_status_t prte_ds_publish(pmix_proc_t *sender,
         return ret;
     }
 
-    /* if it isn't at least one, then that's an error */
-    if (1 > ninfo) {
+    /* if it isn't at least one, or is more than the message holds, then
+     * that's an error */
+    if (1 > ninfo || !prte_pmix_count_fits(buffer, ninfo)) {
         ret = PMIX_ERR_BAD_PARAM;
         PMIX_ERROR_LOG(ret);
         PMIX_RELEASE(data);
@@ -402,12 +405,16 @@ pmix_status_t prte_ds_publish(pmix_proc_t *sender,
         } else if (PMIx_Check_key(info[n].key, PMIX_ACCESS_GRPIDS)) {
             ret = load_ids(&info[n].value, &data->agids, &data->nagids);
         } else if (PMIx_Check_key(info[n].key, PMIX_REQUESTOR) ||
-                   PMIx_Check_key(info[n].key, PRTE_PUBLISH_REQ_UID) ||
-                   PMIx_Check_key(info[n].key, PRTE_PUBLISH_REQ_GID)) {
+                   prte_pmix_server_is_identity_key(info[n].key)) {
             /* a relay publishing on behalf of a process in its own DVM.
              * Applied below, once this scan has finished - see
              * prte_ds_check_requestor().  Skipped here so it is not stored
-             * as published data. */
+             * as published data - and so is the rest of who asked, which
+             * PMIx adds to every request (the pid it saw) */
+            continue;
+        } else if (PMIx_Check_key(info[n].key, PMIX_REQUESTED_GRPID)) {
+            /* a group to charge the work to - nothing to charge here, and
+             * not the publisher's data */
             continue;
         } else if (PMIx_Check_key(info[n].key, PRTE_PUBLISH_REPLACE)) {
             /* the publisher is updating something it published itself */
@@ -586,7 +593,7 @@ pmix_status_t prte_ds_publish(pmix_proc_t *sender,
             continue;
         }
         if (prte_ds_answer_parked(req)) {
-            pmix_list_remove_item(&prte_data_store.pending, &req->super);
+            prte_ds_unpark(req);
             PMIX_RELEASE(req);
         }
     }

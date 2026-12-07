@@ -128,7 +128,8 @@ For the communication-loss family — `COMM_FAILED`, `HEARTBEAT_FAILED`,
    is already not-`ALIVE` with `state >= PRTE_PROC_STATE_TERMINATED`, this
    is a harmless late comm-failure for a daemon already torn out of the
    DVM (the collective shrink-completion handler in `ras_base_allocate.c`
-   proactively marked it) — ignore it, or we would double-decrement
+   proactively marked it, as `grow_rollback` in `plm/base` marks each
+   started target of a rolled-back grow) — ignore it, or we would double-decrement
    `num_daemons` and re-drive the abort logic. The `state >= TERMINATED`
    test is deliberate: it lets a genuine `FAILED_TO_START` daemon (never
    alive, but state still below TERMINATED) fall through and be handled.
@@ -138,7 +139,10 @@ For the communication-loss family — `COMM_FAILED`, `HEARTBEAT_FAILED`,
    claims this rank (it was an in-flight grow target), the grow campaign
    absorbs the loss — `goto cleanup` and skip the general daemon-loss
    handling, which would otherwise abort the whole DVM over a failure the
-   rollback already handled.
+   rollback already handled. It claims nothing until the DVM has started
+   (`prte_dvm_started`): the bring-up is recorded as a campaign in elastic
+   mode too, but a daemon lost then fails the launch here, as it does
+   outside elastic mode, rather than rolling the whole bring-up back.
 5. **Ordered termination in progress** (`prte_prteds_term_ordered ||
    prte_abnormal_term_ordered`): record the daemon as gone via
    `prte_rml_route_lost`, and if no routed children remain
@@ -183,6 +187,11 @@ daemon takes says whether PRRTE *was told* it was going away:
 Comm failure for already-departed daemon [...] - ignoring it   <- PRRTE released it
 Comm failure: daemon [...] - aborting                          <- nobody told PRRTE
 ```
+
+The first is not entirely ignored: it is the news a completed shrink waits
+for before it reports (`prte_ras_base_daemon_departed()`; see
+[`ras/AGENTS.md`](../../ras/AGENTS.md)). The daemon has really gone, and with
+it its hold on the node.
 
 A DVM that dies with both kinds in one trace is not usually an errmgr defect;
 it is something destroying daemons behind PRRTE's back, and the ones that were

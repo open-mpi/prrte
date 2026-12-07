@@ -74,6 +74,7 @@ plm/
     help-plm-base.txt         # user-facing error text
   ssh/                        # DEFAULT/fallback (pri 10): rsh/ssh tree-spawn — the reference impl
   slurm/                      # SLURM (pri 75): one srun launches all prteds
+  tm/                         # PBS (pri 75): daemons as PBS tasks via a libexec TM helper
   lsf/                        # LSF (pri 75): lsb_launch() API call
   pals/                       # Cray PALS (pri 100, only built where PALS exists): aprun
 ```
@@ -151,7 +152,8 @@ environment and either offers itself or bows out:
 | `pals` | 100 (MCA `plm_pals_priority`) | Always offers itself — **but only built where Cray PALS is detected** (`PRTE_CHECK_PALS`), so it is simply absent elsewhere. |
 | `slurm` | 75 | a Slurm job id is in the environment and Slurm answers `--version` — both via [`common/slurm`](../common/slurm/AGENTS.md), which probes once for every Slurm component. |
 | `lsf` | 75 | `LSB_JOBID` set, IBM CSM **not** enabled (`CSM_ALLOCATION_ID` unset), and `lsb_init()` succeeds. Only built when LSF headers/libs are found. |
-| `ssh` | 10 (MCA `plm_ssh_priority`) | Always available once a launch agent (`ssh`/`rsh`, or `qrsh`/`llspawn`/`pbs_tmrsh`) is found in PATH. The **default/fallback**. |
+| `tm` | 75 | `PBS_ENVIRONMENT` and `PBS_JOBID` set, and the TM helper `prte_tm_spawn` is installed in `<libexecdir>/prte` (without it: a `no-helper` warning, and `ssh` launches). Built when configure finds the TM library (`--with-tm`, or under `--with-pbs`); only the helper links it. |
+| `ssh` | 10 (MCA `plm_ssh_priority`) | Always available once a launch agent (`ssh`/`rsh`, or `qrsh`/`llspawn`) is found in PATH. The **default/fallback**. |
 
 Because it is pick-one, in a SLURM allocation `slurm` (75) beats `ssh`
 (10); on a bare cluster only `ssh` is present. `ssh` is deliberately the
@@ -180,7 +182,7 @@ spine of launch:
 
 | Handler | State it services → what it does |
 |---------|----------------------------------|
-| `prte_plm_base_setup_job` | `INIT` → enter the job in `prte_job_data` (it was *named* at the DVM's door, in the command processor; reaching `INIT` is what says it will actually be launched), record it as an owner of the reservation(s) it targets, arm spawn/job timeout timers, then `INIT_COMPLETE`. |
+| `prte_plm_base_setup_job` | `INIT` → enter the job in `prte_job_data` (it was *named* at the DVM's door, in the command processor; reaching `INIT` is what says it will actually be launched), arm spawn/job timeout timers, then `INIT_COMPLETE`. |
 | `prte_plm_base_allocation_complete` | `ALLOCATION_COMPLETE` → `LAUNCH_DAEMONS` (the component's handler). Has a bootstrap-DVM special case that stands up the VM directly. |
 | `prte_plm_base_daemons_launched` | `DAEMONS_LAUNCHED` → **deliberately a no-op**; we wait for daemons to phone home rather than advancing. |
 | `prte_plm_base_daemons_reported` | `DAEMONS_REPORTED` → size any node whose slot count was not given (`PRTE_NODE_FLAG_SLOTS_GIVEN`), sum the job's session nodes into `total_slots_alloc`, then `VM_READY`. |
@@ -258,6 +260,10 @@ This is the crux of the whole framework. After a component starts a
    the allocation's own name (and its non-FQDN form) there, and those
    are exactly the names a hostfile/`--host` spec uses to refer to the
    node — dropping them makes `prte_nptr_match` stop matching it.
+   Then the **cpus the daemon may use** (a hwloc list of PU OS indices,
+   `hwloc_bitmap_list_asprintf` of its allowed cpuset). Every daemon sends
+   them; they are kept, as the node's `PRTE_NODE_REPORTED_CPUS`, only where
+   no topology follows (`--uniform-nodes`, rank > 1) — see step 4.
 4. Unpacks the node **topology** (possibly compressed), de-duplicating
    against `prte_node_topologies` and recording an hwloc diff when it
    matches an existing one. Under `prte_homo_nodes` only daemon rank 1
@@ -270,6 +276,45 @@ This is the crux of the whole framework. After a component starts a
    is the first daemon that *has* a topology — the survivors already
    inherited rank 1's, so a daemon added by a later grow (which reports
    none of its own, not being rank 1) still inherits the right one.
+
+   **Identical hardware is not identical cpus.** A daemon's topology holds
+   only the cpus it may use — hwloc leaves out what a cgroup or cpuset
+   denies — and a scheduler that gives a job part of each node (a Slurm job
+   without whole nodes, under `task/cgroup`) confines each node's daemon to
+   a different set. A node handed another's topology then has its procs
+   bound to cpus it may not use: `sched_setaffinity` fails, a required
+   binding aborts the launch and a default one runs unbound, silently. So
+   `uniform_topology()` (called from `progress_daemons()`) compares each
+   node's `PRTE_NODE_REPORTED_CPUS` with the allowed cpuset of the topology
+   it is about to be handed (`prte_hwloc_base_allowed_cpus_match()`), and a
+   mismatch fails the daemon job with `uniform-nodes-cpus-mismatch` naming
+   both nodes and both sets. This does not depend on our own node being in
+   the allocation, unlike the whole-topology comparison of daemon 1 against
+   our own (`uniform-nodes-mismatch`, which reports the cpus instead when
+   they are what differs). The attribute is consumed by the check, so a
+   daemon that reports again is checked again. It all happens before
+   `DAEMONS_REPORTED` is activated, so a refused node is never mapped onto.
+
+   **A refused grow costs the grow, not the DVM.** When every refused node
+   is the target of an in-flight grow campaign, and the DVM has formed
+   (`prte_dvm_started` — in elastic mode the bring-up is a campaign too,
+   and rolling it back would take every daemon with it), the message is
+   `uniform-nodes-cpus-mismatch-grow`, told to each requester by name
+   (`grow_refusal_tell()`: the campaign's API requesters, and the
+   command-line jobs parked in `prte_cache` when this empties the campaign
+   list) rather than in the DVM's namespace, which would tell every
+   connected tool and, through PMIx's duplicate suppression, nobody after
+   the first; and each such campaign is rolled back
+   through `grow_campaign_failed()`, the path a grow whose daemon failed to
+   start takes: the targets are told to leave, the requesters get
+   `PMIX_ERR_DVM_MOD`, and the jobs waiting on the grow are failed or
+   released. `progress_daemons()` then stops if no campaign remains, and
+   otherwise carries on for the grows that do. A refused node that is not a
+   grow target - a daemon of the DVM itself reporting again - still fails
+   the daemon job.
+   Without `--uniform-nodes` none of this is needed: hwloc's diff calls two
+   differently-confined topologies "too complex", so they are recorded
+   separately and each node's `available` comes from its own cpus.
 
    **Diff ownership:** the node also owns whatever
    `hwloc_topology_diff_build()` produced, and `prte_node_destruct` frees
@@ -357,6 +402,14 @@ thread-safe on the progress thread) and switches on
   procs launched (pid + state); advances to `STARTED` on the first and
   `RUNNING` when `num_launched == num_procs`.
 - **`PRTE_PLM_TOOL_ATTACHED_CMD`** — register a connecting tool as a job.
+  A tool naming an existing namespace may take a rank it already has (a
+  tool started from a job script inherits one), but may add a rank only to
+  a tool's namespace: a rank added to an application job never retires, so
+  the job never completes. That attach is refused with `PMIX_ERR_EXISTS`,
+  and the tool's `PMIx_tool_init` fails with it. PMIx connects a tool again
+  under a namespace of its own only when the refused name is the one in its
+  environment, which here means an environment naming a rank the job does
+  not have.
 - **`PRTE_PLM_TOOL_DEPARTED_CMD`** — the partner of the above: a tool the
   master registered has gone. Only the master holds a tool's job object, so
   a daemon the tool connected *through* has nothing local to retire and
@@ -498,7 +551,13 @@ daemon via `prte_grpcomm.xcast(PRTE_RML_TAG_DAEMON, …)`:
 - `prte_plm_base_prted_terminate_job(nspace)` — wildcard-proc → kill.
 - `prte_plm_base_prted_kill_local_procs(procs)` —
   `PRTE_DAEMON_KILL_LOCAL_PROCS`.
-- `prte_plm_base_prted_signal_local_procs(job, signal)`.
+- `prte_plm_base_prted_signal_local_procs(job, signal)` - the whole of one
+  job, or every job for an empty nspace - and
+  `prte_plm_base_prted_signal_targets(targets, ntargets, signal)`, which both
+  go through: one `PRTE_DAEMON_SIGNAL_LOCAL_PROCS` broadcast naming each
+  target by job and rank. Job control's `PMIX_JOB_CTRL_SIGNAL` uses it with
+  the request's targets as given, so every job named is signalled and a
+  target naming one rank signals only that rank.
 
 A daemon reporting in *after* that broadcast gets the order point to point,
 from `prte_plm_base_prted_exit_late()` (the command it re-sends is the one
@@ -534,6 +593,8 @@ captures the single biggest behavioral difference between the launchers:
 - **`ssh` → `true`.** We `ssh` to a *specific* host, so we know exactly
   which node each daemon vpid lands on at launch time; the node↔daemon
   binding is verified immediately (`PRTE_NODE_FLAG_LOC_VERIFIED`).
+- **`tm` → `true`.** Its helper `tm_spawn()`s each vpid on the node named
+  for it.
 - **`slurm` → `true`.** `srun` starts the daemons in the order the
   nodelist gives (`--distribution=arbitrary`), and the list is in vpid
   order.
@@ -557,11 +618,24 @@ placed daemons) or wireup stalls.
   progress thread waiting for `ssh`/`srun`/`aprun`. Components that fork
   a launcher process register a `prte_wait_cb` (SIGCHLD) to notice its
   exit rather than waiting on it.
-- **State activation, not inline error handling.** On any launch error,
-  `PRTE_ACTIVATE_JOB_STATE(jdata, PRTE_JOB_STATE_FAILED_TO_START)` (or
-  `FAILED_TO_LAUNCH`) and let the errmgr/state machine unwind — every
+- **State activation, not inline error handling.** On a launch error,
+  activate a failure state and let the errmgr/state machine unwind — every
   component's `launch_daemons` funnels errors to a `cleanup:` label that
   does exactly this. Don't try to tear down inline.
+- **Which failure state says whether a launch was tried.** A failure
+  before any daemon has been started — `setup_virtual_machine` refusing a
+  `--host` outside the allocation, a launcher refusing its own
+  configuration — is `PRTE_JOB_STATE_NEVER_LAUNCHED`. Only a failure of the
+  launch itself (the `srun`/`aprun` fork, `lsb_launch()`, a daemon that
+  never reported) is `FAILED_TO_START` or `FAILED_TO_LAUNCH`. The
+  difference is what the user sees: `errmgr/dvm` follows those two with the
+  `failed-daemon-launch` checklist (firewalls, missing libraries, ...),
+  which after a pre-launch refusal only buries the reason already given.
+  The requester is told `PMIX_ERR_JOB_FAILED_TO_LAUNCH` either way.
+  `plm/ssh` forks nothing in `launch_daemons` (that is
+  `process_launch_list`), so its whole `cleanup:` is pre-launch; `slurm`,
+  `lsf` and `pals` switch their `failed_state` just before the launch
+  call.
 - **`map->num_new_daemons == 0` fast-path.** Every component's
   `launch_daemons` must handle "no new daemons" by jumping straight to
   `DAEMONS_LAUNCHED`→`DAEMONS_REPORTED`. This is what makes application
@@ -658,5 +732,7 @@ The base and each component directory have their own `AGENTS.md`:
 - [`ssh/AGENTS.md`](ssh/AGENTS.md) — the default/fallback; **read this
   second** — rsh/ssh tree-spawn is the reference implementation.
 - [`slurm/AGENTS.md`](slurm/AGENTS.md) — one `srun` launches all prteds.
+- [`tm/AGENTS.md`](tm/AGENTS.md) — PBS: the TM helper in libexec, and why
+  PRRTE never loads the TM library itself.
 - [`lsf/AGENTS.md`](lsf/AGENTS.md) — the `lsb_launch()` LSF API.
 - [`pals/AGENTS.md`](pals/AGENTS.md) — Cray PALS `aprun`.

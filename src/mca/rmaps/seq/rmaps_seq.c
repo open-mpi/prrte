@@ -42,6 +42,7 @@
 
 #include "src/mca/errmgr/errmgr.h"
 #include "src/mca/ess/ess.h"
+#include "src/prted/pmix/pmix_server_internal.h"
 #include "src/runtime/prte_globals.h"
 #include "src/util/dash_host/dash_host.h"
 #include "src/util/hostfile/hostfile.h"
@@ -49,6 +50,7 @@
 #include "src/util/proc_info.h"
 #include "src/util/pmix_show_help.h"
 #include "src/util/prte_show_help.h"
+#include "src/util/textfile.h"
 
 #include "rmaps_seq.h"
 #include "src/mca/rmaps/base/base.h"
@@ -86,7 +88,7 @@ static void sn_des(seq_node_t *p)
 }
 PMIX_CLASS_INSTANCE(seq_node_t, pmix_list_item_t, sn_con, sn_des);
 
-static int process_file(char *path, pmix_list_t *list);
+static int process_file(char *path, pmix_list_t *list, const pmix_info_t *req, size_t nreq);
 
 /*
  * Bind a proc to the cpu list its sequence entry named.
@@ -114,7 +116,8 @@ static int bind_to_entry_cpuset(prte_job_t *jdata, prte_proc_t *proc,
 
     if (NULL == node->topology || NULL == node->topology->topo) {
         /* without a topology there is nothing to resolve the list against */
-        prte_show_help(PRTE_JOB_NSPACE(jdata), "help-prte-rmaps-base.txt", "rmaps:no-topology", true, node->name);
+        prte_show_help_job(jdata, "help-prte-rmaps-base.txt", "rmaps:no-topology", true,
+                           node->name);
         return PRTE_ERR_SILENT;
     }
 
@@ -124,8 +127,8 @@ static int bind_to_entry_cpuset(prte_job_t *jdata, prte_proc_t *proc,
     if (PRTE_SUCCESS != rc) {
         char *tmp = prte_hwloc_base_cset2str(hwloc_topology_get_allowed_cpuset(node->topology->topo),
                                              false, false, node->topology->topo);
-        prte_show_help(PRTE_JOB_NSPACE(jdata), "help-prte-rmaps-seq.txt", "seq:bad-cpuset", true,
-                       cpuset, node->name, tmp);
+        prte_show_help_job(jdata, "help-prte-rmaps-seq.txt", "seq:bad-cpuset", true,
+                           cpuset, node->name, tmp);
         free(tmp);
         hwloc_bitmap_free(bits);
         return PRTE_ERR_SILENT;
@@ -146,10 +149,10 @@ static int bind_to_entry_cpuset(prte_job_t *jdata, prte_proc_t *proc,
                                               options->use_hwthreads, false);
         overlap = prte_hwloc_base_cpuset2ranges(node->topology->topo, missing,
                                                 options->use_hwthreads, false);
-        prte_show_help(PRTE_JOB_NSPACE(jdata), "help-prte-rmaps-seq.txt", "seq:cpuset-not-available", true,
-                       PRTE_NAME_PRINT(&proc->name), node->name, cpuset,
-                       (NULL == avail) ? "NONE" : avail,
-                       (NULL == overlap) ? "NONE" : overlap);
+        prte_show_help_job(jdata, "help-prte-rmaps-seq.txt", "seq:cpuset-not-available", true,
+                           PRTE_NAME_PRINT(&proc->name), node->name, cpuset,
+                           (NULL == avail) ? "NONE" : avail,
+                           (NULL == overlap) ? "NONE" : overlap);
         free(avail);
         free(overlap);
         hwloc_bitmap_free(missing);
@@ -175,8 +178,29 @@ static int bind_to_entry_cpuset(prte_job_t *jdata, prte_proc_t *proc,
  * Sequentially map the ranks according to the placement in the
  * specified hostfile
  */
+static int seq_map_for(prte_job_t *jdata, prte_rmaps_options_t *options,
+                       const pmix_info_t *freq, size_t nfreq);
+
+/* The files and host lists the job names are read for its owner, and what
+ * is wrong with them is told to whoever asked for the job. */
 static int prte_rmaps_seq_map(prte_job_t *jdata,
                               prte_rmaps_options_t *options)
+{
+    pmix_info_t *freq;
+    size_t nfreq;
+    int rc;
+
+    rc = prte_requester_info_job(jdata, &freq, &nfreq);
+    if (PRTE_SUCCESS != rc) {
+        return rc;
+    }
+    rc = seq_map_for(jdata, options, freq, nfreq);
+    PMIX_INFO_FREE(freq, nfreq);
+    return rc;
+}
+
+static int seq_map_for(prte_job_t *jdata, prte_rmaps_options_t *options,
+                       const pmix_info_t *freq, size_t nfreq)
 {
     prte_job_map_t *map;
     prte_app_context_t *app;
@@ -235,7 +259,8 @@ static int prte_rmaps_seq_map(prte_job_t *jdata,
     /* if there is a default hostfile, go and get its ordered list of nodes */
     PMIX_CONSTRUCT(&default_seq_list, pmix_list_t);
     if (NULL != prte_default_hostfile) {
-        rc = process_file(prte_default_hostfile, &default_seq_list);
+        /* the DVM's own configuration, so read as ourselves */
+        rc = process_file(prte_default_hostfile, &default_seq_list, NULL, 0);
         if (PRTE_SUCCESS != rc) {
             PMIX_LIST_DESTRUCT(&default_seq_list);
             return rc;
@@ -277,7 +302,7 @@ static int prte_rmaps_seq_map(prte_job_t *jdata,
                                 "mca:rmaps:seq: using hostfile %s nodes on app %s", hosts,
                                 app->app);
             PMIX_CONSTRUCT(&sq_list, pmix_list_t);
-            rc = process_file(hosts, &sq_list);
+            rc = process_file(hosts, &sq_list, freq, nfreq);
             free(hosts);
             hosts = NULL;
             if (PRTE_SUCCESS != rc) {
@@ -299,7 +324,7 @@ static int prte_rmaps_seq_map(prte_job_t *jdata,
             PMIX_CONSTRUCT(&node_list, pmix_list_t);
             /* dash host entries cannot specify cpusets, so used the std function to retrieve the
              * list */
-            rc = prte_util_get_ordered_dash_host_list(&node_list, hosts);
+            rc = prte_util_get_ordered_dash_host_list(&node_list, hosts, freq, nfreq);
             free(hosts);
             hosts = NULL;
             if (PRTE_SUCCESS != rc) {
@@ -330,7 +355,7 @@ static int prte_rmaps_seq_map(prte_job_t *jdata,
                                 "mca:rmaps:seq: using hostfile %s nodes on app %s", hosts,
                                 app->app);
             PMIX_CONSTRUCT(&sq_list, pmix_list_t);
-            rc = process_file(hosts, &sq_list);
+            rc = process_file(hosts, &sq_list, freq, nfreq);
             free(hosts);
             hosts = NULL;
             if (PRTE_SUCCESS != rc) {
@@ -350,8 +375,8 @@ static int prte_rmaps_seq_map(prte_job_t *jdata,
             seq_list = &default_seq_list;
         } else {
             /* can't do anything - no nodes available! */
-            prte_show_help(PRTE_JOB_NSPACE(jdata), "help-prte-rmaps-base.txt", "prte-rmaps-base:no-available-resources",
-                           true);
+            prte_show_help_job(jdata, "help-prte-rmaps-base.txt",
+                               "prte-rmaps-base:no-available-resources", true);
             rc = PRTE_ERR_SILENT;
             goto error;
         }
@@ -374,8 +399,8 @@ process:
         }
 
         if (NULL == seq_list || 0 == (num_nodes = (int32_t) pmix_list_get_size(seq_list))) {
-            prte_show_help(PRTE_JOB_NSPACE(jdata), "help-prte-rmaps-base.txt", "prte-rmaps-base:no-available-resources",
-                           true);
+            prte_show_help_job(jdata, "help-prte-rmaps-base.txt",
+                               "prte-rmaps-base:no-available-resources", true);
             rc = PRTE_ERR_SILENT;
             goto error;
         }
@@ -387,8 +412,8 @@ process:
                                 "mca:rmaps:seq: setting num procs to %s for app %s",
                                 PRTE_VPID_PRINT(app->num_procs), app->app);
         } else if (num_nodes < app->num_procs) {
-            prte_show_help(PRTE_JOB_NSPACE(jdata), "help-prte-rmaps-seq.txt", "seq:not-enough-resources", true,
-                           app->num_procs, num_nodes);
+            prte_show_help_job(jdata, "help-prte-rmaps-seq.txt", "seq:not-enough-resources", true,
+                               app->num_procs, num_nodes);
             rc = PRTE_ERR_SILENT;
             goto error;
         }
@@ -414,8 +439,8 @@ process:
             if (NULL == sq || pmix_list_get_end(seq_list) == &sq->super) {
                 /* "n" entries were consumed getting this far, so that is how
                  * many the sequence turned out to be worth to this app */
-                prte_show_help(PRTE_JOB_NSPACE(jdata), "help-prte-rmaps-seq.txt", "seq:not-enough-resources", true,
-                               (int) app->num_procs, n);
+                prte_show_help_job(jdata, "help-prte-rmaps-seq.txt", "seq:not-enough-resources",
+                                   true, (int) app->num_procs, n);
                 rc = PRTE_ERR_SILENT;
                 goto error;
             }
@@ -436,8 +461,8 @@ process:
             }
             if (!match) {
                 /* wasn't found - that is an error */
-                prte_show_help(PRTE_JOB_NSPACE(jdata), "help-prte-rmaps-seq.txt", "prte-rmaps-seq:resource-not-found", true,
-                               sq->hostname);
+                prte_show_help_job(jdata, "help-prte-rmaps-seq.txt",
+                                   "prte-rmaps-seq:resource-not-found", true, sq->hostname);
                 rc = PRTE_ERR_SILENT;
                 goto error;
             }
@@ -479,8 +504,8 @@ process:
             options->bind = savebind;
             options->cpuset = savecpuset;
             if (NULL == proc) {
-                prte_show_help(PRTE_JOB_NSPACE(jdata), "help-prte-rmaps-seq.txt", "proc-failed-to-map", true,
-                               sq->hostname, app->app);
+                prte_show_help_job(jdata, "help-prte-rmaps-seq.txt", "proc-failed-to-map", true,
+                                   sq->hostname, app->app);
                 rc = PRTE_ERR_SILENT;
                 goto error;
             }
@@ -547,78 +572,63 @@ error:
         free(hosts);
     }
     if (PRTE_ERR_SILENT != rc) {
-        prte_show_help(PRTE_JOB_NSPACE(jdata), "help-prte-rmaps-base.txt",
-                       "failed-map", true,
-                       PRTE_ERROR_NAME(rc),
-                       (NULL == app) ? "N/A" : app->app,
-                       (NULL == app) ? -1 : app->num_procs,
-                       prte_rmaps_base_print_mapping(options->map),
-                       prte_hwloc_base_print_binding(options->bind));
+        prte_show_help_job(jdata, "help-prte-rmaps-base.txt",
+                           "failed-map", true,
+                           PRTE_ERROR_NAME(rc),
+                           (NULL == app) ? "N/A" : app->app,
+                           (NULL == app) ? -1 : app->num_procs,
+                           prte_rmaps_base_print_mapping(options->map),
+                           prte_hwloc_base_print_binding(options->bind));
     }
     return PRTE_ERR_SILENT;
 }
 
-static int process_file(char *path, pmix_list_t *list)
+static int process_file(char *path, pmix_list_t *list, const pmix_info_t *req, size_t nreq)
 {
-    char *hstname = NULL;
-    FILE *fp;
+    uid_t uid;
+    gid_t gid;
+    prte_textfile_t tf;
     seq_node_t *sq;
-    char *sep, *eptr, *membind_opt;
-    bool failed = false;
+    char **fields;
+    bool failed;
 
-    /* open the file */
-    fp = fopen(path, "r");
-    if (NULL == fp) {
+    /* Read through the same reader as the hostfile and the rankfile, so
+     * all three accept the same thing: a regular file, checked on the
+     * descriptor that was opened. The bare fopen() this replaces would open
+     * whatever the path named, and a non-regular file then blocked the
+     * progress thread in open() or in the first read.
+     *
+     * The line format is unchanged - "hostname [cpuset [numa mempolicy]]",
+     * the last two being the LSB_AFFINITY_HOSTFILE fields, which are
+     * dropped:
+     *
+     *     Host1 0,1,2,3 0 2
+     *     Host1 4,5,6,7 1 2
+     *
+     * The reader splits on any run of whitespace rather than at the first
+     * space, so a tab between the host and its cpuset now separates them
+     * instead of becoming part of the hostname. */
+    /* read as whoever named it */
+    prte_requester_ids(req, nreq, &uid, &gid);
+    if (PRTE_SUCCESS != prte_textfile_open(&tf, path, uid, gid)) {
         PRTE_ERROR_LOG(PRTE_ERR_NOT_FOUND);
         return PRTE_ERR_NOT_FOUND;
     }
-    while (NULL != (hstname = pmix_getline(fp, &failed))) {
-        if (0 == strlen(hstname)) {
-            free(hstname);
-            /* blank line - ignore */
-            continue;
-        }
-        if ('#' == hstname[0]) {
-            free(hstname);
-            /* Comment line - ignore */
-            continue;
-        }
+    while (NULL != (fields = prte_textfile_next(&tf))) {
         sq = PMIX_NEW(seq_node_t);
-        if (NULL != (sep = strchr(hstname, ' '))) {
-            *sep = '\0';
-            sep++;
-            /* remove any trailing space */
-            eptr = sep + strlen(sep) - 1;
-            while (eptr > sep && isspace(*eptr)) {
-                eptr--;
-            }
-            *(eptr + 1) = 0;
-            /*
-             * If the submitted LSF job has memory binding related resource requirement, after
-             * the cpu id list there are memory binding options.
-             *
-             * The following is the format of LSB_AFFINITY_HOSTFILE file:
-             *
-             * Host1 0,1,2,3 0 2
-             * Host1 4,5,6,7 1 2
-             *
-             * Each line includes: host_name, cpu_id_list, NUMA_node_id_list, and memory_policy.
-             * In this fix we will drop the last two sections (NUMA_node_id_list and memory_policy)
-             * of each line and keep them in 'membind_opt' for future use.
-             */
-            if (NULL != (membind_opt = strchr(sep, ' '))) {
-                *membind_opt = '\0';
-                membind_opt++;
-            }
-            sq->cpuset = strdup(sep);
+        sq->hostname = strdup(fields[0]);
+        if (NULL != fields[1]) {
+            sq->cpuset = strdup(fields[1]);
         }
-
-        sq->hostname = hstname;
         pmix_list_append(list, &sq->super);
     }
-    fclose(fp);
+    failed = tf.failed;
+    prte_textfile_close(&tf);
     if (failed) {
-        prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-prte-util.txt", "file-read-failed", true, path);
+        if (!prte_textfile_report_limit(&tf, req, nreq, path)) {
+            prte_show_help_info(req, nreq, "help-prte-util.txt", "file-read-failed",
+                           true, path);
+        }
         return PRTE_ERR_SILENT;
     }
     return PRTE_SUCCESS;
