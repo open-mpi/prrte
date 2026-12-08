@@ -246,12 +246,11 @@ static void lkcb(pmix_status_t status, pmix_pdata_t data[], size_t ndata,
     PRTE_PMIX_THREADSHIFT(cd, prte_event_base, relay_complete);
 }
 
-/* Is this one of the keys a relay uses to say whom it acts for? */
+/* Is this one of the keys that say who made a request - the identity PMIx
+ * stamped on it, or a relay's claim about whom it acts for? */
 static bool is_claim(const char *key)
 {
-    return (PMIx_Check_key(key, PMIX_REQUESTOR) ||
-            PMIx_Check_key(key, PRTE_PUBLISH_REQ_UID) ||
-            PMIx_Check_key(key, PRTE_PUBLISH_REQ_GID));
+    return (PMIx_Check_key(key, PMIX_REQUESTOR) || prte_pmix_server_is_identity_key(key));
 }
 
 /* see ds.h */
@@ -263,18 +262,21 @@ pmix_status_t prte_ds_relay_directives(const pmix_info_t *info, size_t ninfo,
     uint32_t uid = UINT32_MAX, gid = UINT32_MAX;
 
     /* The requester's own uid and gid are in the array we were handed -
-     * its PMIx server appended them.  Carry them across under our own keys
-     * as well, because PMIx will append the RELAY's identity to the call we
-     * are about to make and the far end has no way to tell the two apart
-     * otherwise.  Ownership over there is decided by the publishing user,
-     * so getting this wrong stores an item under the relaying daemon and
+     * its PMIx server stamped them.  The far end's PMIx stamps OUR identity
+     * on the call we are about to make, so the requester's goes across as
+     * PMIX_ORIGIN_USERID/_GRPID, which that PMIx passes to its host beside
+     * ours.  Ownership over there is decided by the publishing user, so
+     * getting this wrong stores an item under the relaying daemon and
      * answers every later removal about it. */
     for (n = 0; n < ninfo; n++) {
         if (PMIx_Check_key(info[n].key, PMIX_USERID)) {
             uid = info[n].value.data.uint32;
         } else if (PMIx_Check_key(info[n].key, PMIX_GRPID)) {
             gid = info[n].value.data.uint32;
-        } else if (is_claim(info[n].key)) {
+        }
+        /* every key that says who asked is dropped below - the stamped
+         * identity among them - so each is counted out of the copy */
+        if (is_claim(info[n].key)) {
             nclaims++;
         }
     }
@@ -288,10 +290,17 @@ pmix_status_t prte_ds_relay_directives(const pmix_info_t *info, size_t ninfo,
      * jobs, and the first job-end purge took everything any of them had
      * published. */
     prte_ds_check_requestor(requestor, &uid, &gid, info, ninfo);
+    /* A request naming nobody is one we make ourselves - a purge as a
+     * lifetime ends - so over there it is ours */
+    if (UINT32_MAX == uid) {
+        uid = (uint32_t) prte_process_info.euid;
+        gid = (uint32_t) prte_process_info.egid;
+    }
 
     /* ...and exactly one claim goes on.  A copied claim ahead of ours would
      * lose only because check_requestor keeps the last it sees, which is
-     * no way to decide an identity. */
+     * no way to decide an identity.  The identity PMIx stamped on the
+     * up-call is not copied either: the far end's PMIx stamps ours. */
     *nout = ninfo - nclaims + 3;
     PMIX_INFO_CREATE(*out, *nout);
     if (NULL == *out) {
@@ -305,13 +314,11 @@ pmix_status_t prte_ds_relay_directives(const pmix_info_t *info, size_t ninfo,
         PMIX_INFO_XFER(&(*out)[m], (pmix_info_t *) &info[n]);
         m++;
     }
-    /* the identity our PMIx gave us for the process is theirs, not ours -
-     * a PMIx that keeps a relayed one attributes the operation to them
-     * directly; the private keys below say the same to one that does not */
-    prte_pmix_server_mark_relayed(*out, m);
+    /* whom we act for, which the far end's PMIx passes to its host as our
+     * claim */
     PMIX_INFO_LOAD(&(*out)[m], PMIX_REQUESTOR, requestor, PMIX_PROC);
-    PMIX_INFO_LOAD(&(*out)[m + 1], PRTE_PUBLISH_REQ_UID, &uid, PMIX_UINT32);
-    PMIX_INFO_LOAD(&(*out)[m + 2], PRTE_PUBLISH_REQ_GID, &gid, PMIX_UINT32);
+    PMIX_INFO_LOAD(&(*out)[m + 1], PMIX_ORIGIN_USERID, &uid, PMIX_UINT32);
+    PMIX_INFO_LOAD(&(*out)[m + 2], PMIX_ORIGIN_GRPID, &gid, PMIX_UINT32);
     return PMIX_SUCCESS;
 }
 
@@ -333,6 +340,10 @@ static pmix_status_t unpack_directives(pmix_data_buffer_t *buffer,
     }
     if (0 == *ninfo) {
         return PMIX_SUCCESS;
+    }
+    if (!prte_pmix_count_fits(buffer, *ninfo)) {
+        *ninfo = 0;
+        return PMIX_ERR_BAD_PARAM;
     }
     PMIX_INFO_CREATE(*info, *ninfo);
     count = (int32_t) *ninfo;

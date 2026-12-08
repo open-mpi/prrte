@@ -19,6 +19,7 @@
  *                         and Technology (RIST). All rights reserved.
  * Copyright (c) 2018-2022 IBM Corporation.  All rights reserved.
  * Copyright (c) 2021-2026 Nanook Consulting  All rights reserved.
+ * Copyright (c) 2026      SiPearl.  All rights reserved.
  * $COPYRIGHT$
  *
  * Additional copyrights may follow
@@ -98,6 +99,7 @@ static struct option prteoptions[] = {
     PMIX_OPTION_DEFINE(PRTE_CLI_NO_READY_MSG, PMIX_ARG_NONE),
     PMIX_OPTION_DEFINE(PRTE_CLI_DAEMONIZE, PMIX_ARG_NONE),
     PMIX_OPTION_DEFINE(PRTE_CLI_SYSTEM_SERVER, PMIX_ARG_NONE),
+    PMIX_OPTION_DEFINE(PRTE_CLI_SCHEDULER, PMIX_ARG_REQD),
     PMIX_OPTION_DEFINE(PRTE_CLI_SET_SID, PMIX_ARG_NONE),
     PMIX_OPTION_DEFINE(PRTE_CLI_REPORT_PID, PMIX_ARG_REQD),
     PMIX_OPTION_DEFINE(PRTE_CLI_REPORT_URI, PMIX_ARG_REQD),
@@ -211,7 +213,6 @@ static struct option prterunoptions[] = {
     PMIX_OPTION_DEFINE(PRTE_CLI_APP_PREFIX, PMIX_ARG_REQD),
     PMIX_OPTION_DEFINE(PRTE_CLI_NO_APP_PREFIX, PMIX_ARG_NONE),
     PMIX_OPTION_DEFINE(PRTE_CLI_TARGET_ALLOC, PMIX_ARG_REQD),
-    PMIX_OPTION_DEFINE(PRTE_CLI_ALLOC_REFID, PMIX_ARG_REQD),
     PMIX_OPTION_DEFINE(PRTE_CLI_SESSION_ID, PMIX_ARG_REQD),
 
     // output options
@@ -228,6 +229,7 @@ static struct option prterunoptions[] = {
 
     /* Binding options */
     PMIX_OPTION_DEFINE(PRTE_CLI_BINDTO, PMIX_ARG_REQD),
+    PMIX_OPTION_DEFINE(PRTE_CLI_MEMBIND, PMIX_ARG_REQD),
 
     /* Runtime options */
     PMIX_OPTION_DEFINE(PRTE_CLI_RTOS, PMIX_ARG_REQD),
@@ -341,7 +343,6 @@ static struct option prunoptions[] = {
     PMIX_OPTION_DEFINE(PRTE_CLI_APP_PREFIX, PMIX_ARG_REQD),
     PMIX_OPTION_DEFINE(PRTE_CLI_NO_APP_PREFIX, PMIX_ARG_NONE),
     PMIX_OPTION_DEFINE(PRTE_CLI_TARGET_ALLOC, PMIX_ARG_REQD),
-    PMIX_OPTION_DEFINE(PRTE_CLI_ALLOC_REFID, PMIX_ARG_REQD),
     PMIX_OPTION_DEFINE(PRTE_CLI_SESSION_ID, PMIX_ARG_REQD),
 
     // output options
@@ -358,6 +359,7 @@ static struct option prunoptions[] = {
 
     /* Binding options */
     PMIX_OPTION_DEFINE(PRTE_CLI_BINDTO, PMIX_ARG_REQD),
+    PMIX_OPTION_DEFINE(PRTE_CLI_MEMBIND, PMIX_ARG_REQD),
 
     /* Runtime options */
     PMIX_OPTION_DEFINE(PRTE_CLI_RTOS, PMIX_ARG_REQD),

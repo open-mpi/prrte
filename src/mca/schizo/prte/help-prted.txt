@@ -173,6 +173,12 @@ optimize the launch for that scenario. This includes ensuring that all
 CPU allocations are the same on each node, that each node contains the
 same number of devices and topological layers, etc.
 
+Only one node's hardware is collected and the others are given it, but
+every node still reports which CPUs it may use, and a node that may use
+different CPUs is refused. Identical hardware is not enough: a cgroup or
+cpuset can confine each node to different CPUs, as a Slurm job that does
+not hold whole nodes is confined to the CPUs it was given on each one.
+
 Note:
 
   The runtime does not currently support mixes of chips with different
@@ -292,8 +298,10 @@ taken as a failure of them all. A job leaves an assemblage by calling
 PMIx_Disconnect; a job that is still connected when another member fails
 is terminated with it.
 
-Run with "--prtemca pmix_terminate_connected 0" to confine a failure to
-the job it happened in.
+A job that is recoverable or continuous (--rtos recoverable, or
+--with-ft ulfm) is notified rather than terminated. Run with
+"--prtemca pmix_terminate_connected 0" to confine a failure to the job it
+happened in.
 #
 [debug-daemons-file]
 
@@ -317,3 +325,13 @@ exist on its node:
 
 The cores are given by the "prte_daemon_cores" MCA parameter. Please
 correct the list and try again.
+#
+[session-server-no-id]
+This PRRTE daemon on %s was told to be the session-level PMIx server
+of its DVM, but was not given the ID its rendezvous file is named by.
+
+A session-level server's rendezvous file is named by an ID, so that DVMs
+of different sessions can share a node and a tool can choose among
+them. The DVM controller computes the ID and passes it to each
+daemon it starts (the pmix_session_rndz_id parameter). A daemon started
+another way must be given it too, or not be told to be a session server.

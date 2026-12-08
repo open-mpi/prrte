@@ -53,13 +53,26 @@
  *      that needs no scheduler to exercise. The modify surface belongs to
  *      the multi-node harness in contrib/dockerswarm, which builds
  *      --with-jansson deliberately.
+ *
+ *   7. prte_ras_base_alloc_owner, which settles whom an allocation request
+ *      is for before any module sees it: what a requester may name as
+ *      PMIX_ALLOC_UID/GID, and the requester's own where it names none.
  */
 
 #include "prte_config.h"
+#include <limits.h>
+#include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <time.h>
+#ifdef HAVE_DLFCN_H
+#    include <dlfcn.h>
+#endif
 
 #include "constants.h"
 #include "src/class/pmix_pointer_array.h"
@@ -69,11 +82,13 @@
 #include "src/util/pmix_argv.h"
 #include "src/util/pmix_printf.h"
 #include "src/util/prte_bootstrap.h"
+#include "src/util/prte_config_file.h"
 #include "src/util/proc_info.h"
 
 #include "src/mca/base/pmix_mca_base_var.h"
 #include "src/mca/ras/base/base.h"
 #include "src/mca/ras/ras.h"
+#include "src/prted/pmix/pmix_server_internal.h"
 #include "src/mca/prteinstalldirs/prteinstalldirs.h"
 
 #define CHECK(label, cond)                                              \
@@ -356,14 +371,223 @@ static int boot_nodes(const char *dir, const char *nodes, prte_bootstrap_config_
         return PRTE_ERR_OUT_OF_RESOURCE;
     }
     fp = fopen(path, "w");
-    free(path);
     if (NULL == fp) {
+        free(path);
         return PRTE_ERROR;
     }
     fprintf(fp, "DVMControllerHost=ctrl\nDVMNodes=%s\n", nodes);
     fclose(fp);
+    /* writable by its owner only, whatever the umask: anything more is
+     * refused (prte_open_config_file) */
+    chmod(path, 0644);
+    free(path);
     rc = prte_bootstrap_parse(cfg);
     return rc;
+}
+
+/*
+ * prte.conf names the DVM's key, its controller and its nodes, and a
+ * DVMNodes "file:" list names the nodes too, so each is read only if
+ * nobody but root or the user we run as could have written it - the file
+ * and the directory holding it. Either was read with a plain fopen(), so
+ * whoever could write it decided which key a bootstrapped daemon trusts
+ * and which controller it joins.
+ */
+static bool nodes_are(prte_bootstrap_config_t *cfg, const char *expected);
+
+/* The first owner, from the file holding the PRRTE library this test runs
+ * upward, who is not root - found the way prte_open_config_file() finds
+ * it - or 0 if there is none or the library cannot be found. */
+static uid_t library_owner(void)
+{
+    char lib[PATH_MAX];
+    struct stat st;
+    char *slash;
+    uid_t owner = 0;
+    bool found = false;
+#if defined(__linux__)
+    FILE *fp = fopen("/proc/self/maps", "r");
+    char line[PATH_MAX + 128];
+    unsigned long start, end, inode;
+    uintptr_t addr = (uintptr_t) &prte_open_config_file;
+    char *name, *nl;
+    int n;
+
+    if (NULL == fp) {
+        return 0;
+    }
+    while (NULL != fgets(line, sizeof(line), fp)) {
+        n = 0;
+        if (3 != sscanf(line, "%lx-%lx %*s %*s %*s %lu %n", &start, &end, &inode, &n) ||
+            0 == n || addr < start || addr >= end) {
+            continue;
+        }
+        name = line + n;
+        if (NULL != (nl = strchr(name, '\n'))) {
+            *nl = '\0';
+        }
+        if (0 != inode && '/' == name[0] && sizeof(lib) > strlen(name)) {
+            strcpy(lib, name);
+            found = true;
+        }
+        break;
+    }
+    fclose(fp);
+#elif defined(HAVE_DLFCN_H) && defined(HAVE_DLADDR)
+    Dl_info info;
+
+    found = 0 != dladdr((const void *) (uintptr_t) &prte_open_config_file, &info) &&
+            NULL != info.dli_fname && NULL != realpath(info.dli_fname, lib);
+#endif
+    if (!found) {
+        return 0;
+    }
+    while (0 == owner && 0 == lstat(lib, &st)) {
+        owner = st.st_uid;
+        if (NULL == (slash = strrchr(lib, '/')) || slash == lib) {
+            break;
+        }
+        *slash = '\0';
+    }
+    return owner;
+}
+
+static int test_bootstrap_file_refused(void)
+{
+    int failures = 0;
+    char dir[] = "/tmp/prte_boot_file_XXXXXX";
+    char *savedir = prte_install_dirs.sysconfdir;
+    char *conf = NULL, *list = NULL, *spec = NULL, *real = NULL;
+    prte_bootstrap_config_t cfg;
+    FILE *fp;
+
+    if (NULL == mkdtemp(dir)) {
+        fprintf(stderr, "FAIL [bootfile]: mkdtemp\n");
+        return 1;
+    }
+    prte_install_dirs.sysconfdir = dir;
+    pmix_asprintf(&conf, "%s/prte.conf", dir);
+    pmix_asprintf(&list, "%s/nodes.txt", dir);
+    pmix_asprintf(&spec, "file:%s", list);
+    pmix_asprintf(&real, "%s/real.conf", dir);
+    fprintf(stdout, "-- the next cases refuse configuration files; the messages they print "
+                    "are expected --\n");
+
+    CHECK("bootfile: a file only its owner can write is read",
+          PRTE_SUCCESS == boot_nodes(dir, "bn[2:1-2]", &cfg) && nodes_are(&cfg, "bn01,bn02"));
+    prte_bootstrap_config_free(&cfg);
+
+    /* our own group may write it - unless we are root, which takes no
+     * group write. Given our group explicitly: on the BSDs a new file
+     * takes its directory's, and /tmp's is wheel */
+    CHECK("bootfile: our group given", 0 == chown(conf, (uid_t) -1, getegid()));
+    chmod(conf, 0664);
+    if (0 == geteuid()) {
+        CHECK("bootfile: as root, one its group can write is refused",
+              PRTE_SUCCESS != prte_bootstrap_parse(&cfg));
+    } else {
+        CHECK("bootfile: one a group we are in can write is read",
+              PRTE_SUCCESS == prte_bootstrap_parse(&cfg));
+    }
+    prte_bootstrap_config_free(&cfg);
+    chmod(conf, 0646);
+    CHECK("bootfile: one others can write is refused", PRTE_SUCCESS != prte_bootstrap_parse(&cfg));
+    prte_bootstrap_config_free(&cfg);
+    chmod(conf, 0644);
+
+    /* a symbolic link at the name, to a file that would pass */
+    rename(conf, real);
+    CHECK("bootfile: a symlink is refused",
+          0 == symlink(real, conf) && PRTE_SUCCESS != prte_bootstrap_parse(&cfg));
+    prte_bootstrap_config_free(&cfg);
+    unlink(conf);
+    /* ...and a second name for it */
+    CHECK("bootfile: a file with another name is refused",
+          0 == link(real, conf) && PRTE_SUCCESS != prte_bootstrap_parse(&cfg));
+    prte_bootstrap_config_free(&cfg);
+    unlink(real);
+
+    /* the directory holding it */
+    chmod(dir, 0777);
+    CHECK("bootfile: a directory anyone can write is refused",
+          PRTE_SUCCESS != prte_bootstrap_parse(&cfg));
+    prte_bootstrap_config_free(&cfg);
+    CHECK("bootfile: our group given to the directory", 0 == chown(dir, (uid_t) -1, getegid()));
+    chmod(dir, 0770);
+    if (0 == geteuid()) {
+        CHECK("bootfile: as root, a directory its group can write is refused",
+              PRTE_SUCCESS != prte_bootstrap_parse(&cfg));
+    } else {
+        CHECK("bootfile: a directory a group we are in can write is read",
+              PRTE_SUCCESS == prte_bootstrap_parse(&cfg));
+    }
+    prte_bootstrap_config_free(&cfg);
+    chmod(dir, 01777);
+    CHECK("bootfile: ...unless it is sticky", PRTE_SUCCESS == prte_bootstrap_parse(&cfg));
+    prte_bootstrap_config_free(&cfg);
+    chmod(dir, 0700);
+
+    /* a node list in a file of its own */
+    fp = fopen(list, "w");
+    if (NULL != fp) {
+        fprintf(fp, "ln1\nln2\n");
+        fclose(fp);
+    }
+    chmod(list, 0644);
+    CHECK("bootfile: a node list file only its owner can write is read",
+          PRTE_SUCCESS == boot_nodes(dir, spec, &cfg) && nodes_are(&cfg, "ln1,ln2"));
+    prte_bootstrap_config_free(&cfg);
+    chmod(list, 0666);
+    CHECK("bootfile: one anyone can write is refused", PRTE_SUCCESS != boot_nodes(dir, spec, &cfg));
+    prte_bootstrap_config_free(&cfg);
+    chmod(list, 0644);
+
+    /* owned by another user - only root can make one */
+    if (0 == geteuid()) {
+        CHECK("bootfile: prte.conf owned by another user is refused",
+              0 == chown(conf, 1, 1) && PRTE_SUCCESS != prte_bootstrap_parse(&cfg));
+        prte_bootstrap_config_free(&cfg);
+        CHECK("bootfile: prte.conf given back", 0 == chown(conf, 0, 0));
+        CHECK("bootfile: a directory owned by another user is refused",
+              0 == chown(dir, 1, 1) && PRTE_SUCCESS != prte_bootstrap_parse(&cfg));
+        prte_bootstrap_config_free(&cfg);
+        CHECK("bootfile: the directory given back", 0 == chown(dir, 0, 0));
+        /* the owner of the library we run, or of a directory above it,
+         * could have replaced it: an install one user made for others, a
+         * build tree root runs */
+        {
+            uid_t lowner = library_owner();
+
+            if (0 != lowner) {
+                CHECK("bootfile: as root, prte.conf and its directory owned by the library's "
+                      "owner are read",
+                      0 == chown(conf, lowner, (gid_t) -1) &&
+                          0 == chown(dir, lowner, (gid_t) -1) &&
+                          PRTE_SUCCESS == prte_bootstrap_parse(&cfg));
+                prte_bootstrap_config_free(&cfg);
+                CHECK("bootfile: given back to root",
+                      0 == chown(conf, 0, 0) && 0 == chown(dir, 0, 0));
+            } else {
+                fprintf(stdout, "  SKIP bootfile: the library owner's files (everything above "
+                                "the library is root's)\n");
+            }
+        }
+    } else {
+        fprintf(stdout, "  SKIP bootfile: another user's files (needs root)\n");
+    }
+
+    prte_install_dirs.sysconfdir = savedir;
+    unlink(conf);
+    unlink(list);
+    rmdir(dir);
+    free(conf);
+    free(list);
+    free(spec);
+    free(real);
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_bootstrap_file_refused\n");
+    }
+    return failures;
 }
 
 static bool nodes_are(prte_bootstrap_config_t *cfg, const char *expected)
@@ -618,6 +842,98 @@ static int test_hnp_dedup(void)
     CHECK("hnp: counted once", 12 == prte_ras_base.total_slots_alloc);
     CHECK("hnp: marked allocated", prte_hnp_is_allocated);
 
+    return failures;
+}
+
+/*
+ * An allocation is where a resource manager's names enter the system, so
+ * node_insert puts them in the form every comparison expects - without
+ * their domain, unless prte_keep_fqdn_hostnames - BEFORE it compares any.
+ * It used to shorten a name only once it had decided the node was new:
+ *
+ *  - a PBS node file naming the HNP's node "n01.cluster.org", on a host
+ *    whose gethostname() says "n01", was not taken for the HNP's node, went
+ *    into the pool a second time, and had a daemon started beside the HNP
+ *    that nothing was ever launched through;
+ *  - "--add-host n02.cluster.org" on a DVM that already held "n02" missed
+ *    the pool entry the same way and added a second "n02".
+ *
+ * Neither needs a name resolved: prte_do_not_resolve is on here.
+ */
+static int test_insert_fqdn_at_entry(void)
+{
+    int failures = 0;
+    pmix_list_t nodes;
+    prte_node_t *hnp, *nd;
+    char *save;
+    char **save_aliases;
+    bool save_resolve, save_keep;
+    int before, rc;
+
+    hnp = (prte_node_t *) pmix_pointer_array_get_item(prte_node_pool, 0);
+    CHECK("entry: node at index 0", NULL != hnp);
+    if (NULL == hnp) {
+        return failures;
+    }
+
+    /* this node goes by its short name and has no qualified alias - as on
+     * a host whose gethostname() returns the short one - and the pool's
+     * entry for it is named that way */
+    save = prte_process_info.nodename;
+    save_aliases = prte_process_info.aliases;
+    save_resolve = prte_do_not_resolve;
+    save_keep = prte_keep_fqdn_hostnames;
+    prte_process_info.nodename = strdup(hnp->name);
+    prte_process_info.aliases = NULL;
+    prte_do_not_resolve = true;
+    prte_keep_fqdn_hostnames = false;
+
+    /* the allocation names this node with its domain */
+    before = pool_count();
+    prte_ras_base.total_slots_alloc = 0;
+    PMIX_CONSTRUCT(&nodes, pmix_list_t);
+    nd = mknode(&nodes, "x", 7);
+    free(nd->name);
+    pmix_asprintf(&nd->name, "%s.cluster.test", hnp->name);
+    rc = prte_ras_base_node_insert(&nodes, NULL);
+    PMIX_DESTRUCT(&nodes);
+    CHECK("entry: hnp rc", PRTE_SUCCESS == rc);
+    CHECK("entry: the qualified hnp entry is the hnp's node", pool_count() == before);
+    CHECK("entry: the hnp's node takes its slots", 7 == hnp->slots);
+    CHECK("entry: and counts them once", 7 == prte_ras_base.total_slots_alloc);
+
+    /* a node the pool holds by its short name, named again with a domain */
+    PMIX_CONSTRUCT(&nodes, pmix_list_t);
+    mknode(&nodes, "unittest-entry-n02", 2);
+    rc = prte_ras_base_node_insert(&nodes, NULL);
+    PMIX_DESTRUCT(&nodes);
+    CHECK("entry: short node rc", PRTE_SUCCESS == rc);
+    before = pool_count();
+    PMIX_CONSTRUCT(&nodes, pmix_list_t);
+    mknode(&nodes, "unittest-entry-n02.cluster.test", 2);
+    rc = prte_ras_base_node_insert(&nodes, NULL);
+    PMIX_DESTRUCT(&nodes);
+    CHECK("entry: qualified duplicate rc", PRTE_SUCCESS == rc);
+    CHECK("entry: the qualified name is the node the pool holds", pool_count() == before);
+
+    /* kept whole, the two are different names - and different nodes */
+    prte_keep_fqdn_hostnames = true;
+    PMIX_CONSTRUCT(&nodes, pmix_list_t);
+    mknode(&nodes, "unittest-entry-n02.other.test", 2);
+    rc = prte_ras_base_node_insert(&nodes, NULL);
+    PMIX_DESTRUCT(&nodes);
+    CHECK("entry: kept rc", PRTE_SUCCESS == rc);
+    CHECK("entry: a kept qualified name is a node of its own", pool_count() == before + 1);
+    nd = prte_node_match(NULL, "unittest-entry-n02.other.test");
+    CHECK("entry: and keeps its name whole",
+          NULL != nd && 0 == strcmp(nd->name, "unittest-entry-n02.other.test"));
+
+    PMIx_Argv_free(prte_process_info.aliases);
+    free(prte_process_info.nodename);
+    prte_process_info.nodename = save;
+    prte_process_info.aliases = save_aliases;
+    prte_do_not_resolve = save_resolve;
+    prte_keep_fqdn_hostnames = save_keep;
     return failures;
 }
 
@@ -900,20 +1216,62 @@ static int test_pmix_gate(void)
         prte_ras_base_module_t *mod = (prte_ras_base_module_t *) module;
         pmix_list_t nodes;
 
-        /* it discovers nothing: this component forwards runtime requests to
-         * a scheduler and never contributes a node to initial discovery.
-         * Worth pinning because the query gate above now makes it the sole
-         * selected module whenever anyone points it at a scheduler, so this
-         * return is what sends the base to its local-node fallback rather
-         * than to another allocator. */
+        /* Ordinarily it discovers nothing: this component forwards runtime
+         * requests to a scheduler and contributes no node to initial
+         * discovery - not even hosts the command line named, which it
+         * reports rather than reads.  Worth pinning because the query gate
+         * above makes it the sole selected module whenever anyone points it
+         * at a scheduler, so this return is what sends the base to its
+         * local-node fallback rather than to another allocator.
+         *
+         * ras_pmix_seed_pool is the exception: the DVM then starts on the
+         * hosts named, as ras/hosts would read them, for the scheduler to
+         * allocate. */
         CHECK("pmix: has an allocate", NULL != mod->allocate);
         if (NULL != mod->allocate) {
+            prte_job_t *jdata;
+            prte_app_context_t *app;
+            prte_node_t *nd;
+            bool *seed = NULL;
+            int seedvar;
+
+            jdata = PMIX_NEW(prte_job_t);
+            app = PMIX_NEW(prte_app_context_t);
+            app->idx = pmix_pointer_array_add(jdata->apps, app);
+            jdata->num_apps = 1;
+
             PMIX_CONSTRUCT(&nodes, pmix_list_t);
-            CHECK("pmix: allocate contributes nothing",
-                  PRTE_ERR_TAKE_NEXT_OPTION == mod->allocate(NULL, &nodes));
-            CHECK("pmix: allocate leaves the list empty",
+            CHECK("pmix: allocate with no hosts contributes nothing",
+                  PRTE_ERR_TAKE_NEXT_OPTION == mod->allocate(jdata, &nodes));
+            CHECK("pmix: ... and leaves the list empty",
                   0 == pmix_list_get_size(&nodes));
+
+            prte_set_attribute(&app->attributes, PRTE_APP_DASH_HOST, PRTE_ATTR_GLOBAL,
+                               "seed-a:2,seed-b:2", PMIX_STRING);
+            CHECK("pmix: allocate does not read --host unless seeding",
+                  PRTE_ERR_TAKE_NEXT_OPTION == mod->allocate(jdata, &nodes));
+            CHECK("pmix: ... and leaves the list empty",
+                  0 == pmix_list_get_size(&nodes));
+
+            seedvar = pmix_mca_base_var_find("prte", "ras", "pmix", "seed_pool");
+            if (0 > seedvar ||
+                PMIX_SUCCESS != pmix_mca_base_var_get_value(seedvar, &seed, NULL, NULL) ||
+                NULL == seed) {
+                CHECK("pmix: ras_pmix_seed_pool is registered", false);
+            } else {
+                *seed = true;
+                rc = mod->allocate(jdata, &nodes);
+                *seed = false;
+                CHECK("pmix: seeding reads --host", PRTE_SUCCESS == rc);
+                CHECK("pmix: ... every host named", 2 == pmix_list_get_size(&nodes));
+                PMIX_LIST_FOREACH(nd, &nodes, prte_node_t) {
+                    CHECK("pmix: ... by name",
+                          0 == strcmp(nd->name, "seed-a") || 0 == strcmp(nd->name, "seed-b"));
+                    CHECK("pmix: ... with its slots", 2 == nd->slots);
+                }
+            }
             PMIX_LIST_DESTRUCT(&nodes);
+            PMIX_RELEASE(jdata);
         }
 
         /* init() must hand the component's connection parameters to the code
@@ -982,6 +1340,71 @@ static int test_pmix_gate(void)
                   PMIX_ERR_UNREACH == mod->modify(req));
             PMIX_RELEASE(req);
             prte_pmix_server_globals.scheduler_lookup_done = saved;
+        }
+
+        /* With a scheduler, modify() sends it a relay copy of the request -
+         * the requester's PMIX_USERID and PMIX_GRPID renamed to their
+         * PMIX_ORIGIN_ forms, and PMIX_REQUESTOR added - and the request
+         * itself must keep its own info. The request is completed here once
+         * the scheduler answers, and a release by allocation id checks the
+         * requester's PMIX_USERID there: when modify() pointed the request
+         * at the copy, that check found none, and the release was refused
+         * PMIX_ERR_NO_PERMISSIONS after the scheduler had made it.
+         *
+         * A scheduler that is connected and already the primary server lets
+         * prte_pmix_set_scheduler() succeed without going near PMIx; the
+         * send itself then fails, since this process is connected to
+         * nothing, and that is the point at which the old code had already
+         * repointed the request. */
+        if (NULL != mod->modify) {
+            prte_pmix_server_req_t *req;
+            bool saved_connected = prte_pmix_server_globals.scheduler_connected;
+            bool saved_primary_set = prte_pmix_server_globals.primary_server_set;
+            pmix_proc_t saved_sched, saved_primary;
+            pmix_info_t *info;
+            uint32_t uid = 4242, gid = 4343, got = 0;
+            bool sawuid = false, sawreq = false;
+            size_t n;
+
+            PMIX_XFER_PROCID(&saved_sched, &prte_pmix_server_globals.scheduler);
+            PMIX_XFER_PROCID(&saved_primary, &prte_pmix_server_globals.primary_server);
+            PMIX_LOAD_PROCID(&prte_pmix_server_globals.scheduler, "test-scheduler", 0);
+            PMIX_XFER_PROCID(&prte_pmix_server_globals.primary_server,
+                             &prte_pmix_server_globals.scheduler);
+            prte_pmix_server_globals.scheduler_connected = true;
+            prte_pmix_server_globals.primary_server_set = true;
+
+            PMIX_INFO_CREATE(info, 3);
+            PMIX_INFO_LOAD(&info[0], PMIX_ALLOC_ID, "test-alloc", PMIX_STRING);
+            PMIX_INFO_LOAD(&info[1], PMIX_USERID, &uid, PMIX_UINT32);
+            PMIX_INFO_LOAD(&info[2], PMIX_GRPID, &gid, PMIX_UINT32);
+            req = PMIX_NEW(prte_pmix_server_req_t);
+            req->allocdir = PMIX_ALLOC_RELEASE;
+            req->info = info;
+            req->ninfo = 3;
+            req->copy = true;
+
+            CHECK("pmix: modify does not report a send that failed",
+                  PMIX_SUCCESS != mod->modify(req));
+            CHECK("pmix: modify leaves the request its own info",
+                  info == req->info && 3 == req->ninfo);
+            for (n = 0; NULL != req->info && n < req->ninfo; n++) {
+                if (PMIx_Check_key(req->info[n].key, PMIX_USERID) &&
+                    PMIX_SUCCESS == PMIx_Value_get_number(&req->info[n].value, &got,
+                                                          PMIX_UINT32)) {
+                    sawuid = (uid == got);
+                } else if (PMIx_Check_key(req->info[n].key, PMIX_REQUESTOR)) {
+                    sawreq = true;
+                }
+            }
+            CHECK("pmix: the request keeps the requester's PMIX_USERID", sawuid);
+            CHECK("pmix: the request is not given the scheduler's PMIX_REQUESTOR", !sawreq);
+            PMIX_RELEASE(req);
+
+            prte_pmix_server_globals.scheduler_connected = saved_connected;
+            prte_pmix_server_globals.primary_server_set = saved_primary_set;
+            PMIX_XFER_PROCID(&prte_pmix_server_globals.scheduler, &saved_sched);
+            PMIX_XFER_PROCID(&prte_pmix_server_globals.primary_server, &saved_primary);
         }
     }
 
@@ -1065,6 +1488,167 @@ static int test_hosts_empty_hostfile(void)
 
     if (0 == failures) {
         fprintf(stdout, "PASSED test_hosts_empty_hostfile\n");
+    }
+    return failures;
+}
+
+/*
+ * ras/hosts modify(): the hostfile an allocation request names with
+ * PMIX_ADD_HOSTFILE.
+ *
+ * It is read on the master's progress thread, so it is opened the way the
+ * other hostfile readers open one - non-blocking, and only a regular file
+ * is read. A bare fopen() of a FIFO with no writer never returned, which
+ * left the progress thread blocked; the alarm turns a regression of that
+ * into a failure rather than a hang. Each host's name, and the user before
+ * an '@', must be a name a host or user can have, as on a --host list.
+ */
+/* An add-hostfile request: one of our own when uid is PRTE_INVALID_UID,
+ * otherwise from a requester PMIx says is uid */
+static pmix_status_t hosts_add_hostfile_as(prte_ras_base_module_t *mod, const char *path,
+                                           uid_t uid)
+{
+    prte_pmix_server_req_t *req;
+    pmix_status_t rc;
+    uint32_t id = (uint32_t) uid;
+
+    req = PMIX_NEW(prte_pmix_server_req_t);
+    req->ninfo = (PRTE_INVALID_UID == uid) ? 1 : 2;
+    req->info = PMIx_Info_create(req->ninfo);
+    PMIX_INFO_LOAD(&req->info[0], PMIX_ADD_HOSTFILE, path, PMIX_STRING);
+    if (PRTE_INVALID_UID == uid) {
+        PMIX_LOAD_PROCID(&req->tproc, PRTE_PROC_MY_NAME->nspace, PRTE_PROC_MY_NAME->rank);
+    } else {
+        PMIX_LOAD_PROCID(&req->tproc, "unit-test-addhf-tool", 0);
+        PMIX_INFO_LOAD(&req->info[1], PMIX_USERID, &id, PMIX_UINT32);
+    }
+    rc = mod->modify(req);
+    PMIX_RELEASE(req);
+    return rc;
+}
+
+static pmix_status_t hosts_add_hostfile(prte_ras_base_module_t *mod, const char *path)
+{
+    return hosts_add_hostfile_as(mod, path, PRTE_INVALID_UID);
+}
+
+static int write_hostfile(const char *path, const char *content)
+{
+    FILE *fp = fopen(path, "w");
+
+    if (NULL == fp) {
+        return -1;
+    }
+    fputs(content, fp);
+    return fclose(fp);
+}
+
+static int test_hosts_add_hostfile(void)
+{
+    int failures = 0;
+    pmix_mca_base_component_t *comp;
+    pmix_mca_base_module_t *module = NULL;
+    prte_ras_base_module_t *mod;
+    int pri = -1;
+    char dir[] = "/tmp/prte-ras-addhf-XXXXXX";
+    char *path = NULL;
+    size_t n;
+    struct {
+        const char *content;
+        bool accepted;
+    } cases[] = {
+        {"prte-unit-test-hnp\n", true},
+        {"prte-unit-test-hnp slots=1\n", true},
+        /* an account to reach the host as is refused, from anyone */
+        {"someuser@prte-unit-test-hnp\n", false},
+        {"# a comment\n\n  prte-unit-test-hnp\n", true},
+        {"bad$name\n", false},
+        {"-oops\n", false},
+        {"\"quoted\"\n", false},
+        {"someuser@\n", false},
+        {"@prte-unit-test-hnp\n", false},
+        {"bad;user@prte-unit-test-hnp\n", false},
+        {"-l@prte-unit-test-hnp\n", false},
+        {"prte-unit-test-hnp\nok-host\nnot`ok\n", false},
+    };
+
+    comp = find_ras_component("hosts");
+    if (NULL == comp || NULL == comp->pmix_mca_query_component ||
+        PRTE_SUCCESS != comp->pmix_mca_query_component(&module, &pri) || NULL == module) {
+        fprintf(stdout, "SKIP test_hosts_add_hostfile: ras/hosts not found\n");
+        return 0;
+    }
+    mod = (prte_ras_base_module_t *) module;
+    CHECK("addhf: has a modify", NULL != mod->modify);
+    if (NULL == mod->modify || NULL == mkdtemp(dir)) {
+        return failures + 1;
+    }
+
+    /* a FIFO with no writer: refused, and at once */
+    pmix_asprintf(&path, "%s/fifo", dir);
+    CHECK("addhf: mkfifo", 0 == mkfifo(path, 0600));
+    alarm(30);
+    CHECK("addhf: a FIFO is refused",
+          PMIX_OPERATION_SUCCEEDED != hosts_add_hostfile(mod, path));
+    alarm(0);
+    unlink(path);
+    free(path);
+
+    /* a directory */
+    CHECK("addhf: a directory is refused",
+          PMIX_OPERATION_SUCCEEDED != hosts_add_hostfile(mod, dir));
+
+    /* a path that is not there */
+    pmix_asprintf(&path, "%s/nosuch", dir);
+    CHECK("addhf: a missing file is refused",
+          PMIX_OPERATION_SUCCEEDED != hosts_add_hostfile(mod, path));
+    free(path);
+
+    /* the names in the file. Every accepted case names only the HNP's node,
+     * which is already in the pool, so nothing is inserted */
+    pmix_asprintf(&path, "%s/hostfile", dir);
+    for (n = 0; n < sizeof(cases) / sizeof(cases[0]); n++) {
+        char label[128];
+        pmix_status_t rc;
+
+        if (0 != write_hostfile(path, cases[n].content)) {
+            CHECK("addhf: write hostfile", false);
+            continue;
+        }
+        rc = hosts_add_hostfile(mod, path);
+        snprintf(label, sizeof(label), "addhf: %s %s", cases[n].accepted ? "accepts" : "refuses",
+                 cases[n].content);
+        if (cases[n].accepted) {
+            CHECK(label, PMIX_OPERATION_SUCCEEDED == rc);
+        } else {
+            CHECK(label, PMIX_OPERATION_SUCCEEDED != rc);
+        }
+    }
+    /* A file of hosts is read as whoever named it - and an account to reach
+     * a host as is refused even from our own user, who may otherwise name
+     * any host */
+    CHECK("addhf: write hostfile", 0 == write_hostfile(path, "someuser@prte-unit-test-hnp\n"));
+    CHECK("addhf: not even our own user may name an account",
+          PMIX_ERR_BAD_PARAM == hosts_add_hostfile_as(mod, path, prte_process_info.euid));
+    CHECK("addhf: write hostfile", 0 == write_hostfile(path, "prte-unit-test-hnp\n"));
+    CHECK("addhf: our own user may name the host",
+          PMIX_OPERATION_SUCCEEDED == hosts_add_hostfile_as(mod, path, prte_process_info.euid));
+    /* another user's request is read as that user, which a process not
+     * running as root cannot become - so here the file cannot be opened
+     * for it at all, login or not */
+    if (0 != prte_process_info.euid) {
+        CHECK("addhf: write hostfile", 0 == write_hostfile(path, "prte-unit-test-hnp\n"));
+        CHECK("addhf: another user's file is not read as us",
+              PMIX_OPERATION_SUCCEEDED
+                  != hosts_add_hostfile_as(mod, path, prte_process_info.euid + 1));
+    }
+    unlink(path);
+    free(path);
+    rmdir(dir);
+
+
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_hosts_add_hostfile\n");
     }
     return failures;
 }
@@ -1242,6 +1826,15 @@ static int test_slurm_allocation(void)
             i++;
         }
         PMIX_LIST_DESTRUCT(&nodes);
+        /* the job is the user salloc/prte ran as, and its session says so */
+        {
+            prte_session_t *ss = prte_get_session_object(20010);
+
+            CHECK("slurm allocate: the job's session is recorded", NULL != ss);
+            CHECK("slurm allocate: ...as our own user's",
+                  NULL != ss && prte_process_info.euid == ss->owner_uid &&
+                  prte_process_info.egid == ss->owner_gid);
+        }
     }
 
     /* The jobid reaches scontrol/sbatch command lines, so it is a taint
@@ -1453,6 +2046,8 @@ static int mkhostfile_and_activate(const char *path, const char *content,
  */
 static pmix_status_t resize_status;
 static bool resize_answered;
+/* the answered request's submit time, read before it is released */
+static struct timeval resize_submitted;
 
 static void resize_cb(pmix_status_t status, pmix_info_t *info, size_t ninfo,
                       void *cbdata, pmix_release_cbfunc_t release_fn,
@@ -1463,6 +2058,7 @@ static void resize_cb(pmix_status_t status, pmix_info_t *info, size_t ninfo,
 
     resize_status = status;
     resize_answered = true;
+    resize_submitted = req->submitted;
     /* release_fn thread-shifts the release onto an event base nothing runs
      * in a unit test, so drop the request here instead */
     PMIX_RELEASE(req);
@@ -1486,6 +2082,31 @@ static pmix_status_t resize_request(pmix_alloc_directive_t dir, bool with_nodes)
     resize_status = PMIX_SUCCESS;
     prte_ras_base_modify(0, 0, req);
     return resize_answered ? resize_status : PMIX_ERR_TIMEOUT;
+}
+
+/* prte_ras_base_modify stamps a request with the time it received it,
+ * before anything can refuse it. */
+static int test_modify_stamps_submit_time(void)
+{
+    int failures = 0;
+    bool saved_elastic = prte_elastic_mode;
+    struct timeval before, after;
+
+    prte_elastic_mode = false;
+    fprintf(stdout, "-- the next test refuses a size change; the messages it "
+                    "prints are expected --\n");
+    gettimeofday(&before, NULL);
+    (void) resize_request(PMIX_ALLOC_EXTEND, true);
+    gettimeofday(&after, NULL);
+    CHECK("submit time: a request is stamped when the master receives it",
+          resize_answered && !timercmp(&before, &resize_submitted, >) &&
+              !timercmp(&resize_submitted, &after, >));
+    prte_elastic_mode = saved_elastic;
+
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_modify_stamps_submit_time\n");
+    }
+    return failures;
 }
 
 static int test_resize_requires_elastic(void)
@@ -1843,21 +2464,21 @@ static int test_activate_nodes(void)
     /* naming nothing at all is a bad request, not an empty success: a
      * requester that meant "everything" says so with "+all" */
     CHECK("activate_nodes: nothing named is refused",
-          PRTE_ERR_BAD_PARAM == prte_ras_base_activate_nodes(NULL, NULL, &n));
+          PRTE_ERR_BAD_PARAM == prte_ras_base_activate_nodes(NULL, NULL, NULL, 0, &n));
     CHECK("activate_nodes: refusal reports no activation", 0 == n);
     CHECK("activate_nodes: an empty spec is the same as none",
-          PRTE_ERR_BAD_PARAM == prte_ras_base_activate_nodes("", "", &n));
+          PRTE_ERR_BAD_PARAM == prte_ras_base_activate_nodes("", "", NULL, 0, &n));
 
     /* the host specification alone */
     CHECK("activate_nodes: host spec accepted",
-          PRTE_SUCCESS == prte_ras_base_activate_nodes("actn-idle1", NULL, &n));
+          PRTE_SUCCESS == prte_ras_base_activate_nodes("actn-idle1", NULL, NULL, 0, &n));
     CHECK("activate_nodes: it marked the node", PRTE_NODE_STATE_ADDED == idle1->state);
     CHECK("activate_nodes: and counted it", 1 == n);
 
     /* a node already marked is met, and counts for nothing: there is no
      * second daemon to launch, so no completion to wait for */
     CHECK("activate_nodes: re-naming a marked node succeeds",
-          PRTE_SUCCESS == prte_ras_base_activate_nodes("actn-idle1", NULL, &n));
+          PRTE_SUCCESS == prte_ras_base_activate_nodes("actn-idle1", NULL, NULL, 0, &n));
     CHECK("activate_nodes: with nothing left to activate", 0 == n);
 
     /* the hostfile as its own argument - the form only the PMIx directive
@@ -1868,7 +2489,7 @@ static int test_activate_nodes(void)
         return failures + 1;
     }
     CHECK("activate_nodes: hostfile argument accepted",
-          PRTE_SUCCESS == prte_ras_base_activate_nodes(NULL, hf1, &n));
+          PRTE_SUCCESS == prte_ras_base_activate_nodes(NULL, hf1, NULL, 0, &n));
     CHECK("activate_nodes: the file's node was marked",
           PRTE_NODE_STATE_ADDED == idle1->state);
     CHECK("activate_nodes: and counted", 1 == n);
@@ -1876,7 +2497,7 @@ static int test_activate_nodes(void)
     /* both arguments together, each naming a different node */
     idle1->state = PRTE_NODE_STATE_UP;
     CHECK("activate_nodes: host spec and hostfile together",
-          PRTE_SUCCESS == prte_ras_base_activate_nodes("actn-idle2", hf1, &n));
+          PRTE_SUCCESS == prte_ras_base_activate_nodes("actn-idle2", hf1, NULL, 0, &n));
     CHECK("activate_nodes: both nodes marked",
           PRTE_NODE_STATE_ADDED == idle1->state &&
           PRTE_NODE_STATE_ADDED == idle2->state);
@@ -1892,7 +2513,7 @@ static int test_activate_nodes(void)
     }
     pmix_asprintf(&both, "%s,%s", hf1, hf2);
     CHECK("activate_nodes: a comma-delimited hostfile list",
-          PRTE_SUCCESS == prte_ras_base_activate_nodes(NULL, both, &n));
+          PRTE_SUCCESS == prte_ras_base_activate_nodes(NULL, both, NULL, 0, &n));
     CHECK("activate_nodes: every file's node marked",
           PRTE_NODE_STATE_ADDED == idle1->state &&
           PRTE_NODE_STATE_ADDED == idle2->state);
@@ -1903,8 +2524,8 @@ static int test_activate_nodes(void)
     idle1->state = PRTE_NODE_STATE_UP;
     idle2->state = PRTE_NODE_STATE_UP;
     CHECK("activate_nodes: an unknown host is refused",
-          PRTE_ERR_SILENT == prte_ras_base_activate_nodes("actn-idle1,actn-nosuch",
-                                                          NULL, &n));
+          PRTE_ERR_SILENT == prte_ras_base_activate_nodes("actn-idle1,actn-nosuch", NULL,
+                                                          NULL, 0, &n));
     CHECK("activate_nodes: nothing was marked by the refused spec",
           PRTE_NODE_STATE_UP == idle1->state);
     CHECK("activate_nodes: and nothing counted", 0 == n);
@@ -1915,7 +2536,7 @@ static int test_activate_nodes(void)
         return failures + 1;
     }
     CHECK("activate_nodes: an unknown host in the hostfile is refused",
-          PRTE_ERR_SILENT == prte_ras_base_activate_nodes("actn-idle1", hf2, &n));
+          PRTE_ERR_SILENT == prte_ras_base_activate_nodes("actn-idle1", hf2, NULL, 0, &n));
     CHECK("activate_nodes: the host spec's node was not marked either",
           PRTE_NODE_STATE_UP == idle1->state);
 
@@ -2152,6 +2773,909 @@ static int test_teardown_reservation(void)
     return failures;
 }
 
+/* An allocation request as prte_ras_base_modify receives it: the info
+ * array is the request's own, as one relayed from a peer is. uid/gid of
+ * UINT32_MAX leave PMIX_USERID/PMIX_GRPID out. */
+static prte_pmix_server_req_t *mkalloc_req(pmix_alloc_directive_t dir,
+                                           uint32_t ruid, uint32_t rgid,
+                                           const pmix_info_t *extra, size_t nextra)
+{
+    prte_pmix_server_req_t *req = PMIX_NEW(prte_pmix_server_req_t);
+    size_t n = 0, k;
+
+    req->allocdir = dir;
+    PMIX_INFO_CREATE(req->info, nextra + 2);
+    if (UINT32_MAX != ruid) {
+        PMIX_INFO_LOAD(&req->info[n++], PMIX_USERID, &ruid, PMIX_UINT32);
+    }
+    if (UINT32_MAX != rgid) {
+        PMIX_INFO_LOAD(&req->info[n++], PMIX_GRPID, &rgid, PMIX_UINT32);
+    }
+    for (k = 0; k < nextra; k++) {
+        PMIX_INFO_XFER(&req->info[n++], &extra[k]);
+    }
+    req->ninfo = n;
+    req->copy = true;
+    return req;
+}
+
+/* the PMIX_ALLOC_UID/GID the request now carries, or false if either is
+ * missing */
+static bool req_owner(prte_pmix_server_req_t *req, uint32_t *uid, uint32_t *gid)
+{
+    size_t n;
+    bool hu = false, hg = false;
+
+    for (n = 0; n < req->ninfo; n++) {
+        if (PMIx_Check_key(req->info[n].key, PMIX_ALLOC_UID) &&
+            PMIX_UINT32 == req->info[n].value.type) {
+            *uid = req->info[n].value.data.uint32;
+            hu = true;
+        } else if (PMIx_Check_key(req->info[n].key, PMIX_ALLOC_GID) &&
+                   PMIX_UINT32 == req->info[n].value.type) {
+            *gid = req->info[n].value.data.uint32;
+            hg = true;
+        }
+    }
+    return hu && hg;
+}
+
+static int test_alloc_owner(void)
+{
+    int failures = 0;
+    prte_pmix_server_req_t *req;
+    pmix_info_t x[3];
+    uint32_t me = (uint32_t) prte_process_info.euid;
+    uint32_t mygrp = (uint32_t) prte_process_info.egid;
+    uint32_t other = me + 1, root = 0;
+    /* a group no user is in: no system assigns one this high */
+    uint32_t nogrp = 3999999;
+    uint32_t uid, gid;
+    pmix_status_t rc;
+
+    /* naming nothing: the request is for its requester */
+    req = mkalloc_req(PMIX_ALLOC_NEW, me, mygrp, NULL, 0);
+    rc = prte_ras_base_alloc_owner(req);
+    CHECK("alloc_owner: a request naming no owner is accepted", PMIX_SUCCESS == rc);
+    CHECK("alloc_owner: and is for its requester",
+          req_owner(req, &uid, &gid) && me == uid && mygrp == gid);
+    /* the group was filled in, not asked for, so it is not shared with -
+     * see PRTE_SESSION_FLAG_GROUP_ACCESS */
+    CHECK("alloc_owner: a group filled in is not one named", !req->alloc_gid_named);
+    PMIX_RELEASE(req);
+
+    /* naming oneself */
+    PMIX_INFO_LOAD(&x[0], PMIX_ALLOC_UID, &me, PMIX_UINT32);
+    PMIX_INFO_LOAD(&x[1], PMIX_ALLOC_GID, &mygrp, PMIX_UINT32);
+    req = mkalloc_req(PMIX_ALLOC_EXTEND, me, mygrp, x, 2);
+    rc = prte_ras_base_alloc_owner(req);
+    CHECK("alloc_owner: a requester may name itself", PMIX_SUCCESS == rc);
+    CHECK("alloc_owner: and is left as named",
+          req_owner(req, &uid, &gid) && me == uid && mygrp == gid);
+    CHECK("alloc_owner: a group asked for is one named", req->alloc_gid_named);
+    PMIX_RELEASE(req);
+    PMIX_INFO_DESTRUCT(&x[0]);
+    PMIX_INFO_DESTRUCT(&x[1]);
+
+    /* a group it is not in */
+    PMIX_INFO_LOAD(&x[0], PMIX_ALLOC_GID, &nogrp, PMIX_UINT32);
+    req = mkalloc_req(PMIX_ALLOC_NEW, me, mygrp, x, 1);
+    rc = prte_ras_base_alloc_owner(req);
+    if (0 == me) {
+        CHECK("alloc_owner: root may name any group", PMIX_SUCCESS == rc);
+    } else {
+        CHECK("alloc_owner: a group the requester is not in is refused",
+              PMIX_ERR_NO_PERMISSIONS == rc);
+    }
+    PMIX_RELEASE(req);
+    PMIX_INFO_DESTRUCT(&x[0]);
+
+    /* another user */
+    if (0 != me) {
+        PMIX_INFO_LOAD(&x[0], PMIX_ALLOC_UID, &other, PMIX_UINT32);
+        PMIX_INFO_LOAD(&x[1], PMIX_ALLOC_GID, &mygrp, PMIX_UINT32);
+        req = mkalloc_req(PMIX_ALLOC_NEW, me, mygrp, x, 2);
+        rc = prte_ras_base_alloc_owner(req);
+        CHECK("alloc_owner: anyone but root may not name another user, "
+              "even the DVM's own", PMIX_ERR_NO_PERMISSIONS == rc);
+        PMIX_RELEASE(req);
+        PMIX_INFO_DESTRUCT(&x[0]);
+        PMIX_INFO_DESTRUCT(&x[1]);
+    }
+
+    /* root, on behalf of another user */
+    PMIX_INFO_LOAD(&x[0], PMIX_ALLOC_UID, &other, PMIX_UINT32);
+    PMIX_INFO_LOAD(&x[1], PMIX_ALLOC_GID, &nogrp, PMIX_UINT32);
+    req = mkalloc_req(PMIX_ALLOC_NEW, root, root, x, 2);
+    rc = prte_ras_base_alloc_owner(req);
+    CHECK("alloc_owner: root may name any user and group", PMIX_SUCCESS == rc);
+    CHECK("alloc_owner: and is left as named",
+          req_owner(req, &uid, &gid) && other == uid && nogrp == gid);
+    PMIX_RELEASE(req);
+    PMIX_INFO_DESTRUCT(&x[1]);
+    /* another user without a group would get root's */
+    req = mkalloc_req(PMIX_ALLOC_NEW, root, root, x, 1);
+    rc = prte_ras_base_alloc_owner(req);
+    CHECK("alloc_owner: another user named without a group is refused",
+          PMIX_ERR_BAD_PARAM == rc);
+    PMIX_RELEASE(req);
+    PMIX_INFO_DESTRUCT(&x[0]);
+
+    /* a value that is not a number */
+    PMIX_INFO_LOAD(&x[0], PMIX_ALLOC_UID, "me", PMIX_STRING);
+    req = mkalloc_req(PMIX_ALLOC_NEW, me, mygrp, x, 1);
+    rc = prte_ras_base_alloc_owner(req);
+    CHECK("alloc_owner: a mistyped owner is refused", PMIX_ERR_BAD_PARAM == rc);
+    PMIX_RELEASE(req);
+    PMIX_INFO_DESTRUCT(&x[0]);
+
+    /* a requester whose group is not known, naming none */
+    req = mkalloc_req(PMIX_ALLOC_NEW, me, UINT32_MAX, NULL, 0);
+    rc = prte_ras_base_alloc_owner(req);
+    CHECK("alloc_owner: no group to ask for is refused", PMIX_ERR_BAD_PARAM == rc);
+    PMIX_RELEASE(req);
+
+    /* a request we made ourselves names no requester: it is ours */
+    req = mkalloc_req(PMIX_ALLOC_NEW, UINT32_MAX, UINT32_MAX, NULL, 0);
+    rc = prte_ras_base_alloc_owner(req);
+    CHECK("alloc_owner: our own request is accepted", PMIX_SUCCESS == rc);
+    CHECK("alloc_owner: and is for our own user",
+          req_owner(req, &uid, &gid) && me == uid && mygrp == gid);
+    PMIX_RELEASE(req);
+
+    /* what allocates nothing is left alone */
+    req = mkalloc_req(PMIX_ALLOC_RELEASE, me, mygrp, NULL, 0);
+    rc = prte_ras_base_alloc_owner(req);
+    CHECK("alloc_owner: a release is left alone",
+          PMIX_SUCCESS == rc && !req_owner(req, &uid, &gid));
+    PMIX_RELEASE(req);
+    PMIX_INFO_LOAD(&x[0], PMIX_ADD_HOST, "node01", PMIX_STRING);
+    req = mkalloc_req(PMIX_ALLOC_EXTEND, me, mygrp, x, 1);
+    rc = prte_ras_base_alloc_owner(req);
+    CHECK("alloc_owner: an --add-host request is left alone",
+          PMIX_SUCCESS == rc && !req_owner(req, &uid, &gid));
+    PMIX_RELEASE(req);
+    PMIX_INFO_DESTRUCT(&x[0]);
+
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_alloc_owner\n");
+    }
+    return failures;
+}
+
+/* The time an allocation request asks for, with no scheduler to decide it.
+ *
+ * Nothing on the allocation path used to read PMIX_ALLOC_TIME, so an EXTEND
+ * that asked only for time found no node list, grew nothing and answered
+ * success - and the session's limit was what it had been. The DVM now serves
+ * the time itself, and a limit set by those who decide what the DVM's
+ * sessions hold (PRTE_SESSION_FLAG_LIMIT_HELD) is not the owner's to change,
+ * while one the owner set is. An extend that asks for nothing is an error.
+ *
+ * An extension's time is added to what the limit has left: it extends the
+ * limit, it does not replace it. An allocation with no limit has no end to
+ * move, and keeps none. A second may pass between setting a limit and
+ * extending it, so a limit is checked to within that second (near()). */
+static bool near(const prte_session_t *s, long secs)
+{
+    return NULL != s->timer && secs - 1 <= (long) s->timeout.tv_sec &&
+           (long) s->timeout.tv_sec <= secs;
+}
+
+/* A request changing an allocation's time: `dir` EXTEND or RELEASE, with
+ * `time` under `key` (PMIX_ALLOC_TIME or PMIX_ALLOC_TIME_LIMIT), if any */
+static pmix_status_t time_change(pmix_alloc_directive_t dir, uint32_t ruid, uint32_t rgid,
+                                 uint32_t ouid, uint32_t ogid, const char *aid,
+                                 const char *key, const char *time)
+{
+    prte_pmix_server_req_t *req;
+    pmix_info_t x[4];
+    size_t nx = 0, k;
+    pmix_status_t rc;
+
+    PMIX_INFO_LOAD(&x[nx++], PMIX_ALLOC_UID, &ouid, PMIX_UINT32);
+    PMIX_INFO_LOAD(&x[nx++], PMIX_ALLOC_GID, &ogid, PMIX_UINT32);
+    PMIX_INFO_LOAD(&x[nx++], PMIX_ALLOC_ID, aid, PMIX_STRING);
+    if (NULL != time) {
+        PMIX_INFO_LOAD(&x[nx++], key, time, PMIX_STRING);
+    }
+    req = mkalloc_req(dir, ruid, rgid, x, nx);
+    req->pstatus = PMIX_SUCCESS;
+    prte_ras_base_complete_request(req);
+    rc = req->pstatus;
+    PMIX_RELEASE(req);
+    for (k = 0; k < nx; k++) {
+        PMIX_INFO_DESTRUCT(&x[k]);
+    }
+    return rc;
+}
+
+static pmix_status_t time_extend(uint32_t ruid, uint32_t rgid, uint32_t ouid, uint32_t ogid,
+                                 const char *aid, const char *time)
+{
+    return time_change(PMIX_ALLOC_EXTEND, ruid, rgid, ouid, ogid, aid, PMIX_ALLOC_TIME, time);
+}
+
+static int test_alloc_time(void)
+{
+    int failures = 0;
+    prte_session_t *s;
+    uint32_t me = (uint32_t) prte_process_info.euid;
+    uint32_t mygrp = (uint32_t) prte_process_info.egid;
+    /* an ordinary user: not root, not us */
+    uint32_t user = (0 == me) ? 4242 : me + 1;
+    uint32_t ugrp = 4242;
+    bool saved_owned = prte_ras_base.scheduler_owned;
+    const char *aid = "prte-unit-test.4343";
+
+    prte_ras_base.scheduler_owned = false;
+    s = PMIX_NEW(prte_session_t);
+    s->session_id = 4343;
+    s->alloc_refid = strdup(aid);
+    s->flags |= PRTE_SESSION_FLAG_RESERVED;
+    s->owner_uid = (uid_t) user;
+    s->owner_gid = (gid_t) ugrp;
+    CHECK("alloc_time/register", PRTE_SUCCESS == prte_set_session_object(s));
+    PMIX_RETAIN(s);
+
+    CHECK("alloc_time: an allocation with no limit may be extended in time",
+          PMIX_SUCCESS == time_extend(user, ugrp, user, ugrp, aid, "60"));
+    CHECK("alloc_time: ...and keeps no limit", NULL == s->timer);
+
+    /* the limit the owner asked for with the allocation */
+    prte_pmix_server_session_set_limit(s, 60, false);
+    CHECK("alloc_time: the owner's limit is in force", near(s, 60));
+    CHECK("alloc_time: ...as the owner's own",
+          !PRTE_FLAG_TEST(s, PRTE_SESSION_FLAG_LIMIT_HELD));
+    CHECK("alloc_time: the owner may extend its own limit, which adds to it",
+          PMIX_SUCCESS == time_extend(user, ugrp, user, ugrp, aid, "90") && near(s, 150));
+
+    CHECK("alloc_time: an extend asking for nothing is refused",
+          PMIX_ERR_BAD_PARAM == time_extend(user, ugrp, user, ugrp, aid, NULL));
+    CHECK("alloc_time: a time that is not one is refused",
+          PMIX_ERR_BAD_PARAM == time_extend(user, ugrp, user, ugrp, aid, "soon"));
+    CHECK("alloc_time: ...and changes nothing", near(s, 150));
+
+    /* our own user is one who may change the DVM */
+    CHECK("alloc_time: the DVM's user may extend the limit",
+          PMIX_SUCCESS == time_extend(me, mygrp, user, ugrp, aid, "120"));
+    CHECK("alloc_time: ...which the owner then does not hold",
+          PRTE_FLAG_TEST(s, PRTE_SESSION_FLAG_LIMIT_HELD) && near(s, 270));
+    fprintf(stdout, "-- the next case refuses an owner's change to a held limit;"
+                    " the message it prints is expected --\n");
+    CHECK("alloc_time: the owner may not change a limit it does not hold",
+          PMIX_ERR_NO_PERMISSIONS == time_extend(user, ugrp, user, ugrp, aid, "999"));
+    CHECK("alloc_time: ...which stays as it was", near(s, 270));
+    CHECK("alloc_time: the DVM's user may extend it again",
+          PMIX_SUCCESS == time_extend(me, mygrp, user, ugrp, aid, "30") && near(s, 300));
+
+    /* under a scheduler the scheduler decided the time, and says so with
+     * session control - the request's own value is not ours to apply */
+    prte_ras_base.scheduler_owned = true;
+    (void) time_extend(user, ugrp, user, ugrp, aid, "999");
+    CHECK("alloc_time: under a scheduler the request's time is not applied", near(s, 300));
+    CHECK("alloc_time: ...nor a release of time",
+          PMIX_SUCCESS == time_change(PMIX_ALLOC_RELEASE, me, mygrp, user, ugrp, aid,
+                                      PMIX_ALLOC_TIME, "100") &&
+          near(s, 300));
+    prte_ras_base.scheduler_owned = false;
+
+    /* time given back is taken off what the limit has left, and the
+     * allocation goes on: a release naming only time is not a release of
+     * the whole allocation */
+    CHECK("alloc_time: the DVM's user may release time, which is taken off",
+          PMIX_SUCCESS == time_change(PMIX_ALLOC_RELEASE, me, mygrp, user, ugrp, aid,
+                                      PMIX_ALLOC_TIME, "100") &&
+          near(s, 200));
+    CHECK("alloc_time: ...and the allocation goes on",
+          s == prte_get_session_object_from_id(aid));
+    CHECK("alloc_time: the owner may not release time from a limit it does not hold",
+          PMIX_ERR_NO_PERMISSIONS == time_change(PMIX_ALLOC_RELEASE, user, ugrp, user, ugrp, aid,
+                                                 PMIX_ALLOC_TIME, "10") &&
+          near(s, 200));
+#if defined(PMIX_ALLOC_TIME_LIMIT)
+    /* or the limit is set, longer or shorter, by either directive */
+    CHECK("alloc_time: an extend may set the limit outright",
+          PMIX_SUCCESS == time_change(PMIX_ALLOC_EXTEND, me, mygrp, user, ugrp, aid,
+                                      PMIX_ALLOC_TIME_LIMIT, "500") &&
+          near(s, 500));
+    CHECK("alloc_time: ...and so may a release",
+          PMIX_SUCCESS == time_change(PMIX_ALLOC_RELEASE, me, mygrp, user, ugrp, aid,
+                                      PMIX_ALLOC_TIME_LIMIT, "50") &&
+          near(s, 50));
+    CHECK("alloc_time: a new allocation has no limit yet to set",
+          PMIX_ERR_BAD_PARAM == time_change(PMIX_ALLOC_NEW, me, mygrp, user, ugrp, aid,
+                                            PMIX_ALLOC_TIME_LIMIT, "50"));
+#endif
+    /* taking off more than is left leaves none: the session is ended, on a
+     * fresh event, as its expiry would end it */
+    CHECK("alloc_time: releasing more time than is left ends the allocation now",
+          PMIX_SUCCESS == time_change(PMIX_ALLOC_RELEASE, me, mygrp, user, ugrp, aid,
+                                      PMIX_ALLOC_TIME, "999") &&
+          NULL != s->timer && 0 == s->timeout.tv_sec && s->expires <= time(NULL));
+
+    prte_ras_base_teardown_reservation(s, false);
+    CHECK("alloc_time: teardown disarms the limit", NULL == s->timer);
+    PMIX_RELEASE(s);
+    prte_ras_base.scheduler_owned = saved_owned;
+
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_alloc_time\n");
+    }
+    return failures;
+}
+
+/* Returning a reservation's nodes shrinks their daemons out of the DVM, for
+ * the scheduler or resource manager holding the allocation to have them back.
+ * With no scheduler there is nobody to give them to, and a DVM that is not
+ * elastic cannot shed a daemon: in either case the nodes go back to the
+ * general pool, with their daemons, whatever the teardown was asked to do.
+ * A release naming a reserved node, with no scheduler, likewise takes the
+ * node out of its reservation and leaves it in the DVM. */
+static prte_session_t *pool_resv(uint32_t id, const char *aid, prte_node_t **nd_out)
+{
+    prte_session_t *s;
+    prte_node_t *nd;
+    prte_proc_t *d;
+
+    s = PMIX_NEW(prte_session_t);
+    s->session_id = id;
+    s->alloc_refid = strdup(aid);
+    s->flags |= PRTE_SESSION_FLAG_RESERVED;
+    s->owner_uid = (uid_t) prte_process_info.euid;
+    s->owner_gid = (gid_t) prte_process_info.egid;
+    prte_set_session_object(s);
+
+    nd = PMIX_NEW(prte_node_t);
+    pmix_asprintf(&nd->name, "prte-unit-test-rtp-%u", (unsigned) id);
+    nd->state = PRTE_NODE_STATE_UP;
+    nd->slots = 1;
+    nd->index = pmix_pointer_array_add(prte_node_pool, nd);
+    /* a daemon of ours, not the master's own */
+    d = PMIX_NEW(prte_proc_t);
+    PMIX_LOAD_PROCID(&d->name, PRTE_PROC_MY_NAME->nspace, 7);
+    nd->daemon = d;
+    nd->session = s;
+    PMIX_RETAIN(nd);
+    pmix_pointer_array_add(s->nodes, nd);
+    *nd_out = nd;
+    return s;
+}
+
+static void pool_resv_done(prte_node_t *nd)
+{
+    pmix_pointer_array_set_item(prte_node_pool, nd->index, NULL);
+    PMIX_RELEASE(nd);
+}
+
+static int test_return_to_pool(void)
+{
+    int failures = 0;
+    bool saved_owned = prte_ras_base.scheduler_owned;
+    bool saved_elastic = prte_elastic_mode;
+    size_t ncamp = pmix_list_get_size(&prte_shrink_campaigns);
+    int fence = prte_dvm_launch_fence;
+    prte_session_t *s;
+    prte_node_t *nd;
+
+    /* no scheduler, elastic: nothing to return the nodes to */
+    prte_ras_base.scheduler_owned = false;
+    prte_elastic_mode = true;
+    s = pool_resv(4401, "prte-unit-test.4401", &nd);
+    prte_ras_base_teardown_reservation(s, true);
+    CHECK("return_to_pool: with no scheduler the node is unreserved", NULL == nd->session);
+    CHECK("return_to_pool: ...and keeps its daemon", NULL != nd->daemon);
+    CHECK("return_to_pool: ...and nothing is shrunk",
+          ncamp == pmix_list_get_size(&prte_shrink_campaigns) && fence == prte_dvm_launch_fence);
+    pool_resv_done(nd);
+
+    /* a scheduler, but a DVM that cannot change size */
+    prte_ras_base.scheduler_owned = true;
+    prte_elastic_mode = false;
+    s = pool_resv(4402, "prte-unit-test.4402", &nd);
+    prte_ras_base_teardown_reservation(s, true);
+    CHECK("return_to_pool: a fixed-size DVM unreserves the node", NULL == nd->session);
+    CHECK("return_to_pool: ...and keeps its daemon", NULL != nd->daemon);
+    CHECK("return_to_pool: ...and nothing is shrunk",
+          ncamp == pmix_list_get_size(&prte_shrink_campaigns) && fence == prte_dvm_launch_fence);
+    pool_resv_done(nd);
+
+    /* no scheduler: a release naming a reserved node unreserves it */
+    prte_ras_base.scheduler_owned = false;
+    prte_elastic_mode = true;
+    {
+        prte_pmix_server_req_t *req;
+        uint32_t me = (uint32_t) prte_process_info.euid;
+        uint32_t mygrp = (uint32_t) prte_process_info.egid;
+        pmix_info_t x[1];
+
+        s = pool_resv(4403, "prte-unit-test.4403", &nd);
+        PMIX_RETAIN(s);
+        PMIX_INFO_LOAD(&x[0], PMIX_ALLOC_NODE_LIST, nd->name, PMIX_STRING);
+        req = mkalloc_req(PMIX_ALLOC_RELEASE, me, mygrp, x, 1);
+        req->pstatus = PMIX_SUCCESS;
+        prte_ras_base_complete_request(req);
+        CHECK("return_to_pool: releasing a reserved node succeeds", PMIX_SUCCESS == req->pstatus);
+        CHECK("return_to_pool: ...takes it out of its reservation",
+              NULL == nd->session && NULL == pmix_pointer_array_get_item(s->nodes, 0));
+        CHECK("return_to_pool: ...and leaves it in the DVM",
+              NULL != nd->daemon && ncamp == pmix_list_get_size(&prte_shrink_campaigns) &&
+                  fence == prte_dvm_launch_fence);
+        PMIX_RELEASE(req);
+        PMIX_INFO_DESTRUCT(&x[0]);
+        prte_ras_base_teardown_reservation(s, false);
+        PMIX_RELEASE(s);
+        pool_resv_done(nd);
+    }
+
+    prte_ras_base.scheduler_owned = saved_owned;
+    prte_elastic_mode = saved_elastic;
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_return_to_pool\n");
+    }
+    return failures;
+}
+
+/* An allocation's PMIX_ALLOC_ID is assigned by what grants it - the
+ * scheduler, or ras/hosts when there is none - never by the requester, and
+ * never made up by the base. */
+static const char *info_string(prte_pmix_server_req_t *req, const char *key)
+{
+    size_t n;
+
+    for (n = 0; NULL != req->info && n < req->ninfo; n++) {
+        if (PMIx_Check_key(req->info[n].key, key) &&
+            PMIX_STRING == req->info[n].value.type) {
+            return req->info[n].value.data.string;
+        }
+    }
+    return NULL;
+}
+
+static int count_sessions(void)
+{
+    int k, count = 0;
+
+    for (k = 0; k < prte_sessions->size; k++) {
+        if (NULL != pmix_pointer_array_get_item(prte_sessions, k)) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+/* a PMIX_ALLOC_NEW of no nodes as the module's answer leaves it: the
+ * owner, and the id when one is given */
+static prte_pmix_server_req_t *mknew_answer(const char *aid, const char *reqid)
+{
+    uint32_t me = (uint32_t) prte_process_info.euid;
+    uint32_t mygrp = (uint32_t) prte_process_info.egid;
+    pmix_info_t x[4];
+    size_t nx = 0, k;
+    prte_pmix_server_req_t *req;
+
+    PMIX_INFO_LOAD(&x[nx++], PMIX_ALLOC_UID, &me, PMIX_UINT32);
+    PMIX_INFO_LOAD(&x[nx++], PMIX_ALLOC_GID, &mygrp, PMIX_UINT32);
+    if (NULL != aid) {
+        PMIX_INFO_LOAD(&x[nx++], PMIX_ALLOC_ID, aid, PMIX_STRING);
+    }
+    if (NULL != reqid) {
+        PMIX_INFO_LOAD(&x[nx++], PMIX_ALLOC_REQ_ID, reqid, PMIX_STRING);
+    }
+    req = mkalloc_req(PMIX_ALLOC_NEW, me, mygrp, x, nx);
+    for (k = 0; k < nx; k++) {
+        PMIX_INFO_DESTRUCT(&x[k]);
+    }
+    return req;
+}
+
+static int test_alloc_id(void)
+{
+    int failures = 0;
+    bool saved_owned = prte_ras_base.scheduler_owned;
+    bool saved_elastic = prte_elastic_mode;
+    prte_pmix_server_req_t *req, *req2;
+    prte_session_t *s, *held;
+    pmix_mca_base_component_t *comp;
+    pmix_mca_base_module_t *module = NULL;
+    prte_ras_base_module_t *mod;
+    int before, pri = -1;
+    char *first = NULL;
+
+    prte_ras_base.scheduler_owned = false;
+    prte_elastic_mode = true;
+    fprintf(stdout, "-- the next test refuses allocation ids; the messages it "
+                    "prints are expected --\n");
+
+    /* a requester may not supply the id of a new allocation */
+    before = count_sessions();
+    req = PMIX_NEW(prte_pmix_server_req_t);
+    req->allocdir = PMIX_ALLOC_NEW;
+    req->ninfo = 1;
+    req->info = PMIx_Info_create(1);
+    req->copy = true;
+    PMIX_INFO_LOAD(&req->info[0], PMIX_ALLOC_ID, "prte-unit-test-mine", PMIX_STRING);
+    req->infocbfunc = resize_cb;
+    resize_answered = false;
+    resize_status = PMIX_SUCCESS;
+    prte_ras_base_modify(0, 0, req);
+    CHECK("alloc_id: a NEW carrying PMIX_ALLOC_ID is refused",
+          resize_answered && PMIX_ERR_BAD_PARAM == resize_status);
+    CHECK("alloc_id: ...and creates nothing",
+          before == count_sessions() &&
+              NULL == prte_get_session_object_from_id("prte-unit-test-mine"));
+
+    /* an answer that gives no id creates no reservation */
+    req = mknew_answer(NULL, "prte-unit-test-req");
+    req->pstatus = PMIX_SUCCESS;
+    prte_ras_base_complete_request(req);
+    CHECK("alloc_id: a NEW answered with no id fails",
+          PMIX_ERR_BAD_PARAM == req->pstatus);
+    CHECK("alloc_id: ...and creates nothing", before == count_sessions());
+    PMIX_RELEASE(req);
+
+    /* the id the answer gives is the reservation's, returned with the
+     * requester's own */
+    req = mknew_answer("prte-unit-test-sched.1", "prte-unit-test-req");
+    req->pstatus = PMIX_SUCCESS;
+    prte_ras_base_complete_request(req);
+    s = prte_get_session_object_from_id("prte-unit-test-sched.1");
+    CHECK("alloc_id: a NEW answered with an id succeeds", PMIX_SUCCESS == req->pstatus);
+    CHECK("alloc_id: ...creating the reservation under that id",
+          NULL != s && NULL != s->user_refid &&
+              0 == strcmp("prte-unit-test-req", s->user_refid));
+    CHECK("alloc_id: ...and returning both ids",
+          NULL != info_string(req, PMIX_ALLOC_ID) &&
+              0 == strcmp("prte-unit-test-sched.1", info_string(req, PMIX_ALLOC_ID)) &&
+              NULL != info_string(req, PMIX_ALLOC_REQ_ID) &&
+              0 == strcmp("prte-unit-test-req", info_string(req, PMIX_ALLOC_REQ_ID)));
+    PMIX_RELEASE(req);
+
+    /* an id that already names a reservation is refused, and that
+     * reservation is left as it was */
+    before = count_sessions();
+    req = mknew_answer("prte-unit-test-sched.1", "prte-unit-test-other");
+    req->pstatus = PMIX_SUCCESS;
+    prte_ras_base_complete_request(req);
+    CHECK("alloc_id: a NEW answered with an id in use fails",
+          PMIX_ERR_EXISTS == req->pstatus);
+    CHECK("alloc_id: ...creating nothing", before == count_sessions());
+    CHECK("alloc_id: ...and leaving the holder as it was",
+          s == prte_get_session_object_from_id("prte-unit-test-sched.1") &&
+              0 == strcmp("prte-unit-test-req", s->user_refid));
+    PMIX_RELEASE(req);
+    if (NULL != s) {
+        prte_ras_base_teardown_reservation(s, false);
+    }
+
+    /* with no scheduler, ras/hosts assigns the id */
+    comp = find_ras_component("hosts");
+    if (NULL == comp || NULL == comp->pmix_mca_query_component ||
+        PRTE_SUCCESS != comp->pmix_mca_query_component(&module, &pri) || NULL == module) {
+        fprintf(stdout, "SKIP test_alloc_id ras/hosts cases: ras/hosts not found\n");
+    } else {
+        mod = (prte_ras_base_module_t *) module;
+        req = mknew_answer(NULL, "prte-unit-test-req");
+        CHECK("alloc_id: ras/hosts serves a NEW",
+              PMIX_OPERATION_SUCCEEDED == mod->modify(req));
+        CHECK("alloc_id: ...giving it an id", NULL != info_string(req, PMIX_ALLOC_ID));
+        CHECK("alloc_id: ...and keeping the request's own",
+              NULL != info_string(req, PMIX_ALLOC_REQ_ID) &&
+                  0 == strcmp("prte-unit-test-req", info_string(req, PMIX_ALLOC_REQ_ID)));
+        if (NULL != info_string(req, PMIX_ALLOC_ID)) {
+            first = strdup(info_string(req, PMIX_ALLOC_ID));
+        }
+        req->pstatus = PMIX_SUCCESS;
+        prte_ras_base_complete_request(req);
+        held = (NULL == first) ? NULL : prte_get_session_object_from_id(first);
+        CHECK("alloc_id: ...which the reservation is created under",
+              PMIX_SUCCESS == req->pstatus && NULL != held);
+        PMIX_RELEASE(req);
+
+        /* the next is given another, as the first is still held */
+        req2 = mknew_answer(NULL, NULL);
+        CHECK("alloc_id: ras/hosts serves a second NEW",
+              PMIX_OPERATION_SUCCEEDED == mod->modify(req2));
+        CHECK("alloc_id: ...with a different id",
+              NULL != first && NULL != info_string(req2, PMIX_ALLOC_ID) &&
+                  0 != strcmp(first, info_string(req2, PMIX_ALLOC_ID)));
+        PMIX_RELEASE(req2);
+
+#if defined(PMIX_ALLOC_SHARE)
+        /* nodes for the general pool make no reservation, so need no id */
+        {
+            bool share = true;
+            pmix_info_t x[1];
+
+            PMIX_INFO_LOAD(&x[0], PMIX_ALLOC_SHARE, &share, PMIX_BOOL);
+            req2 = mkalloc_req(PMIX_ALLOC_NEW, (uint32_t) prte_process_info.euid,
+                               (uint32_t) prte_process_info.egid, x, 1);
+            PMIX_INFO_DESTRUCT(&x[0]);
+            CHECK("alloc_id: ras/hosts gives a shared NEW no id",
+                  PMIX_OPERATION_SUCCEEDED == mod->modify(req2) &&
+                      NULL == info_string(req2, PMIX_ALLOC_ID));
+            PMIX_RELEASE(req2);
+        }
+#endif
+        if (NULL != held) {
+            prte_ras_base_teardown_reservation(held, false);
+        }
+        free(first);
+    }
+
+    prte_ras_base.scheduler_owned = saved_owned;
+    prte_elastic_mode = saved_elastic;
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_alloc_id\n");
+    }
+    return failures;
+}
+
+/* A PMIX_ALLOC_REQ_ID need not be unique, so it names an allocation only to
+ * the job that requested it, and only if that job made one request under it.
+ * An EXTEND naming one is given the allocation's PMIX_ALLOC_ID on the way in,
+ * and everything after works by that. */
+static prte_session_t *reqid_resv(uint32_t id, const char *aid, const char *nspace,
+                                  const char *reqid)
+{
+    prte_session_t *s = PMIX_NEW(prte_session_t);
+    pmix_proc_t who;
+
+    s->session_id = id;
+    s->alloc_refid = strdup(aid);
+    s->user_refid = strdup(reqid);
+    s->flags |= PRTE_SESSION_FLAG_RESERVED;
+    s->owner_uid = (uid_t) prte_process_info.euid;
+    s->owner_gid = (gid_t) prte_process_info.egid;
+    PMIX_LOAD_PROCID(&who, nspace, 0);
+    prte_session_set_requested_by(s, &who);
+    prte_set_session_object(s);
+    return s;
+}
+
+static bool reqid_answered;
+static pmix_status_t reqid_status;
+static char *reqid_alloc_id;
+
+static void reqid_cb(pmix_status_t status, pmix_info_t *info, size_t ninfo,
+                     void *cbdata, pmix_release_cbfunc_t release_fn,
+                     void *release_cbdata)
+{
+    prte_pmix_server_req_t *req = (prte_pmix_server_req_t *) release_cbdata;
+    size_t n;
+    PRTE_HIDE_UNUSED_PARAMS(cbdata, release_fn);
+
+    reqid_answered = true;
+    reqid_status = status;
+    for (n = 0; n < ninfo; n++) {
+        if (PMIx_Check_key(info[n].key, PMIX_ALLOC_ID) &&
+            PMIX_STRING == info[n].value.type && NULL == reqid_alloc_id) {
+            reqid_alloc_id = strdup(info[n].value.data.string);
+        }
+    }
+    /* nothing runs the event base release_fn would post to */
+    PMIX_RELEASE(req);
+}
+
+/* an EXTEND from rank 0 of nspace naming reqid alone, through
+ * prte_ras_base_modify: the status it is answered with, and the
+ * PMIX_ALLOC_ID the request then carries in *aid (NULL if none) */
+static pmix_status_t reqid_extend(const char *nspace, const char *reqid, char **aid)
+{
+    prte_pmix_server_req_t *req = PMIX_NEW(prte_pmix_server_req_t);
+
+    req->allocdir = PMIX_ALLOC_EXTEND;
+    PMIX_LOAD_PROCID(&req->tproc, nspace, 0);
+    req->ninfo = 1;
+    req->info = PMIx_Info_create(1);
+    req->copy = true;
+    PMIX_INFO_LOAD(&req->info[0], PMIX_ALLOC_REQ_ID, reqid, PMIX_STRING);
+    req->infocbfunc = reqid_cb;
+    reqid_answered = false;
+    reqid_status = PMIX_SUCCESS;
+    reqid_alloc_id = NULL;
+    prte_ras_base_modify(0, 0, req);
+    *aid = reqid_alloc_id;
+    return reqid_answered ? reqid_status : PMIX_ERR_TIMEOUT;
+}
+
+static int test_req_id_scope(void)
+{
+    int failures = 0, rc;
+    bool saved_owned = prte_ras_base.scheduler_owned;
+    bool saved_elastic = prte_elastic_mode;
+    prte_session_t *a1, *b1, *a2, *a2b, *found;
+    char *aid = NULL;
+    pmix_status_t st;
+
+    prte_ras_base.scheduler_owned = false;
+    prte_elastic_mode = true;
+    a1 = reqid_resv(4501, "prte-unit-test.4501", "prte-unit-test-ns-a", "r1");
+    b1 = reqid_resv(4502, "prte-unit-test.4502", "prte-unit-test-ns-b", "r1");
+    a2 = reqid_resv(4503, "prte-unit-test.4503", "prte-unit-test-ns-a", "r2");
+    a2b = reqid_resv(4504, "prte-unit-test.4504", "prte-unit-test-ns-a", "r2");
+
+    rc = prte_get_session_object_from_refid("prte-unit-test-ns-a", "r1", &found);
+    CHECK("req_id: a job's request id names its own allocation",
+          PRTE_SUCCESS == rc && a1 == found);
+    rc = prte_get_session_object_from_refid("prte-unit-test-ns-b", "r1", &found);
+    CHECK("req_id: ...and another job's same id names that job's",
+          PRTE_SUCCESS == rc && b1 == found);
+    rc = prte_get_session_object_from_refid("prte-unit-test-ns-c", "r1", &found);
+    CHECK("req_id: a job that made no request under it finds none",
+          PRTE_ERR_NOT_FOUND == rc && NULL == found);
+    rc = prte_get_session_object_from_refid("prte-unit-test-ns-a", "r2", &found);
+    CHECK("req_id: one a job used twice names neither",
+          PRTE_ERR_BAD_PARAM == rc && NULL == found);
+
+    fprintf(stdout, "-- the next cases name allocations by request id; the messages "
+                    "they print are expected --\n");
+    st = reqid_extend("prte-unit-test-ns-b", "r1", &aid);
+    CHECK("req_id: an EXTEND by request id is given the allocation's id",
+          reqid_answered && NULL != aid && 0 == strcmp("prte-unit-test.4502", aid));
+    (void) st;
+    free(aid);
+    st = reqid_extend("prte-unit-test-ns-c", "r1", &aid);
+    CHECK("req_id: ...but not when its job made no request under it",
+          reqid_answered && NULL == aid);
+    free(aid);
+    st = reqid_extend("prte-unit-test-ns-a", "r2", &aid);
+    CHECK("req_id: an EXTEND by a request id its job used twice is refused",
+          PMIX_ERR_BAD_PARAM == st && NULL == aid);
+    free(aid);
+
+    /* past the way in, a request id alone names nothing */
+    {
+        uint32_t me = (uint32_t) prte_process_info.euid;
+        uint32_t mygrp = (uint32_t) prte_process_info.egid;
+        pmix_info_t x[4];
+        prte_pmix_server_req_t *req;
+        size_t k;
+
+        PMIX_INFO_LOAD(&x[0], PMIX_ALLOC_UID, &me, PMIX_UINT32);
+        PMIX_INFO_LOAD(&x[1], PMIX_ALLOC_GID, &mygrp, PMIX_UINT32);
+        PMIX_INFO_LOAD(&x[2], PMIX_ALLOC_REQ_ID, "r1", PMIX_STRING);
+        PMIX_INFO_LOAD(&x[3], PMIX_ALLOC_TIME, "60", PMIX_STRING);
+        req = mkalloc_req(PMIX_ALLOC_EXTEND, me, mygrp, x, 4);
+        PMIX_LOAD_PROCID(&req->tproc, "prte-unit-test-ns-a", 0);
+        req->pstatus = PMIX_SUCCESS;
+        prte_ras_base_complete_request(req);
+        CHECK("req_id: an EXTEND reaching the base by request id alone is not found",
+              PMIX_ERR_NOT_FOUND == req->pstatus && NULL == a1->timer);
+        PMIX_RELEASE(req);
+        for (k = 0; k < 4; k++) {
+            PMIX_INFO_DESTRUCT(&x[k]);
+        }
+    }
+
+    CHECK("req_id: the requester is recorded",
+          PMIX_CHECK_NSPACE(a1->requested_by.nspace, "prte-unit-test-ns-a") &&
+              0 == a1->requested_by.rank);
+
+    prte_ras_base_teardown_reservation(a1, false);
+    prte_ras_base_teardown_reservation(b1, false);
+    prte_ras_base_teardown_reservation(a2, false);
+    prte_ras_base_teardown_reservation(a2b, false);
+    prte_ras_base.scheduler_owned = saved_owned;
+    prte_elastic_mode = saved_elastic;
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_req_id_scope\n");
+    }
+    return failures;
+}
+
+/* A NEW granted by a scheduler that directs us by session control: the
+ * scheduler instantiated the session before answering, and the answer is
+ * finished from the request (prte_ras_base_adopt_session) */
+static prte_session_t *adopt_mksession(uint32_t id, const char *aid, uid_t uid, gid_t gid)
+{
+    prte_session_t *s;
+
+    s = PMIX_NEW(prte_session_t);
+    s->session_id = id;
+    s->alloc_refid = strdup(aid);
+    /* as session_instantiate() leaves it */
+    s->flags |= PRTE_SESSION_FLAG_DYNAMIC | PRTE_SESSION_FLAG_RESERVED |
+                PRTE_SESSION_FLAG_SCHEDULER | PRTE_SESSION_FLAG_DETACHED |
+                PRTE_SESSION_FLAG_GROUP_ACCESS;
+    s->owner_uid = uid;
+    s->owner_gid = gid;
+    if (PRTE_SUCCESS != prte_set_session_object(s)) {
+        PMIX_RELEASE(s);
+        return NULL;
+    }
+    PMIX_RETAIN(s);
+    return s;
+}
+
+static prte_pmix_server_req_t *adopt_mkreq(uint32_t uid, uint32_t gid, const char *reqid)
+{
+    prte_pmix_server_req_t *req;
+    uint8_t inherit = PMIX_ALLOC_INHERIT_NONE;
+
+    req = PMIX_NEW(prte_pmix_server_req_t);
+    req->allocdir = PMIX_ALLOC_NEW;
+    PMIX_LOAD_PROCID(&req->tproc, "prte-unit-test-adopter", 0);
+    PMIX_INFO_CREATE(req->info, 4);
+    req->ninfo = 4;
+    req->copy = true;
+    PMIX_INFO_LOAD(&req->info[0], PMIX_ALLOC_UID, &uid, PMIX_UINT32);
+    PMIX_INFO_LOAD(&req->info[1], PMIX_ALLOC_GID, &gid, PMIX_UINT32);
+    PMIX_INFO_LOAD(&req->info[2], PMIX_ALLOC_REQ_ID, reqid, PMIX_STRING);
+    PMIX_INFO_LOAD(&req->info[3], PMIX_ALLOC_INHERITANCE, &inherit, PMIX_ALLOC_INHERIT);
+    return req;
+}
+
+static int test_adopt_session(void)
+{
+    int failures = 0;
+    prte_session_t *s;
+    prte_pmix_server_req_t *req;
+    uint32_t me = (uint32_t) prte_process_info.euid;
+    uint32_t mygrp = (uint32_t) prte_process_info.egid;
+    bool saved_done = prte_pmix_server_globals.scheduler_lookup_done;
+
+    /* the scheduler is told when an abandoned session is over; there is
+     * none here, and none is to be looked for */
+    prte_pmix_server_globals.scheduler_lookup_done = true;
+
+    s = adopt_mksession(4545, "prte-unit-test.4545", (uid_t) me, (gid_t) mygrp);
+    CHECK("adopt/register", NULL != s);
+    if (NULL == s) {
+        prte_pmix_server_globals.scheduler_lookup_done = saved_done;
+        return failures;
+    }
+    req = adopt_mkreq(me, mygrp, "mine");
+    CHECK("adopt: the session the answer names is adopted",
+          PMIX_SUCCESS == prte_ras_base_adopt_session(req, "prte-unit-test.4545"));
+    CHECK("adopt: ...owned by the requester's namespace",
+          PMIX_CHECK_NSPACE(s->owner, "prte-unit-test-adopter"));
+    CHECK("adopt: ...living as long as that namespace",
+          !PRTE_FLAG_TEST(s, PRTE_SESSION_FLAG_DETACHED));
+    CHECK("adopt: ...by the disposition the request asked for",
+          PMIX_ALLOC_INHERIT_NONE == s->inheritance);
+    CHECK("adopt: ...shared with no group the request did not name",
+          !PRTE_FLAG_TEST(s, PRTE_SESSION_FLAG_GROUP_ACCESS));
+    CHECK("adopt: ...under the request's own id",
+          NULL != s->user_refid && 0 == strcmp(s->user_refid, "mine"));
+    CHECK("adopt: ...still the scheduler's to be told about",
+          PRTE_FLAG_TEST(s, PRTE_SESSION_FLAG_SCHEDULER));
+    CHECK("adopt: ...and still registered", s == prte_get_session_object(4545));
+    PMIX_RELEASE(req);
+    s->flags &= ~PRTE_SESSION_FLAG_SCHEDULER;
+    prte_ras_base_teardown_reservation(s, false);
+    PMIX_RELEASE(s);
+
+    fprintf(stdout, "-- the next cases refuse grants; the messages they print are expected --\n");
+    req = adopt_mkreq(me, mygrp, "none");
+    CHECK("adopt: an answer naming no session the scheduler made is refused",
+          PMIX_ERR_NOT_FOUND == prte_ras_base_adopt_session(req, "prte-unit-test.none"));
+    CHECK("adopt: an answer naming no session at all is refused",
+          PMIX_ERR_BAD_PARAM == prte_ras_base_adopt_session(req, NULL));
+    PMIX_RELEASE(req);
+
+    /* a session made for another user than the one asked for is not this
+     * request's: it is given back */
+    s = adopt_mksession(4646, "prte-unit-test.4646", (uid_t) (me + 1), (gid_t) mygrp);
+    CHECK("adopt/register other", NULL != s);
+    if (NULL != s) {
+        req = adopt_mkreq(me, mygrp, "theirs");
+        CHECK("adopt: a session made for another user is refused",
+              PMIX_ERROR == prte_ras_base_adopt_session(req, "prte-unit-test.4646"));
+        CHECK("adopt: ...and given back", NULL == prte_get_session_object(4646));
+        CHECK("adopt: ...reported to the scheduler, once",
+              !PRTE_FLAG_TEST(s, PRTE_SESSION_FLAG_SCHEDULER));
+        PMIX_RELEASE(req);
+        PMIX_RELEASE(s);
+    }
+
+    prte_pmix_server_globals.scheduler_lookup_done = saved_done;
+    if (0 == failures) {
+        fprintf(stdout, "PASS: adopt_session\n");
+    }
+    return failures;
+}
+
 int main(void)
 {
     int rc, failures = 0;
@@ -2197,21 +3721,31 @@ int main(void)
     failures += test_node_insert();
     failures += test_bootstrap_ranks();
     failures += test_bootstrap_nodelist();
+    failures += test_bootstrap_file_refused();
     failures += test_preassigned_index();
     failures += test_hnp_dedup();
+    failures += test_insert_fqdn_at_entry();
     failures += test_flag_string();
     failures += test_dvm_growing();
     failures += test_resize_requires_elastic();
+    failures += test_modify_stamps_submit_time();
     failures += test_activate_hosts();
     failures += test_activate_nodes();
     failures += test_spawn_alloc();
+    failures += test_alloc_owner();
     failures += test_teardown_reservation();
+    failures += test_adopt_session();
+    failures += test_return_to_pool();
+    failures += test_alloc_time();
+    failures += test_alloc_id();
+    failures += test_req_id_scope();
     failures += test_hnp_locality_match();
     /* after test_select(), which opens the framework and latches a
      * selection made with no SLURM allocation in the environment -- so
      * nothing has called slurm's init() before this does */
     failures += test_pmix_gate();
     failures += test_hosts_empty_hostfile();
+    failures += test_hosts_add_hostfile();
     failures += test_slurm_allocation();
 
     /* PMIx last, and after the frameworks are closed: finalizing it unloads

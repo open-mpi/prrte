@@ -281,7 +281,13 @@ PRTE_EXPORT PMIX_CLASS_DECLARATION(prte_topology_t);
 #    define PRTE_INHERIT_DEFAULT_VALUE 3
 #endif
 
-/* Object for tracking allocations */
+/* Object for tracking allocations. Two different operations create one:
+ * a granted allocation request (PMIx_Allocation_request PMIX_ALLOC_NEW -
+ * a user asking for resources, decided by the scheduler or, with none, by
+ * the selected ras module; see prte_ras_base_modify), and a scheduler's
+ * directive to instantiate a session over resources it has already decided
+ * on (PMIx_Session_control PMIX_SESSION_INSTANTIATE; see
+ * pmix_server_session.c). The object is the same either way. */
 typedef struct{
     pmix_object_t super;
     prte_session_flags_t flags;
@@ -291,12 +297,14 @@ typedef struct{
     char *alloc_refid;  // PMIX_ALLOC_ID
     char *alloc_module; // name of RAS module that created this allocation
     struct timeval timeout;  // time limit on session
+    time_t expires;          // when that limit runs out, or 0 if none is in force
     /* Armed event that terminates the session when its time limit expires.
-     * Set only when an instantiating scheduler asked for one (PMIX_ALLOC_TIME
-     * or PMIX_TIMEOUT on a PMIX_SESSION_INSTANTIATE); re-armed by
-     * PMIX_SESSION_EXTEND and cancelled when the session is torn down. NULL
-     * whenever no limit is in force - which is every session PRRTE creates
-     * for itself, since only a scheduler imposes a session lifetime. */
+     * Set when a session control directive asked for one (PMIX_ALLOC_TIME or
+     * PMIX_TIMEOUT on PMIX_SESSION_INSTANTIATE or _EXTEND), or - with no
+     * scheduler - when an allocation request did (PMIX_ALLOC_TIME on
+     * PMIX_ALLOC_NEW or _EXTEND); see prte_pmix_server_session_set_limit and
+     * PRTE_SESSION_FLAG_LIMIT_HELD for who may change it. Cancelled when the
+     * session is torn down. NULL whenever no limit is in force. */
     prte_timer_t *timer;
     /* Termination status of each job that ran in this session, accumulated as
      * the jobs retire because the job objects themselves do not survive to
@@ -307,15 +315,11 @@ typedef struct{
     size_t nresults;
     pmix_pointer_array_t *nodes;
     pmix_pointer_array_t *jobs;
-    /* namespaces entitled to spawn onto this session's nodes. Seeded with the
-     * namespace the reservation was created for, then extended with each job
-     * spawned into the session. Empty for the default session (which everyone
-     * may use) and for scheduler-instantiated sessions not owned by a
-     * namespace. Stored as an argv-style array of nspace strings. */
-    char **owners;
     /* The single namespace the reservation was created for (PMIX_ALLOC_TARGET,
-     * else the requester). Empty for the default session. owners[] additionally
-     * accumulates every namespace spawned into the reservation. */
+     * else the job being spawned for the allocation a spawn carries, else the
+     * requester). Empty for the default session. Says where the
+     * session's notifications go and whose subtree drains it; who may use
+     * or change it is owner_uid's question, not this one's. */
     pmix_nspace_t owner;
     /* Retained reference to the owning namespace's job object, so its children
      * subtree stays walkable for CHILD-flavored drain even after the owning
@@ -324,15 +328,26 @@ typedef struct{
     /* The process that requested this allocation (req->tproc). Target of the
      * relayed PMIX_ALLOC_TIMEOUT_WARNING. Refreshed on EXTEND. */
     pmix_proc_t requestor;
+    /* The process that made the request this allocation was created for,
+     * and its command line - kept as they were, unlike requestor. A
+     * PMIX_ALLOC_REQ_ID names the allocation only to processes of this
+     * namespace (prte_get_session_object_from_refid), and both are returned
+     * by PMIX_QUERY_ALLOC_PROPERTIES so a user can tell its allocations
+     * apart. Set by prte_session_set_requested_by(); an invalid rank, and a
+     * NULL command line, when there was no such request (an allocation
+     * found at startup) or the command line was not known. */
+    pmix_proc_t requested_by;
+    char *requested_cmd;
     /* The user the reservation was granted to, taken from the requesting
-     * tool's connection. A namespace owns the reservation, but the USER owns
-     * it too: a tool namespace lasts only as long as the command that made
-     * it, so without this the allocation would be unusable by every later
-     * command the same person ran - including the one that releases it.
-     * PRTE_INVALID_UID when the requester presented no identity, which
-     * matches nothing. */
+     * tool's connection. The USER owns the reservation: spawning onto it and
+     * managing it are decided by uid (prte_pmix_server_session_usable_uid,
+     * prte_pmix_server_session_permitted_uid), since a tool namespace lasts
+     * only as long as the command that made it. PRTE_INVALID_UID when the
+     * requester presented no identity, which leaves it to root and our own
+     * user. */
     uid_t owner_uid;
-    /* that user's group - its members may operate on the session too.
+    /* that user's group - its members may use the session too, when it was
+     * named for it (PRTE_SESSION_FLAG_GROUP_ACCESS), but not manage it.
      * PRTE_INVALID_GID when none is known */
     gid_t owner_gid;
     /* Disposition recorded at creation, governing teardown when the owning
@@ -344,6 +359,12 @@ typedef struct{
     /* Order in which this DVM acquired its allocations, from 1; 0 until the
      * session is registered. Served as PMIX_ALLOC_SEQUENCE. */
     uint32_t acquisition;
+    /* when the scheduler granted the allocation, zero if unknown; served as
+     * PMIX_ALLOC_GRANT_TIME */
+    struct timeval granted;
+    /* when the master received the request it granted, on the same clock;
+     * zero if unknown; served as PMIX_ALLOC_SUBMIT_TIME */
+    struct timeval submitted;
 } prte_session_t;
 PRTE_EXPORT PMIX_CLASS_DECLARATION(prte_session_t);
 
@@ -631,10 +652,36 @@ struct prte_proc_t {
 typedef struct prte_proc_t prte_proc_t;
 PRTE_EXPORT PMIX_CLASS_DECLARATION(prte_proc_t);
 
-/** Get session object */
+/** Get session object.
+ *
+ * None of the lookups below returns a session flagged
+ * PRTE_SESSION_FLAG_PENDING: that is an allocation the scheduler has queued
+ * and not granted, so there is nothing in it to spawn onto, extend, release
+ * or control, and naming it is "not found" as it was before the scheduler
+ * answered. Only the cancel path and the allocation queries want one, and
+ * they ask for it with prte_get_pending_session(). A check that an id is
+ * free asks prte_session_id_in_use() or prte_session_alloc_id_in_use(),
+ * which do count pending sessions - the id is taken. */
 PRTE_EXPORT prte_session_t *prte_get_session_object(const uint32_t session_id);
 PRTE_EXPORT prte_session_t *prte_get_session_object_from_id(const char *id);
-PRTE_EXPORT prte_session_t *prte_get_session_object_from_refid(const char *refid);
+/* The pending session (PRTE_SESSION_FLAG_PENDING) whose PMIX_ALLOC_ID is id,
+ * or NULL */
+PRTE_EXPORT prte_session_t *prte_get_pending_session(const char *id);
+/* Whether a registered session, pending or not, has this session id or
+ * this PMIX_ALLOC_ID */
+PRTE_EXPORT bool prte_session_id_in_use(const uint32_t session_id);
+PRTE_EXPORT bool prte_session_alloc_id_in_use(const char *id);
+/* The allocation that the processes of namespace nspace requested under
+ * PMIX_ALLOC_REQ_ID refid. A req_id need not be unique, so it names an
+ * allocation only to the job that made the request: PRTE_ERR_NOT_FOUND when
+ * that job made none under refid, and PRTE_ERR_BAD_PARAM when it made more
+ * than one - those can only be named by their PMIX_ALLOC_ID. */
+PRTE_EXPORT int prte_get_session_object_from_refid(const char *nspace, const char *refid,
+                                                   prte_session_t **session);
+/* Record proc as the process whose request created the session, with its
+ * command line where the DVM knows it (see prte_session_t.requested_by). */
+PRTE_EXPORT void prte_session_set_requested_by(prte_session_t *session,
+                                               const pmix_proc_t *proc);
 
 PRTE_EXPORT int prte_set_session_object(prte_session_t *session);
 
@@ -657,6 +704,11 @@ PRTE_EXPORT int prte_set_session_object(prte_session_t *session);
  * from a list of "keys that need the master" is deliberate: the set of such
  * keys is not knowable in advance, but the set of *reads* that cannot be
  * satisfied locally is exactly this, and it is enforced at the point of use.
+ *
+ * prte_get_allocation_session() finds a pending session
+ * (PRTE_SESSION_FLAG_PENDING) as well as a granted one, since the allocation
+ * queries report both; prte_get_allocated_nodes() finds only a granted one,
+ * since a pending one holds no nodes.
  *
  * A NULL allocid means the DVM-wide allocation.  Do not reach past these to
  * prte_node_pool or prte_sessions for capacity or session state - a checker
@@ -694,17 +746,6 @@ PRTE_EXPORT int prte_get_proc_runtime_state(const prte_proc_t *proc,
  * prte_job_t::session must go through this. */
 PRTE_EXPORT void prte_set_job_session(prte_job_t *jdata, prte_session_t *session);
 
-/* True if nspace is in session->owners, or session is the default session,
- * or nspace is the scheduler. */
-PRTE_EXPORT bool prte_session_is_owned_by(prte_session_t *session,
-                                          const pmix_nspace_t nspace);
-
-/* Add nspace to session->owners if not already present (no-op for the
- * default session). Called when a reservation is created and each time a
- * job is spawned into the session. */
-PRTE_EXPORT void prte_session_add_owner(prte_session_t *session,
-                                        const pmix_nspace_t nspace);
-
 /**
  * Get a job data object
  * We cannot just reference a job data object with its jobid as
@@ -714,6 +755,8 @@ PRTE_EXPORT void prte_session_add_owner(prte_session_t *session,
  * service
  */
 PRTE_EXPORT prte_job_t *prte_get_job_data_object(const pmix_nspace_t job);
+PRTE_EXPORT prte_job_t *prte_get_spawn_parent(prte_job_t *jdata);
+PRTE_EXPORT bool prte_job_requested_by_tool(prte_job_t *jdata);
 
 /**
  * Set a job data object - returns an error if it cannot add the object
@@ -813,7 +856,6 @@ PRTE_EXPORT extern bool prte_dvm_ready;
 PRTE_EXPORT extern bool prte_dvm_started;
 PRTE_EXPORT extern pmix_pointer_array_t *prte_cache;
 PRTE_EXPORT extern bool prte_persistent;
-PRTE_EXPORT extern bool prte_oob_authenticate;
 PRTE_EXPORT extern bool prte_dvm_key_stdin;
 
 /* --- DVM launch fence --- */
@@ -840,6 +882,10 @@ typedef struct {
     char            *alloc_id;       /* PMIX_ALLOC_ID of the allocation, or NULL */
     char            *req_id;         /* requester's PMIX_ALLOC_REQ_ID, or NULL */
     bool             have_requester;
+    /* a session the scheduler instantiated, torn down whole, whose nodes
+     * this campaign returns: reported complete to the scheduler once they
+     * have gone, and not before (retained, or NULL) */
+    prte_session_t  *session;
     /* used to thread-shift the shrink-broadcast completion callback off the
      * grpcomm xcast call stack and onto a fresh event (see the collective
      * shrink-completion handler in ras_base_allocate.c) */
@@ -892,7 +938,6 @@ PRTE_EXPORT extern char *prte_oob_static_ports;
 
 /* nodename flags */
 PRTE_EXPORT extern bool prte_keep_fqdn_hostnames;
-PRTE_EXPORT extern bool prte_have_fqdn_allocation;
 PRTE_EXPORT extern bool prte_show_resolved_nodenames;
 PRTE_EXPORT extern int prte_hostname_cutoff;
 PRTE_EXPORT extern bool prte_do_not_resolve;

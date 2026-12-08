@@ -1,6 +1,6 @@
 .. -*- rst -*-
 
-   Copyright (c) 2022-2023 Nanook Consulting.  All rights reserved.
+   Copyright (c) 2022-2026 Nanook Consulting.  All rights reserved.
    Copyright (c) 2023      Jeffrey M. Squyres.  All rights reserved.
 
    $COPYRIGHT$
@@ -26,6 +26,13 @@ The ``host`` token can be either:
 
 * A name that resolves to an IP address, or
 * An IP address
+
+A name is made of letters, digits, ``.``, ``-`` and ``_``, and does not
+begin with ``-``; anything else is refused.
+
+A host may not name an account to reach it as (``user@host``): PRRTE
+reaches every node as the user the DVM runs as, and does not start a
+daemon as any other user, so such an entry is refused.
 
 .. note:: The names and/or IP addresses of hosts are *only* used for
           identifying the target host on which to launch.  They are

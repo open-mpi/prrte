@@ -1,5 +1,6 @@
 /*
  * Copyright (c) 2026      Nanook Consulting  All rights reserved.
+ * Copyright (c) 2026      SiPearl.  All rights reserved.
  * $COPYRIGHT$
  *
  * Additional copyrights may follow
@@ -82,6 +83,37 @@
  *    counters to NUMA nodes and hwloc 2.x does not carry them in the depth
  *    hierarchy.
  *
+ *  - prte_hwloc_base_get_membind_nodeset() picks the NUMA node(s) a process is
+ *    memory-bound to from an hwloc memory attribute, as seen from the
+ *    process' cpuset. It has to choose among the nodes local to that
+ *    cpuset - a single core or PU included - and never across the machine,
+ *    reach a node that has no cpus of its own (HBM), drop the nodes the
+ *    process may not use before choosing, keep nodes tied for best, and
+ *    return an EMPTY set rather than a half-built one on every error.
+ *    test_membind_nodeset() pins that down, on a two-node DDR shape and on
+ *    a DDR+HBM-per-package shape. It needs hwloc 2.3, and drives bandwidth
+ *    and latency by writing values into the synthetic topology, since hwloc
+ *    cannot discover them from one.
+ *
+ *  - prte_hwloc_base_parse_membind() is the one grammar behind --membind,
+ *    the hwloc_default_membind MCA parameter and the spawn key, matched
+ *    through prte_cli_match() like every other directive: case
+ *    insensitive, any unique abbreviation, an ambiguous one refused, and a
+ *    refusal leaves the caller's value alone. test_membind_parse() holds it
+ *    to that, and to reading back what prte_hwloc_base_print_membind()
+ *    writes.
+ *
+ *  - prte_hwloc_base_allowed_cpus_match() is how the HNP checks, under
+ *    --uniform-nodes, that a node may use the cpus of the topology it is
+ *    handed. Two nodes of identical hardware confined to different cpus -
+ *    a Slurm job that holds only part of each node - load as two different
+ *    topologies, because hwloc leaves the cpus a process may not use out of
+ *    the topology altogether. test_allowed_cpus() builds that pair with
+ *    hwloc_topology_restrict(), which removes PUs the same way, and also
+ *    pins the premise the topology de-duplication in plm/base rests on: that
+ *    hwloc_topology_diff_build() calls such a pair different rather than
+ *    the same machine, so no node is handed another's cpus that way.
+ *
  * What is deliberately NOT here: prte_hwloc_base_get_topology() (senses the
  * real machine), prte_hwloc_print() against a machine wide enough to reach
  * its cpuset buffer, and anything needing a populated prte_node_pool. Those
@@ -143,6 +175,146 @@ static void free_topo(hwloc_topology_t topo)
 {
     prte_hwloc_base_release_userdata(topo);
     hwloc_topology_destroy(topo);
+}
+
+/* The topology a daemon confined to "cpus" senses on a "desc" machine:
+ * hwloc leaves out the PUs a cgroup or cpuset denies, and the objects left
+ * with none, which hwloc_topology_restrict() reproduces. */
+static hwloc_topology_t make_confined_topo(const char *desc, const char *cpus)
+{
+    hwloc_topology_t topo;
+    hwloc_bitmap_t set;
+    int rc;
+
+    if (NULL == (topo = make_topo(desc))) {
+        return NULL;
+    }
+    set = hwloc_bitmap_alloc();
+    rc = hwloc_bitmap_list_sscanf(set, cpus);
+    if (0 == rc) {
+        rc = hwloc_topology_restrict(topo, set, 0);
+    }
+    hwloc_bitmap_free(set);
+    if (0 != rc) {
+        hwloc_topology_destroy(topo);
+        return NULL;
+    }
+    return topo;
+}
+
+/* What the HNP holds: a daemon's topology after the trip through PMIx, which
+ * exports it to XML and imports it with HWLOC_TOPOLOGY_FLAG_INCLUDE_DISALLOWED */
+static hwloc_topology_t reimport(hwloc_topology_t src)
+{
+    hwloc_topology_t topo;
+    char *xml = NULL;
+    int len = 0;
+
+    if (0 != hwloc_topology_export_xmlbuffer(src, &xml, &len, 0)) {
+        return NULL;
+    }
+    if (0 != hwloc_topology_init(&topo)) {
+        hwloc_free_xmlbuffer(src, xml);
+        return NULL;
+    }
+    if (0 != hwloc_topology_set_xmlbuffer(topo, xml, len) ||
+        0 != hwloc_topology_set_flags(topo, HWLOC_TOPOLOGY_FLAG_INCLUDE_DISALLOWED) ||
+        0 != hwloc_topology_load(topo)) {
+        hwloc_free_xmlbuffer(src, xml);
+        hwloc_topology_destroy(topo);
+        return NULL;
+    }
+    hwloc_free_xmlbuffer(src, xml);
+    return topo;
+}
+
+static int test_allowed_cpus(void)
+{
+    int failures = 0;
+    hwloc_topology_t a, b, a2, whole, held;
+    hwloc_topology_diff_t diff = NULL;
+    char *theirs;
+
+    /* one 8-core machine, as two jobs see it: cpus 0-1 on node A, 3-4 on B */
+    whole = make_topo("package:1 core:8 pu:1");
+    a = make_confined_topo("package:1 core:8 pu:1", "0-1");
+    a2 = make_confined_topo("package:1 core:8 pu:1", "0-1");
+    b = make_confined_topo("package:1 core:8 pu:1", "3-4");
+    if (NULL == whole || NULL == a || NULL == a2 || NULL == b) {
+        fprintf(stderr, "SKIP [allowed cpus]: no synthetic or restrict support\n");
+        goto done;
+    }
+
+    theirs = (char *) 0x1;
+    CHECK("same cpus match", prte_hwloc_base_allowed_cpus_match(a, "0-1", &theirs));
+    CHECK("a match leaves nothing to free", NULL == theirs);
+    CHECK("same cpus in another spelling match",
+          prte_hwloc_base_allowed_cpus_match(a, "0,1", NULL));
+
+    theirs = NULL;
+    CHECK("other cpus do not match", !prte_hwloc_base_allowed_cpus_match(a, "3-4", &theirs));
+    CHECK("mismatch names the topology's cpus", NULL != theirs && 0 == strcmp("0-1", theirs));
+    free(theirs);
+
+    theirs = NULL;
+    CHECK("a subset does not match", !prte_hwloc_base_allowed_cpus_match(whole, "0-1", &theirs));
+    CHECK("whole machine named", NULL != theirs && 0 == strcmp("0-7", theirs));
+    free(theirs);
+    CHECK("the whole machine matches itself",
+          prte_hwloc_base_allowed_cpus_match(whole, "0-7", NULL));
+
+    theirs = NULL;
+    CHECK("nothing reported cannot match", !prte_hwloc_base_allowed_cpus_match(a, NULL, &theirs));
+    CHECK("nothing reported still names the topology's cpus",
+          NULL != theirs && 0 == strcmp("0-1", theirs));
+    free(theirs);
+    CHECK("an unparsable report cannot match",
+          !prte_hwloc_base_allowed_cpus_match(a, "zero-one", NULL));
+    CHECK("no topology cannot match", !prte_hwloc_base_allowed_cpus_match(NULL, "0-1", NULL));
+
+    /* what the HNP compares against is the reimported copy */
+    held = reimport(b);
+    CHECK("reimport succeeded", NULL != held);
+    if (NULL != held) {
+        CHECK("reimported topology keeps its cpus",
+              prte_hwloc_base_allowed_cpus_match(held, "3-4", NULL));
+        CHECK("reimported topology refuses other cpus",
+              !prte_hwloc_base_allowed_cpus_match(held, "0-1", NULL));
+        hwloc_topology_destroy(held);
+    }
+
+    /* the de-duplication premise: identical hardware confined to different
+     * cpus is a different topology, not the same one with a diff */
+    CHECK("differently confined nodes are too different to diff",
+          1 == hwloc_topology_diff_build(a, b, 0, &diff));
+    if (NULL != diff) {
+        hwloc_topology_diff_destroy(diff);
+        diff = NULL;
+    }
+    CHECK("identically confined nodes are the same",
+          0 == hwloc_topology_diff_build(a, a2, 0, &diff) && NULL == diff);
+    if (NULL != diff) {
+        hwloc_topology_diff_destroy(diff);
+    }
+
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_allowed_cpus\n");
+    }
+
+done:
+    if (NULL != whole) {
+        free_topo(whole);
+    }
+    if (NULL != a) {
+        free_topo(a);
+    }
+    if (NULL != a2) {
+        free_topo(a2);
+    }
+    if (NULL != b) {
+        free_topo(b);
+    }
+    return failures;
 }
 
 /* ------------------------------------------------------------------ */
@@ -298,7 +470,7 @@ static int test_generate_cpuset(void)
 
     /* a range expands, and the caller's list is rewritten to the expansion */
     list = strdup("0-3");
-    avail = prte_hwloc_base_generate_cpuset(topo, false, &list);
+    avail = prte_hwloc_base_generate_cpuset(PRTE_PROC_MY_NAME->nspace, topo, false, &list);
     CHECK("range yields a cpuset", NULL != avail);
     if (NULL != avail) {
         /* four cores, two hwthreads each */
@@ -310,7 +482,7 @@ static int test_generate_cpuset(void)
 
     /* hwthread ids address PUs, not cores */
     list = strdup("0-3");
-    avail = prte_hwloc_base_generate_cpuset(topo, true, &list);
+    avail = prte_hwloc_base_generate_cpuset(PRTE_PROC_MY_NAME->nspace, topo, true, &list);
     CHECK("hwthread range yields a cpuset", NULL != avail);
     if (NULL != avail) {
         CHECK("hwthread range covers four pus", 4 == hwloc_bitmap_weight(avail));
@@ -322,12 +494,12 @@ static int test_generate_cpuset(void)
      * "foo", which silently confined the DVM to cpu 0 - the most damaging
      * possible reading of a typo. */
     list = strdup("0,foo,2");
-    avail = prte_hwloc_base_generate_cpuset(topo, false, &list);
+    avail = prte_hwloc_base_generate_cpuset(PRTE_PROC_MY_NAME->nspace, topo, false, &list);
     CHECK("non-numeric cpu id is rejected", NULL == avail);
     free(list);
 
     list = strdup("2x");
-    avail = prte_hwloc_base_generate_cpuset(topo, false, &list);
+    avail = prte_hwloc_base_generate_cpuset(PRTE_PROC_MY_NAME->nspace, topo, false, &list);
     CHECK("trailing garbage is rejected", NULL == avail);
     free(list);
 
@@ -335,7 +507,7 @@ static int test_generate_cpuset(void)
      * so "-1" tokenizes to the single id 1. Pinned so the day someone gives
      * the grammar a sign, this says what changed. */
     list = strdup("-1");
-    avail = prte_hwloc_base_generate_cpuset(topo, false, &list);
+    avail = prte_hwloc_base_generate_cpuset(PRTE_PROC_MY_NAME->nspace, topo, false, &list);
     CHECK("a leading dash is a range delimiter, not a sign", NULL != avail);
     if (NULL != avail) {
         CHECK("\"-1\" resolves to core 1", 2 == hwloc_bitmap_weight(avail));
@@ -345,13 +517,13 @@ static int test_generate_cpuset(void)
 
     /* an id past the end of the topology is an error, not a silent drop */
     list = strdup("0-99");
-    avail = prte_hwloc_base_generate_cpuset(topo, false, &list);
+    avail = prte_hwloc_base_generate_cpuset(PRTE_PROC_MY_NAME->nspace, topo, false, &list);
     CHECK("out of range cpu id is rejected", NULL == avail);
     free(list);
 
     /* a backwards range is not a range */
     list = strdup("3-1");
-    avail = prte_hwloc_base_generate_cpuset(topo, false, &list);
+    avail = prte_hwloc_base_generate_cpuset(PRTE_PROC_MY_NAME->nspace, topo, false, &list);
     CHECK("backwards range is rejected", NULL == avail);
     free(list);
 
@@ -387,6 +559,31 @@ static int test_cpu_list_parse(void)
     CHECK("NULL list is refused", PRTE_SUCCESS != rc);
     rc = prte_hwloc_base_cpu_list_parse("", topo, false, mask);
     CHECK("empty list is refused", PRTE_SUCCESS != rc);
+
+    /* Lists that are not empty but hold no token. PMIx_Argv_split() returns
+     * NULL for those rather than an empty array, and each split in the
+     * parser was indexed without being checked. One case per split: the ';' split, the package
+     * split behind a bare "P"/"S", and the bare-core ',' split. */
+    rc = prte_hwloc_base_cpu_list_parse(";", topo, false, mask);
+    CHECK("a list of only ';' is refused", PRTE_SUCCESS != rc);
+    rc = prte_hwloc_base_cpu_list_parse(";;;", topo, false, mask);
+    CHECK("a list of only ';;;' is refused", PRTE_SUCCESS != rc);
+    rc = prte_hwloc_base_cpu_list_parse("P", topo, false, mask);
+    CHECK("a bare 'P' is refused", PRTE_SUCCESS != rc);
+    rc = prte_hwloc_base_cpu_list_parse("S", topo, false, mask);
+    CHECK("a bare 'S' is refused", PRTE_SUCCESS != rc);
+    rc = prte_hwloc_base_cpu_list_parse("p,", topo, false, mask);
+    CHECK("a 'p' naming no package is refused", PRTE_SUCCESS != rc);
+    rc = prte_hwloc_base_cpu_list_parse(",", topo, false, mask);
+    CHECK("a list of only ',' is refused", PRTE_SUCCESS != rc);
+    rc = prte_hwloc_base_cpu_list_parse("0;,", topo, false, mask);
+    CHECK("an empty item after a good one is refused", PRTE_SUCCESS != rc);
+    rc = prte_hwloc_base_cpu_list_parse("P0:", topo, false, mask);
+    CHECK("a package with no core list is refused", PRTE_SUCCESS != rc);
+    /* and the separators alone do not make a good list bad */
+    rc = prte_hwloc_base_cpu_list_parse("0;", topo, false, mask);
+    CHECK("a trailing ';' is tolerated", PRTE_SUCCESS == rc);
+    CHECK("a trailing ';' still covers the core", 2 == hwloc_bitmap_weight(mask));
 
     /* bare core ids */
     rc = prte_hwloc_base_cpu_list_parse("0-1", topo, false, mask);
@@ -1572,6 +1769,390 @@ static int test_hwloc_print(void)
 /* ------------------------------------------------------------------ */
 
 
+/* ------------------------------------------------------------------ */
+/* memory binding by memory attribute                                 */
+/* ------------------------------------------------------------------ */
+
+/* --membind's grammar: "none" | "capacity" | "locality" | "bandwidth" |
+ * "latency". It does not depend on the hwloc version - an old hwloc refuses
+ * the binding later, not the spelling. */
+static int test_membind_parse(void)
+{
+    static const struct {
+        const char *spec;
+        prte_hwloc_base_memattr_t want;
+    } good[] = {
+        {"none", PRTE_HWLOC_BASE_MEMATTR_DISABLED},
+        {"NONE", PRTE_HWLOC_BASE_MEMATTR_DISABLED},
+        {"n", PRTE_HWLOC_BASE_MEMATTR_DISABLED},
+        {"bandwidth", PRTE_HWLOC_BASE_MEMATTR_BANDWIDTH},
+        {"BANDWIDTH", PRTE_HWLOC_BASE_MEMATTR_BANDWIDTH},
+        {"BandWidth", PRTE_HWLOC_BASE_MEMATTR_BANDWIDTH},
+        {"b", PRTE_HWLOC_BASE_MEMATTR_BANDWIDTH},
+        {"capacity", PRTE_HWLOC_BASE_MEMATTR_CAPACITY},
+        {"cap", PRTE_HWLOC_BASE_MEMATTR_CAPACITY},
+        {"locality", PRTE_HWLOC_BASE_MEMATTR_LOCALITY},
+        {"lo", PRTE_HWLOC_BASE_MEMATTR_LOCALITY},
+        {"latency", PRTE_HWLOC_BASE_MEMATTR_LATENCY},
+        {"la", PRTE_HWLOC_BASE_MEMATTR_LATENCY},
+    };
+    static const char *bad[] = {
+        "l",                        /* locality or latency - refused, not guessed */
+        "disabled",                 /* not a word of this vocabulary */
+        "fastest",
+        "attr:bandwidth",           /* directives, not hwloc attribute names */
+        "attr",
+        "bandwidth:",               /* no directive takes a qualifier */
+        ":bandwidth",
+        "bandwidth:latency",
+        "none:bandwidth",
+        "bandwidth=1",              /* nor a value */
+        "",
+        NULL
+    };
+    const prte_job_t *jdata = NULL; /* the DVM's own, as a tool's command line is */
+    prte_hwloc_base_memattr_t attr;
+    int failures = 0;
+    size_t n;
+    char label[128];
+
+    for (n = 0; n < sizeof(good) / sizeof(good[0]); n++) {
+        attr = PRTE_HWLOC_BASE_MEMATTR_MAX;
+        snprintf(label, sizeof(label), "\"%s\" parses", good[n].spec);
+        CHECK(label, PRTE_SUCCESS == prte_hwloc_base_parse_membind(jdata, "--membind",
+                                                                   good[n].spec, &attr));
+        snprintf(label, sizeof(label), "\"%s\" maps", good[n].spec);
+        CHECK(label, good[n].want == attr);
+    }
+
+    /* every refusal leaves the caller's value exactly as it was */
+    for (n = 0; NULL != bad[n]; n++) {
+        attr = PRTE_HWLOC_BASE_MEMATTR_CAPACITY;
+        snprintf(label, sizeof(label), "\"%s\" is refused", bad[n]);
+        CHECK(label, PRTE_SUCCESS != prte_hwloc_base_parse_membind(jdata, "--membind",
+                                                                   bad[n], &attr));
+        snprintf(label, sizeof(label), "\"%s\" leaves the value alone", bad[n]);
+        CHECK(label, PRTE_HWLOC_BASE_MEMATTR_CAPACITY == attr);
+    }
+    attr = PRTE_HWLOC_BASE_MEMATTR_CAPACITY;
+    CHECK("a NULL spec is refused",
+          PRTE_SUCCESS != prte_hwloc_base_parse_membind(jdata, "--membind", NULL, &attr));
+    CHECK("a NULL spec leaves the value alone", PRTE_HWLOC_BASE_MEMATTR_CAPACITY == attr);
+    CHECK("a NULL result is refused",
+          PRTE_SUCCESS != prte_hwloc_base_parse_membind(jdata, "--membind", "none", NULL));
+
+    /* what the printer writes, the parser reads back as the same value */
+    for (attr = PRTE_HWLOC_BASE_MEMATTR_DISABLED; attr < PRTE_HWLOC_BASE_MEMATTR_MAX; attr++) {
+        prte_hwloc_base_memattr_t back = PRTE_HWLOC_BASE_MEMATTR_MAX;
+        const char *s = prte_hwloc_base_print_membind(attr);
+
+        snprintf(label, sizeof(label), "\"%s\" reads back", s);
+        CHECK(label, PRTE_SUCCESS == prte_hwloc_base_parse_membind(jdata, "--membind", s, &back) &&
+                     attr == back);
+    }
+
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_membind_parse\n");
+    }
+    return failures;
+}
+
+
+/* hwloc_memattr_*() only exist since hwloc 2.3 */
+#if HWLOC_API_VERSION >= 0x00020300
+
+/* Give "target" a value of "memattr" as seen from "initiator". Returns 0
+ * on success. */
+static int set_memattr_value(hwloc_topology_t topo, hwloc_memattr_id_t memattr,
+                             hwloc_obj_t target, hwloc_obj_t initiator, hwloc_uint64_t value)
+{
+    struct hwloc_location loc;
+
+    loc.type = HWLOC_LOCATION_TYPE_CPUSET;
+    loc.location.cpuset = initiator->cpuset;
+    return hwloc_memattr_set_value(topo, memattr, target, &loc, 0, value);
+}
+
+/* nodeset == the union of the given nodes' nodesets */
+static bool is_nodes(hwloc_const_nodeset_t set, hwloc_obj_t a, hwloc_obj_t b)
+{
+    hwloc_bitmap_t want = hwloc_bitmap_dup(a->nodeset);
+    bool eq;
+
+    if (NULL != b) {
+        hwloc_bitmap_or(want, want, b->nodeset);
+    }
+    eq = hwloc_bitmap_isequal(set, want);
+    hwloc_bitmap_free(want);
+    return eq;
+}
+
+/*
+ * Two NUMA nodes, each with cores of its own: the shape of a two-socket (or
+ * two-SNC-domain) DDR machine. What matters here is that every attribute
+ * chooses among the nodes LOCAL to the process' cpuset, however narrow that
+ * cpuset is - a single core or PU, the common --bind-to case, included.
+ */
+static int test_membind_nodeset_cpu_nodes(void)
+{
+    int failures = 0;
+    int rc;
+    hwloc_topology_t topo;
+    hwloc_obj_t numa0, numa1, core0, core2, pu0;
+    hwloc_nodeset_t nodeset, allowed;
+    hwloc_const_cpuset_t all;
+
+    topo = make_topo("package:1 numa:2 core:2 pu:2");
+    if (NULL == topo) {
+        fprintf(stdout, "  SKIP membind-nodeset (no synthetic topology support)\n");
+        return 0;
+    }
+    numa0 = hwloc_get_obj_by_type(topo, HWLOC_OBJ_NUMANODE, 0);
+    numa1 = hwloc_get_obj_by_type(topo, HWLOC_OBJ_NUMANODE, 1);
+    core0 = hwloc_get_obj_by_type(topo, HWLOC_OBJ_CORE, 0);     /* in node 0 */
+    core2 = hwloc_get_obj_by_type(topo, HWLOC_OBJ_CORE, 2);     /* in node 1 */
+    pu0 = hwloc_get_obj_by_type(topo, HWLOC_OBJ_PU, 0);         /* in node 0 */
+    if (NULL == numa0 || NULL == numa1 || NULL == core0 || NULL == core2 || NULL == pu0) {
+        fprintf(stderr, "FAIL [membind_nodeset]: unexpected synthetic topology\n");
+        free_topo(topo);
+        return 1;
+    }
+    all = hwloc_topology_get_topology_cpuset(topo);
+    nodeset = hwloc_bitmap_alloc();
+    allowed = hwloc_bitmap_alloc();
+
+    /* arguments that cannot be answered are refused, not crashed on */
+    rc = prte_hwloc_base_get_membind_nodeset(NULL, PRTE_HWLOC_BASE_MEMATTR_LOCALITY,
+                                             numa0->cpuset, NULL, nodeset);
+    CHECK("NULL topology is refused", PRTE_SUCCESS != rc);
+    rc = prte_hwloc_base_get_membind_nodeset(topo, PRTE_HWLOC_BASE_MEMATTR_LOCALITY,
+                                             numa0->cpuset, NULL, NULL);
+    CHECK("NULL nodeset is refused", PRTE_SUCCESS != rc);
+    rc = prte_hwloc_base_get_membind_nodeset(topo, PRTE_HWLOC_BASE_MEMATTR_MAX,
+                                             numa0->cpuset, NULL, nodeset);
+    CHECK("an attribute past the end is refused", PRTE_SUCCESS != rc);
+
+    /* disabled selects nothing - and must clear whatever the caller left */
+    hwloc_bitmap_fill(nodeset);
+    rc = prte_hwloc_base_get_membind_nodeset(topo, PRTE_HWLOC_BASE_MEMATTR_DISABLED,
+                                             numa0->cpuset, NULL, nodeset);
+    CHECK("disabled succeeds", PRTE_SUCCESS == rc);
+    CHECK("disabled leaves the nodeset empty", hwloc_bitmap_iszero(nodeset));
+
+    /* locality: the nodes local to the cpuset, at any width */
+    rc = prte_hwloc_base_get_membind_nodeset(topo, PRTE_HWLOC_BASE_MEMATTR_LOCALITY,
+                                             numa1->cpuset, NULL, nodeset);
+    CHECK("locality of node 1's cpus succeeds", PRTE_SUCCESS == rc);
+    CHECK("locality of node 1's cpus is node 1", is_nodes(nodeset, numa1, NULL));
+
+    /* --bind-to core: the core sits inside its node, which no flag but
+     * LARGER_LOCALITY finds */
+    rc = prte_hwloc_base_get_membind_nodeset(topo, PRTE_HWLOC_BASE_MEMATTR_LOCALITY,
+                                             core2->cpuset, NULL, nodeset);
+    CHECK("locality of one core succeeds", PRTE_SUCCESS == rc);
+    CHECK("locality of a core in node 1 is node 1", is_nodes(nodeset, numa1, NULL));
+
+    /* --bind-to hwthread: narrower still */
+    rc = prte_hwloc_base_get_membind_nodeset(topo, PRTE_HWLOC_BASE_MEMATTR_LOCALITY,
+                                             pu0->cpuset, NULL, nodeset);
+    CHECK("locality of one PU succeeds", PRTE_SUCCESS == rc);
+    CHECK("locality of a PU in node 0 is node 0", is_nodes(nodeset, numa0, NULL));
+
+    rc = prte_hwloc_base_get_membind_nodeset(topo, PRTE_HWLOC_BASE_MEMATTR_LOCALITY,
+                                             all, NULL, nodeset);
+    CHECK("locality over every cpu succeeds", PRTE_SUCCESS == rc);
+    CHECK("locality over every cpu takes both nodes", is_nodes(nodeset, numa0, numa1));
+
+    /* a NULL cpuset is an unbound process: it may run anywhere */
+    rc = prte_hwloc_base_get_membind_nodeset(topo, PRTE_HWLOC_BASE_MEMATTR_LOCALITY,
+                                             NULL, NULL, nodeset);
+    CHECK("an unbound process succeeds", PRTE_SUCCESS == rc);
+    CHECK("an unbound process takes both nodes", is_nodes(nodeset, numa0, numa1));
+
+    /* the result is restricted to the nodes the process may use */
+    hwloc_bitmap_copy(allowed, numa0->nodeset);
+    rc = prte_hwloc_base_get_membind_nodeset(topo, PRTE_HWLOC_BASE_MEMATTR_LOCALITY,
+                                             all, allowed, nodeset);
+    CHECK("an allowed set succeeds", PRTE_SUCCESS == rc);
+    CHECK("the result stays inside the allowed set", is_nodes(nodeset, numa0, NULL));
+
+    /* ...and when no local node is allowed there is nothing to bind to,
+     * which is reported, with an empty set */
+    hwloc_bitmap_fill(nodeset);
+    rc = prte_hwloc_base_get_membind_nodeset(topo, PRTE_HWLOC_BASE_MEMATTR_LOCALITY,
+                                             core2->cpuset, allowed, nodeset);
+    CHECK("no allowed local node is not-found", PRTE_ERR_NOT_FOUND == rc);
+    CHECK("no allowed local node leaves the set empty", hwloc_bitmap_iszero(nodeset));
+
+    /* capacity: hwloc defines it without an initiator, so a global choice
+     * would send every process to the largest node in the machine. It must
+     * be chosen among the local nodes only. */
+    numa0->attr->numanode.local_memory = 1ULL << 30;
+    numa1->attr->numanode.local_memory = 2ULL << 30;
+    rc = prte_hwloc_base_get_membind_nodeset(topo, PRTE_HWLOC_BASE_MEMATTR_CAPACITY,
+                                             core0->cpuset, NULL, nodeset);
+    CHECK("capacity from a core succeeds", PRTE_SUCCESS == rc);
+    CHECK("capacity from a core in node 0 stays on node 0, though node 1 is larger",
+          is_nodes(nodeset, numa0, NULL));
+    rc = prte_hwloc_base_get_membind_nodeset(topo, PRTE_HWLOC_BASE_MEMATTR_CAPACITY,
+                                             all, NULL, nodeset);
+    CHECK("capacity over both nodes succeeds", PRTE_SUCCESS == rc);
+    CHECK("capacity over both nodes picks the larger", is_nodes(nodeset, numa1, NULL));
+
+    /* nodes tied for best are all kept, rather than the first one hwloc
+     * happens to list */
+    numa0->attr->numanode.local_memory = 2ULL << 30;
+    rc = prte_hwloc_base_get_membind_nodeset(topo, PRTE_HWLOC_BASE_MEMATTR_CAPACITY,
+                                             all, NULL, nodeset);
+    CHECK("tied capacity succeeds", PRTE_SUCCESS == rc);
+    CHECK("tied capacity keeps both nodes", is_nodes(nodeset, numa0, numa1));
+
+    hwloc_bitmap_free(nodeset);
+    hwloc_bitmap_free(allowed);
+    free_topo(topo);
+    return failures;
+}
+
+/*
+ * Two packages, each holding two NUMA nodes with the same locality: the
+ * shape of a processor with on-package HBM next to its DDR (Sapphire Rapids
+ * in flat mode), where the HBM node holds no cores of its own. Bandwidth
+ * and latency are written in, since hwloc cannot discover them from a
+ * synthetic topology.
+ */
+static int test_membind_nodeset_hbm(void)
+{
+    int failures = 0;
+    int rc;
+    hwloc_topology_t topo;
+    hwloc_obj_t pkg0, ddr0, hbm0, ddr1, hbm1, core0, core2;
+    hwloc_nodeset_t nodeset, allowed;
+
+    topo = make_topo("package:2 [numa] [numa] core:2 pu:1");
+    if (NULL == topo) {
+        fprintf(stdout, "  SKIP membind-nodeset-hbm (no synthetic memory children)\n");
+        return 0;
+    }
+    pkg0 = hwloc_get_obj_by_type(topo, HWLOC_OBJ_PACKAGE, 0);
+    ddr0 = hwloc_get_obj_by_type(topo, HWLOC_OBJ_NUMANODE, 0);
+    hbm0 = hwloc_get_obj_by_type(topo, HWLOC_OBJ_NUMANODE, 1);
+    ddr1 = hwloc_get_obj_by_type(topo, HWLOC_OBJ_NUMANODE, 2);
+    hbm1 = hwloc_get_obj_by_type(topo, HWLOC_OBJ_NUMANODE, 3);
+    core0 = hwloc_get_obj_by_type(topo, HWLOC_OBJ_CORE, 0);     /* package 0 */
+    core2 = hwloc_get_obj_by_type(topo, HWLOC_OBJ_CORE, 2);     /* package 1 */
+    if (NULL == pkg0 || NULL == hbm1 || NULL == core0 || NULL == core2 ||
+        !hwloc_bitmap_isequal(ddr0->cpuset, hbm0->cpuset)) {
+        fprintf(stderr, "FAIL [membind_nodeset_hbm]: unexpected synthetic topology\n");
+        free_topo(topo);
+        return 1;
+    }
+    nodeset = hwloc_bitmap_alloc();
+    allowed = hwloc_bitmap_alloc();
+
+    /* package 0's view: the HBM node has more bandwidth, and more latency */
+    CHECK("set bandwidth ddr0", 0 == set_memattr_value(topo, HWLOC_MEMATTR_ID_BANDWIDTH, ddr0, pkg0, 10));
+    CHECK("set bandwidth hbm0", 0 == set_memattr_value(topo, HWLOC_MEMATTR_ID_BANDWIDTH, hbm0, pkg0, 100));
+    CHECK("set latency ddr0", 0 == set_memattr_value(topo, HWLOC_MEMATTR_ID_LATENCY, ddr0, pkg0, 5));
+    CHECK("set latency hbm0", 0 == set_memattr_value(topo, HWLOC_MEMATTR_ID_LATENCY, hbm0, pkg0, 50));
+
+    /* locality from a core takes both nodes of its package */
+    rc = prte_hwloc_base_get_membind_nodeset(topo, PRTE_HWLOC_BASE_MEMATTR_LOCALITY,
+                                             core0->cpuset, NULL, nodeset);
+    CHECK("hbm: locality from a core succeeds", PRTE_SUCCESS == rc);
+    CHECK("hbm: locality from a core is its package's ddr and hbm", is_nodes(nodeset, ddr0, hbm0));
+
+    /* bandwidth: higher is better, and the initiator recorded for the
+     * package covers a core inside it */
+    rc = prte_hwloc_base_get_membind_nodeset(topo, PRTE_HWLOC_BASE_MEMATTR_BANDWIDTH,
+                                             core0->cpuset, NULL, nodeset);
+    CHECK("hbm: bandwidth from a core succeeds", PRTE_SUCCESS == rc);
+    CHECK("hbm: bandwidth from a core picks the hbm node", is_nodes(nodeset, hbm0, NULL));
+
+    /* latency: lower is better */
+    rc = prte_hwloc_base_get_membind_nodeset(topo, PRTE_HWLOC_BASE_MEMATTR_LATENCY,
+                                             core0->cpuset, NULL, nodeset);
+    CHECK("hbm: latency from a core succeeds", PRTE_SUCCESS == rc);
+    CHECK("hbm: latency from a core picks the ddr node", is_nodes(nodeset, ddr0, NULL));
+
+    /* a forbidden best node yields the best permitted one, not nothing */
+    hwloc_bitmap_copy(allowed, hwloc_topology_get_topology_nodeset(topo));
+    hwloc_bitmap_andnot(allowed, allowed, hbm0->nodeset);
+    rc = prte_hwloc_base_get_membind_nodeset(topo, PRTE_HWLOC_BASE_MEMATTR_BANDWIDTH,
+                                             core0->cpuset, allowed, nodeset);
+    CHECK("hbm: bandwidth without the hbm node succeeds", PRTE_SUCCESS == rc);
+    CHECK("hbm: bandwidth without the hbm node falls back to ddr", is_nodes(nodeset, ddr0, NULL));
+
+    /* package 1 has no bandwidth recorded for its cpus: an error, with an
+     * empty set - never a half-built one, and never package 0's nodes */
+    hwloc_bitmap_fill(nodeset);
+    rc = prte_hwloc_base_get_membind_nodeset(topo, PRTE_HWLOC_BASE_MEMATTR_BANDWIDTH,
+                                             core2->cpuset, NULL, nodeset);
+    CHECK("hbm: bandwidth without data is not-found", PRTE_ERR_NOT_FOUND == rc);
+    CHECK("hbm: bandwidth without data leaves the set empty", hwloc_bitmap_iszero(nodeset));
+
+    /* capacity never crosses to the other package, however large it is */
+    ddr0->attr->numanode.local_memory = 64ULL << 30;
+    hbm0->attr->numanode.local_memory = 16ULL << 30;
+    ddr1->attr->numanode.local_memory = 32ULL << 30;
+    hbm1->attr->numanode.local_memory = 16ULL << 30;
+    rc = prte_hwloc_base_get_membind_nodeset(topo, PRTE_HWLOC_BASE_MEMATTR_CAPACITY,
+                                             core2->cpuset, NULL, nodeset);
+    CHECK("hbm: capacity from package 1 succeeds", PRTE_SUCCESS == rc);
+    CHECK("hbm: capacity from package 1 picks its own ddr, not package 0's larger one",
+          is_nodes(nodeset, ddr1, NULL));
+
+    hwloc_bitmap_free(nodeset);
+    hwloc_bitmap_free(allowed);
+    free_topo(topo);
+    return failures;
+}
+
+static int test_membind_nodeset(void)
+{
+    int failures = test_membind_nodeset_cpu_nodes() + test_membind_nodeset_hbm();
+
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_membind_nodeset\n");
+    }
+    return failures;
+}
+
+#else /* HWLOC_API_VERSION < 0x00020300 */
+
+/* Without the memory attribute interface the function must say so rather
+ * than quietly select nothing. */
+static int test_membind_nodeset(void)
+{
+    int failures = 0;
+    int rc;
+    hwloc_topology_t topo;
+    hwloc_nodeset_t nodeset;
+
+    topo = make_topo("package:1 numa:2 core:2 pu:2");
+    if (NULL == topo) {
+        fprintf(stdout, "  SKIP membind-nodeset (no synthetic topology support)\n");
+        return 0;
+    }
+    nodeset = hwloc_bitmap_alloc();
+
+    rc = prte_hwloc_base_get_membind_nodeset(topo, PRTE_HWLOC_BASE_MEMATTR_DISABLED,
+                                             NULL, NULL, nodeset);
+    CHECK("disabled succeeds without hwloc 2.3", PRTE_SUCCESS == rc);
+    rc = prte_hwloc_base_get_membind_nodeset(topo, PRTE_HWLOC_BASE_MEMATTR_BANDWIDTH,
+                                             NULL, NULL, nodeset);
+    CHECK("an attribute is refused without hwloc 2.3", PRTE_ERR_NOT_SUPPORTED == rc);
+    CHECK("a refusal leaves the nodeset empty", hwloc_bitmap_iszero(nodeset));
+
+    hwloc_bitmap_free(nodeset);
+    free_topo(topo);
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_membind_nodeset\n");
+    }
+    return failures;
+}
+
+#endif /* HWLOC_API_VERSION */
+
 /*
  * prte_hwloc_base_close() releases the hwloc base's OWN state and nothing
  * else.  In particular it must not destroy prte_hwloc_topology: the only two
@@ -1662,6 +2243,9 @@ int main(void)
     failures += test_userdata();
     failures += test_reset_counters();
     failures += test_hwloc_print();
+    failures += test_membind_parse();
+    failures += test_membind_nodeset();
+    failures += test_allowed_cpus();
     failures += test_base_close();
 
     prte_finalize();

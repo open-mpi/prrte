@@ -9,6 +9,7 @@
  *                         reserved.
  * Copyright (c) 2026      Barcelona Supercomputing Center (BSC-CNS).
  *                         All rights reserved.
+ * Copyright (c) 2026      SiPearl.  All rights reserved.
  * $COPYRIGHT$
  *
  * Additional copyrights may follow
@@ -312,6 +313,8 @@ const char *prte_attr_key_to_str(prte_attribute_key_t key)
             return "APP-ADD-HOST";
         case PRTE_APP_ACTIVATE_HOSTS:
             return "APP-ACTIVATE-HOSTS";
+        case PRTE_APP_MEMBIND:
+            return "APP-MEMBIND";
         case PRTE_APP_USER_CWD:
             return "APP-USER-CWD";
         case PRTE_APP_SSNDIR_CWD:
@@ -368,6 +371,8 @@ const char *prte_attr_key_to_str(prte_attribute_key_t key)
             return "PRTE_APP_MAP_SHARED";
         case PRTE_APP_MAP_NDEV:
             return "PRTE_APP_MAP_NDEV";
+        case PRTE_APP_MAP_NIC:
+            return "PRTE_APP_MAP_NIC";
         case PRTE_APP_HWT_CPUS:
             return "PRTE_APP_HWT_CPUS";
         case PRTE_APP_CORE_CPUS:
@@ -385,8 +390,6 @@ const char *prte_attr_key_to_str(prte_attribute_key_t key)
         case PRTE_APP_LAST_MAPPER:
             return "PRTE_APP_LAST_MAPPER";
 
-        case PRTE_NODE_USERNAME:
-            return "NODE-USERNAME";
         case PRTE_NODE_PORT:
             return "NODE-PORT";
         case PRTE_NODE_HOSTID:
@@ -397,6 +400,8 @@ const char *prte_attr_key_to_str(prte_attribute_key_t key)
             return "NODE-ADD-SLOTS";
         case PRTE_NODE_ALLOC_ID:
             return "PRTE-NODE-ALLOC-ID";
+        case PRTE_NODE_REPORTED_CPUS:
+            return "NODE-REPORTED-CPUS";
 
         case PRTE_JOB_LAUNCH_MSG_SENT:
             return "JOB-LAUNCH-MSG-SENT";
@@ -544,6 +549,8 @@ const char *prte_attr_key_to_str(prte_attribute_key_t key)
             return "JOB_MAP_SHARED";
         case PRTE_JOB_MAP_NDEV:
             return "JOB_MAP_NDEV";
+        case PRTE_JOB_MAP_NIC:
+            return "JOB_MAP_NIC";
         case PRTE_JOB_HWT_CPUS:
             return "JOB_HWT_CPUS";
         case PRTE_JOB_CORE_CPUS:
@@ -592,6 +599,10 @@ const char *prte_attr_key_to_str(prte_attribute_key_t key)
             return "JOB-DOES-NOT-INHERIT-OUTPUT-FORWARDING";
         case PRTE_JOB_XTERM:
             return "XTERM";
+        case PRTE_JOB_MEMBIND:
+            return "JOB-MEMBIND";
+        case PRTE_JOB_NO_PARENT_PROC:
+            return "JOB-NO-PARENT-PROC";
         case PRTE_JOB_OWNER_UID:
             return "JOB-OWNER-UID";
         case PRTE_JOB_OWNER_GID:

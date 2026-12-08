@@ -31,6 +31,7 @@
 #include "prte_config.h"
 #include "types.h"
 
+#include "src/class/pmix_hash_table.h"
 #include "src/pmix/pmix-internal.h"
 
 BEGIN_C_DECLS
@@ -162,6 +163,12 @@ typedef struct {
      * re-arm on every read. */
     prte_event_t sweep_ev;
     bool sweep_active;
+    /* the most lookups one requesting process may have parked here,
+     * waiting for data; 0 disables */
+    int max_waiting;
+    /* how many each process has parked, keyed by "nspace:rank" - an entry
+     * exists only while its count is above zero. See prte_ds_park(). */
+    pmix_hash_table_t waiting;
 } prte_data_store_t;
 
 extern prte_data_store_t prte_data_store;
@@ -280,6 +287,17 @@ PRTE_EXPORT size_t prte_ds_collect(prte_data_req_t *req, char **keys,
  * nothing, while it must keep waiting. */
 PRTE_EXPORT bool prte_ds_answer_parked(prte_data_req_t *req);
 
+/* Park a PMIX_WAIT lookup on prte_data_store.pending, counting it against
+ * its requesting process. Returns false, having parked nothing, when that
+ * process already has prte_data_store.max_waiting lookups parked; the
+ * caller then answers the lookup PMIX_ERR_OUT_OF_RESOURCE. */
+PRTE_EXPORT bool prte_ds_park(prte_data_req_t *req);
+
+/* Take a parked lookup off prte_data_store.pending, however it leaves -
+ * answered, timed out or purged - so its process's count comes down. It
+ * does not release the request. */
+PRTE_EXPORT void prte_ds_unpark(prte_data_req_t *req);
+
 /* Send a parked request its one reply: room number, the command it
  * answers, the status, and - when "pbo" is given - the values.  A status
  * with no payload is read as the whole answer by the daemon-side receiver,
@@ -300,7 +318,7 @@ PRTE_EXPORT pmix_status_t prte_ds_relay(pmix_proc_t *sender, int room_number,
 
 /* Build the directive array prte_ds_relay() hands to PMIx: the requester's
  * own directives, less any identity claim, plus exactly one claim of our
- * own - PMIX_REQUESTOR, PRTE_PUBLISH_REQ_UID and PRTE_PUBLISH_REQ_GID -
+ * own - PMIX_REQUESTOR, PMIX_ORIGIN_USERID and PMIX_ORIGIN_GRPID -
  * naming the process the far end must attribute the operation to.  A
  * requester that is itself a relay (a tool, under the rule
  * prte_ds_check_requestor() applies) has its claim passed on; anybody else
@@ -311,8 +329,8 @@ PRTE_EXPORT pmix_status_t prte_ds_relay_directives(const pmix_info_t *info, size
                                                    pmix_info_t **out, size_t *nout);
 
 /* Honor the identity a RELAYED request claims: PMIX_REQUESTOR names the
- * process it is being made on behalf of, and PRTE_PUBLISH_REQ_UID /
- * PRTE_PUBLISH_REQ_GID that process's effective uid and gid.  Only a TOOL
+ * process it is being made on behalf of, and PMIX_ORIGIN_USERID /
+ * PMIX_ORIGIN_GRPID that process's effective uid and gid.  Only a TOOL
  * may claim any of them: a daemon of another DVM attaches to us as a tool
  * and reissues what its own client asked for, whereas an application
  * process has no such standing and allowing it would let any process

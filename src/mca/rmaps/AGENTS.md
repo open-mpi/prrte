@@ -299,7 +299,7 @@ A mapper is mostly glue around them:
 | `prte_rmaps_base_get_ncpus()` | How many usable cpus/cores an object (or whole node) offers under the current cpu-type. |
 | `prte_rmaps_base_check_avail()` | Can this node/object take more procs? Also adds the node to `jdata->map->nodes` exactly once and sets `options->target`. **It can also remove and release the node** — see below. |
 | `prte_rmaps_base_check_oversubscribed()` | After placing a proc, flag/deny oversubscription per the node's SLOTS_GIVEN and the job's OVERSUBSCRIBE directive. |
-| `prte_rmaps_base_setup_proc()` | Create the `prte_proc_t`, attach it to the node, assign node rank, bump `slots_inuse`, draw down `slots_available`, and **bind it** (`prte_rmaps_base_bind_proc`). |
+| `prte_rmaps_base_setup_proc()` | Create the `prte_proc_t`, attach it to the node, assign node rank, bump `slots_inuse`, draw down `slots_available`, and **bind it** (`prte_rmaps_base_bind_proc`). Refuses (NULL) a proc past `prte_rmaps_base_node_proc_limit()`: `max_procs_per_slot` (default 64) times the node's slots, at least `max_procs_per_node_floor` (default 1024), at most `PRTE_NODE_RANK_MAX`. With oversubscription allowed and `slots_max` unlimited, nothing else bounds how many procs a mapper places on a node, and every daemon builds them all again when it unpacks the job. Every mapper reads the NULL as "this node is full". |
 | `prte_rmaps_base_compute_vpids()` | Assign global ranks by slot/node/fill/span, then derive local & app ranks. |
 | `prte_rmaps_base_bind_proc()` | Bind a proc: dispatch to `bind_generic` / `bind_multiple` (pe>1) / `bind_to_cpuset` (pe-list), or no-op for by-user/bind-none. |
 
@@ -570,8 +570,28 @@ it govern everything in `rmaps_base_devices.c`:
   `device=renderD129` names one GPU, is not a class request, and used to
   slip past the refusal to hand the process exactly the assignment it
   exists to prevent.
+- **An NVIDIA GPU's identity need not come from NVML.** The driver
+  publishes it in `/proc/driver/nvidia/gpus/<busid>/information`, and
+  `prte_hwloc_base_get_topology()` records it on the PCI function as
+  `NVIDIAUUID` (via PMIx's `pmix_hwloc_add_driver_identities()`) right
+  after discovery, before the topology is sent to the HNP. The refusal
+  above therefore reads it like any other identity - nothing in this
+  directory knows where it came from. It is done on the *discovery*
+  branch only: a `hwloc_use_topo_file` topology describes somebody else's
+  machine, and is why the offline harness still sees `turin-4gpu.xml` as
+  unnameable.
 
-That second check runs on the HNP against a **shared** topology, and is
+  **`--uniform-nodes` defeats the refusal.** Under `prte_homo_nodes` only
+  daemon 1 sends a topology and every node inherits it, so the HNP decides
+  nameability from daemon 1 alone. Driver-supplied identity depends on
+  runtime state (a GPU the driver has not initialized has none), so it can
+  differ between nodes that NVML would have named alike. A node that cannot
+  name a GPU is then mapped, and pgpu on that daemon sets no
+  `CUDA_VISIBLE_DEVICES`. This is documented as a caveat rather than closed
+  on the daemon side: `--uniform-nodes` is an option best avoided, and a
+  candidate for removal.
+
+The GPU refusal runs on the HNP against a **shared** topology, and is
 sound anyway: an absent info attribute changes an object's info count,
 hwloc reports that as a "too complex" difference rather than an expressible
 one, and `prte_plm_base_daemon_callback()` records such a node under its
@@ -693,8 +713,8 @@ binding. It is not part of `make check` (it needs a freshly built
 show:
 
 - **An impossible mapping must fail the job and leave the DVM standing.** A
-  mapper that walks off the end of its node list takes the HNP down, and on
-  a persistent DVM that is every other user's job as well. Two cases: a
+  mapper that walks off the end of its node list faults the HNP, so the
+  test checks the DVM still answers afterwards. Two cases: a
   request past `max_slots`, and a map by an object the node does not have.
 - **The user-ranked mappers name hosts.** With one node any placement is the
   right placement; rankfile and seq only mean something when there is more

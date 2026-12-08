@@ -416,10 +416,10 @@ PRTE_CFLAGS_save_for_headers=$CFLAGS
 _PRTE_CHECK_SPECIFIC_CFLAGS(-Werror, Werror)
 
 AC_CHECK_HEADERS([arpa/inet.h dirent.h \
-                  dlfcn.h endian.h execinfo.h fcntl.h \
+                  dlfcn.h endian.h execinfo.h fcntl.h grp.h \
                   libutil.h netdb.h netinet/in.h netinet/tcp.h \
                   poll.h  pty.h pwd.h sched.h \
-                  strings.h linux/ethtool.h linux/sockios.h \
+                  strings.h \
                   sys/fcntl.h \
                   sys/ioctl.h sys/param.h sys/queue.h \
                   sys/resource.h sys/select.h sys/socket.h \
@@ -460,7 +460,7 @@ AC_CACHE_SAVE
 prte_show_title "Type tests"
 
 AC_CHECK_TYPES([socklen_t, struct sockaddr_in, struct sockaddr_in6,
-                struct sockaddr_storage, struct ifreq, struct ethtool_cmd],
+                struct sockaddr_storage, struct ifreq],
                [], [], [AC_INCLUDES_DEFAULT
 #if HAVE_SYS_SOCKET_H
 #include <sys/socket.h>
@@ -468,56 +468,8 @@ AC_CHECK_TYPES([socklen_t, struct sockaddr_in, struct sockaddr_in6,
 #ifdef HAVE_NETINET_IN_H
 #include <netinet/in.h>
 #endif
-#ifdef HAVE_LINUX_ETHTOOL_H
-#include <linux/ethtool.h>
-#endif
 #ifdef HAVE_NET_IF_H
 #include <net/if.h>
-#endif])
-
-AC_CHECK_DECLS([ethtool_cmd_speed, SIOCETHTOOL],
-               [], [], [AC_INCLUDES_DEFAULT
-#ifdef HAVE_LINUX_ETHTOOL_H
-#include <linux/ethtool.h>
-#endif
-#ifdef HAVE_LINUX_SOCKIOS_H
-#include <linux/sockios.h>
-#endif])
-
-AC_CHECK_MEMBERS([struct ethtool_cmd.speed_hi],
-               [], [], [AC_INCLUDES_DEFAULT
-#ifdef HAVE_LINUX_ETHTOOL_H
-#include <linux/ethtool.h>
-#endif
-#ifdef HAVE_LINUX_SOCKIOS_H
-#include <linux/sockios.h>
-#endif])
-
-AC_CHECK_MEMBERS([struct ethtool_cmd.speed_hi],
-               [], [], [AC_INCLUDES_DEFAULT
-#ifdef HAVE_LINUX_ETHTOOL_H
-#include <linux/ethtool.h>
-#endif
-#ifdef HAVE_LINUX_SOCKIOS_H
-#include <linux/sockios.h>
-#endif])
-
-AC_CHECK_MEMBERS([struct ethtool_cmd.speed_hi],
-               [], [], [AC_INCLUDES_DEFAULT
-#ifdef HAVE_LINUX_ETHTOOL_H
-#include <linux/ethtool.h>
-#endif
-#ifdef HAVE_LINUX_SOCKIOS_H
-#include <linux/sockios.h>
-#endif])
-
-AC_CHECK_MEMBERS([struct ethtool_cmd.speed_hi],
-               [], [], [AC_INCLUDES_DEFAULT
-#ifdef HAVE_LINUX_ETHTOOL_H
-#include <linux/ethtool.h>
-#endif
-#ifdef HAVE_LINUX_SOCKIOS_H
-#include <linux/sockios.h>
 #endif])
 
 AC_CHECK_DECLS([AF_UNSPEC, PF_UNSPEC, AF_INET6, PF_INET6],
@@ -589,7 +541,7 @@ AC_CHECK_FUNCS([asprintf snprintf vasprintf vsnprintf fork setsid strsignal sysl
 # test can succeed against a libc that ships the symbol without a
 # prototype, and an implicit declaration is a hard error under
 # --enable-devel-check.
-AC_CHECK_FUNCS([close_range closefrom])
+AC_CHECK_FUNCS([close_range closefrom dladdr])
 AC_CHECK_DECLS([close_range, closefrom], [], [], [[
 #ifdef HAVE_UNISTD_H
 #include <unistd.h>
@@ -727,10 +679,11 @@ AC_INCLUDES_DEFAULT
 #endif])
 
 # We need Python if we are building in a git clone
-# (not a distribution tarball)
+# (not a distribution tarball).  In a git worktree, .git is a file
+# rather than a directory, so test only that it exists.
 AC_MSG_CHECKING([if we need Python])
 prte_need_python=no
-AS_IF([test -d "${PRTE_TOP_SRCDIR}/.git"],
+AS_IF([test -e "${PRTE_TOP_SRCDIR}/.git"],
       [prte_need_python=yes],
       [prte_need_python=no])
 AC_MSG_RESULT([$prte_need_python])
@@ -753,6 +706,17 @@ AS_IF([test $prte_have_good_python -eq 1],
 OAC_SETUP_SPHINX([$srcdir/docs/_build/html/index.html],
                  [[https://docs.prrte.org/en/main/developers/prerequisites.html#sphinx-and-therefore-python]],
                  [$srcdir/docs/requirements.txt])
+
+# The docs build runs its generator scripts with $(PYTHON).  The Python
+# check above looks for an interpreter only in a git clone, but a
+# tarball build renders the docs too whenever Sphinx is usable.  Find
+# the interpreter here in that case, so that $(PYTHON) is never empty
+# when the docs are built.
+AS_IF([test -n "$SPHINX_BUILD" && test $prte_have_good_python -eq 0],
+      [AM_PATH_PYTHON([$python_min_version],
+                      [prte_have_good_python=1],
+                      [AC_MSG_ERROR([Building the docs requires Python >= $python_min_version. Install it, or configure with --disable-sphinx.])])
+       PRTE_SUMMARY_ADD([Required Packages], [Python], [], [yes ($PYTHON_VERSION)])])
 
 AS_IF([test -n "$OAC_MAKEDIST_DISABLE"],
       [AS_IF([test -n "$PRTE_MAKEDIST_DISABLE"],

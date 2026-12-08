@@ -109,9 +109,16 @@ In elastic mode the function also records a **grow campaign** and raises
   backpointers rather than trusting the first — see the framework guide
   for the shrink-then-grow case that motivated it.
 
+The DVM's own bring-up is recorded as a campaign in elastic mode as well, and
+drained at the first `VM_READY`; it is not a grow, so nothing below applies to
+it - `prte_plm_base_grow_target_failed()` claims no rank until
+`prte_dvm_started`, and a daemon lost during bring-up fails the launch through
+errmgr/dvm as it does outside elastic mode.
+
 When a target fails to start, `prte_plm_base_grow_target_failed()` rolls its
-campaign back (`grow_rollback`), aborts the pre-map held jobs, and - once no
-campaign remains - calls `grow_failed_release_cache()`. That last step is the
+campaign back through `grow_campaign_failed()` (`grow_rollback`), aborts the
+pre-map held jobs, and - once no campaign remains - calls
+`grow_failed_release_cache()`. That last step is the
 failure half of `VM_READY`'s re-entry: an `--add-host`, `--add-hostfile` or
 `--activate` marks the DVM not-ready and parks its job in `prte_cache`, and
 nothing else would ever mark it ready again. It answers the cached jobs that
@@ -120,6 +127,38 @@ out of the cache *before* draining it (the drain spawns synchronously). It is
 deliberately **not** called from `prte_plm_base_grow_drain(false)`, whose only
 caller is the DVM shutting down - releasing the cache there would launch jobs
 into a DVM on its way out.
+
+`grow_rollback` marks each started target it tells to leave as departed (not
+`ALIVE`, `TERMINATED`, out of `num_daemons`) as it sends the order - the way
+a shrink's completion marks its targets. The comm failure each exit raises is
+then the errmgr's echo, not a node that died, and an srun whose daemons have
+all gone this way has exited as expected (see `plm/slurm`).
+
+A grow whose daemons all came up can fail too: under `--uniform-nodes`,
+`uniform_topology()` refuses a node that may use different cpus, and calls
+`grow_campaign_failed()` with no trigger (`PMIX_RANK_INVALID`), so nothing is
+routed around.
+
+### When the HNP's routing tree moves
+
+`setup_virtual_machine` updates `num_daemons` at once, but it recomputes the
+routing tree **only on the DVM's first launch** (`prte_rml_base.n_dmns` still
+1): plm/ssh tree-spawns that launch off the tree, and nobody else is in it to
+be misled. A grow leaves the HNP's tree alone; `state/dvm`'s `vm_ready()`
+recomputes it immediately before the WIREUP xcast, over `num_procs` (the span
+the nidmap hands every daemon - `num_daemons` may have lost a daemon since).
+
+Switching early is a real bug, not a matter of taste. Existing daemons switch
+only when the WIREUP reaches them, and a grow can place one *under* a new
+daemon. With the grown tree in hand early, the HNP forwarded every broadcast
+of the window to new children it could not reach yet, `forward_lost` wrote off
+their subtrees, and the existing daemons in them never got the broadcast - a
+session signal was accepted and never delivered. Nothing in a grow needs the
+tree early: secondary launches are never tree-spawned, and new daemons report
+to the HNP directly. For the same reason `grow_rollback` sends its
+`PRTE_DAEMON_SHRINK_CMD` **directly** to each started target - a failed grow
+never sent a WIREUP, so the targets are in nobody's tree. The dockerswarm
+case `test_grow_window_broadcast` holds the window open and covers it.
 
 ---
 
@@ -178,7 +217,7 @@ through answers true against every namespace in the DVM. Three separate
 bugs came out of that window: the reservation-ownership grant recorded an
 empty namespace as an owner and thereby opened the reservation to
 everyone, `errmgr/dvm` took an early-failing job for the *daemon* job and
-brought the whole DVM down, and a completing job cleared another job's
+terminated the DVM, and a completing job cleared another job's
 slot in `session->jobs`. `prte_plm_base_create_jobid()` is therefore
 called immediately after the unpack, before the sender, the personality,
 the session or anything else is looked at.
@@ -191,13 +230,35 @@ an allocation it requested, or parked in `prte_cache` until the DVM is
 ready, with no map to describe. Reaching `INIT` is what says the job is
 going to be launched.
 
-The reservation-ownership grant stays in `setup_job` for the same reason,
-not for want of a name: a request rejected after `moveon:` — an
-add-hosts failure, a malformed spawn allocation — must not have become an
-owner of a reservation on its way out, and nothing removes an owner.
+**A job's owner is decided here.** It is the owner of the job that asked
+for it (the `PRTE_JOB_LAUNCH_PROXY`), with one exception: the apps of a
+session the scheduler instantiated arrive already naming their owner, as
+`PRTE_JOB_OWNER_UID`/`_GID` - the user the scheduler named with
+`PMIX_ALLOC_UID`/`_GID` (`build_session_job()` in
+`src/prted/pmix/pmix_server_session.c`). Those are taken only from a job
+the master built itself (`sender` is the master); on a job from any other
+sender they are removed before the owner is decided. Everything after this
+point - the user the job runs as, the directives it may carry, the
+reservations it may use - is judged by that owner.
 
-The requester is still vetted here, before anything is granted:
-`prte_session_is_owned_by(session, requestor)`.
+The decision is `prte_plm_base_job_owner()`, and it **refuses a job whose
+requester's job the master does not hold** (`requester-unknown`,
+`PRTE_ERR_NOT_FOUND`). Leaving the owner unset there is not a neutral
+answer: `prte_pmix_server_job_owner()` reads an unset owner as the DVM's
+own user, so the job would run as the DVM rather than as whoever asked.
+Only a job the DVM asks for itself (prterun's, whose requester is in our
+own namespace) and a session's apps the master built take an owner without
+that lookup; a singleton's job, which records no owner, passes its unset
+one on, and that is our user's, as the singleton is. `test_plm`'s
+`test_job_owner` covers each case.
+
+Placing a job on a reservation is vetted here, by the job's owner - the
+uid recorded for its requester's job - through `session_usable()`, which
+asks `prte_pmix_server_session_usable_uid()` - the rule for using a
+reservation, which admits the owner's group where it was named, unlike
+the rule for managing one. Nothing is granted to the
+job's namespace: a reservation belongs to its user (see
+`src/runtime/AGENTS.md`).
 
 ### `TOOL_ATTACHED` — ask the daemon, don't index the pool
 
@@ -209,7 +270,7 @@ vpids and pool indices run in step, and they need not: the pool holds
 every node the allocation named, including ones no daemon was ever
 launched on (excluded by a `-host`/hostfile spec, marked `DO_NOT_USE`,
 shrunk away), while vpids go only to nodes that get a daemon. And not
-knowing where a tool sits is no reason to bring the DVM down, which is
+knowing where a tool sits is no reason to make the DVM exit, which is
 what the old `NOT_FOUND` did by falling into the master's `CLEANUP`
 (→ `FORCED_EXIT`).
 

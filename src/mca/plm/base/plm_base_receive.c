@@ -18,6 +18,7 @@
  * Copyright (c) 2020      Cisco Systems, Inc.  All rights reserved
  * Copyright (c) 2020      IBM Corporation.  All rights reserved.
  * Copyright (c) 2021-2026 Nanook Consulting  All rights reserved.
+ * Copyright (c) 2026      Barcelona Supercomputing Center (BSC-CNS).
  * $COPYRIGHT$
  *
  * Additional copyrights may follow
@@ -53,6 +54,7 @@
 #include "src/pmix/pmix-internal.h"
 #include "src/runtime/prte_globals.h"
 #include "src/runtime/prte_quit.h"
+#include "src/util/error.h"
 #include "src/util/error_strings.h"
 #include "src/util/name_fns.h"
 #include "src/util/proc_info.h"
@@ -154,12 +156,34 @@ int prte_plm_base_pack_state_update(pmix_data_buffer_t *alert, prte_job_t *jobda
     return PRTE_SUCCESS;
 }
 
+/* May a job owned by uid, asked for by requester, be placed on session's
+ * nodes? The default session is for everyone and the scheduler may use any;
+ * otherwise it is for whoever may use the session - root, our own user, its
+ * owner and, where the group was named for it, the members of the owner's
+ * group (prte_pmix_server_session_usable_uid). The job's owner is the user
+ * recorded for the requester's job, so this is a question about who asked,
+ * never about which namespace did. */
+static bool session_usable(prte_session_t *session, const pmix_proc_t *requestor, uid_t uid)
+{
+    if (NULL == session || prte_default_session == session) {
+        return true;
+    }
+    /* only if there IS a scheduler: an empty nspace is PMIX_CHECK_NSPACE's
+     * wildcard */
+    if (NULL != requestor &&
+        !PMIX_NSPACE_INVALID(prte_pmix_server_globals.scheduler.nspace) &&
+        PMIX_CHECK_NSPACE(prte_pmix_server_globals.scheduler.nspace, requestor->nspace)) {
+        return true;
+    }
+    return prte_pmix_server_session_usable_uid(session, uid);
+}
+
 /* Resolve the PRTE_JOB_SPAWN_TARGET list (a comma-delimited list of
  * PMIX_ALLOC_ID strings, with an empty token denoting the default session)
- * into the job's validated target_sessions set. The requester must own every
- * named reservation. On success the spawned job becomes an owner of each
- * targeted reservation and jdata->session is set to the primary (first)
- * targeted session. Returns a PRTE error code on failure. */
+ * into the job's validated target_sessions set. The job's owner must be
+ * permitted on every named reservation (session_usable). On success
+ * jdata->session is set to the primary (first) targeted session. Returns a
+ * PRTE error code on failure. */
 static int resolve_spawn_targets(prte_job_t *jdata, pmix_proc_t *requestor,
                                  char *target_str)
 {
@@ -189,8 +213,8 @@ static int resolve_spawn_targets(prte_job_t *jdata, pmix_proc_t *requestor,
             }
         }
         /* the requester may target only the default session and reservations
-         * its namespace owns (the scheduler excepted) */
-        if (!prte_session_is_owned_by(s, requestor->nspace)) {
+         * its user may use (the scheduler excepted) */
+        if (!session_usable(s, requestor, prte_pmix_server_job_owner(jdata))) {
             free(tlist);
             return PRTE_ERR_PERM;
         }
@@ -218,13 +242,9 @@ static int resolve_spawn_targets(prte_job_t *jdata, pmix_proc_t *requestor,
                 }
             }
         }
-        /* The spawned job becomes an owner of the reservation it targets, so
-         * it may in turn spawn further jobs onto those nodes - but NOT here:
-         * the job has no namespace yet (the HNP assigns it in
-         * prte_plm_base_setup_job, which is also where the grant is now
-         * made). Recording it at this point wrote an EMPTY namespace into the
-         * owner set, and an empty namespace matches every other one, so the
-         * first job spawned into a reservation opened it to everybody. */
+        /* Nothing is recorded for the job on the reservation itself: who may
+         * spawn onto it - this job's own spawns included - is decided by
+         * user (session_usable), not by a list of namespaces. */
         start = p + 1;
     }
 
@@ -279,8 +299,8 @@ void prte_plm_base_spawn_alloc_granted(prte_job_t *jdata, const char *alloc_id)
          * it: this is what a later failure hands back, and a failure while
          * pointing the job at the allocation is exactly a failure that has to
          * hand it back.  Removed again once the job is running - from that
-         * point the allocation belongs to the job, and its disposition is the
-         * ordinary one for a reservation. */
+         * point the allocation ends with the job, which owns it, by the
+         * ordinary disposition for a reservation. */
         prte_set_attribute(&jdata->attributes, PRTE_JOB_SPAWN_ALLOC_ID,
                            PRTE_ATTR_LOCAL, (void *) alloc_id, PMIX_STRING);
 
@@ -430,6 +450,132 @@ int prte_plm_base_comm_stop(void)
  * NOTE: THIS OCCURS INSIDE OF AN EVENT AND IS
  * THEREFORE THREAD-SAFE
  */
+/* The first directive of jdata's that has the master act on files as
+ * itself - NULL if it has none - which for anybody but root and our own
+ * user is refused (prte_plm_base_recv). Running the job as its owner does
+ * not cover them: they are not the job's processes.
+ *
+ * What is left here is preloading: the master reads the files and the
+ * binary, and the copies are written on every node by its daemons. The
+ * files the master only reads or writes for a job - a hostfile, a hostfile
+ * to add, a rankfile or sequence file, the proctable - are opened as the
+ * job's owner (prte_pmix_server_open_as) and are not refused. */
+static const char *foreign_directive(prte_job_t *jdata)
+{
+    prte_app_context_t *app;
+    int n;
+
+    for (n = 0; n < jdata->apps->size; n++) {
+        app = (prte_app_context_t *) pmix_pointer_array_get_item(jdata->apps, n);
+        if (NULL == app) {
+            continue;
+        }
+        if (NULL != prte_fetch_attribute(&app->attributes, NULL, PRTE_APP_PRELOAD_FILES)) {
+            return "files to preload";
+        }
+        /* the master reads the binary to copy it out */
+        if (PRTE_ATTR_IS_TRUE(&app->attributes, PRTE_APP_PRELOAD_BIN)) {
+            return "a binary to preload";
+        }
+    }
+    return NULL;
+}
+
+/* The first of jdata's directives that names hosts to bring into the DVM, or
+ * to start daemons on, which its owner may not ask for - NULL if none. That
+ * is for whoever may change the DVM (prte_pmix_server_grow_permitted_uid) -
+ * the same rule an allocation request naming hosts is held to. */
+static const char *grow_directive(prte_job_t *jdata, uid_t owner)
+{
+    static const struct {
+        prte_attribute_key_t key;
+        const char *name;
+    } keys[] = {
+        {PRTE_APP_ADD_HOST, "hosts to add"},
+        {PRTE_APP_ADD_HOSTFILE, "a hostfile to add"},
+        {PRTE_APP_ACTIVATE_HOSTS, "hosts to activate"},
+    };
+    prte_app_context_t *app;
+    size_t k;
+    int n;
+
+    for (n = 0; n < jdata->apps->size; n++) {
+        app = (prte_app_context_t *) pmix_pointer_array_get_item(jdata->apps, n);
+        if (NULL == app) {
+            continue;
+        }
+        for (k = 0; k < sizeof(keys) / sizeof(keys[0]); k++) {
+            if (!prte_get_attribute(&app->attributes, keys[k].key, NULL, PMIX_STRING)) {
+                continue;
+            }
+            if (!prte_pmix_server_grow_permitted_uid(owner)) {
+                return keys[k].name;
+            }
+        }
+    }
+    return NULL;
+}
+
+/* Decide whom a job arriving in a launch request belongs to.
+ *
+ * The job belongs to whoever asked for it (proxy, the PRTE_JOB_LAUNCH_PROXY).
+ * Identity descends the job tree from the tool that started it, so a job an
+ * application spawns is recorded against the user who launched that
+ * application - not left anonymous because the job itself never presented
+ * credentials.
+ *
+ * The one job that arrives already naming its owner is one built here in
+ * the master: the apps of a session the scheduler created for a user, which
+ * are that user's. An owner on a job from any other sender is not ours to
+ * take, and is dropped. A job the DVM asks for itself - prterun's own - is
+ * our user's, and our daemon job records no identity to inherit.
+ *
+ * Anything else whose requester's job we do not hold is refused. The owner
+ * would otherwise be left unset, and an unset owner is read as our own user
+ * (prte_pmix_server_job_owner) - so the job would run as our own user
+ * rather than as its requester's. That can only happen when the requester's
+ * job has gone before its request was served, and answering the request
+ * with an error is all that is left to do. */
+int prte_plm_base_job_owner(prte_job_t *jdata, const pmix_proc_t *sender,
+                            const pmix_proc_t *proxy)
+{
+    uint32_t oid, *oidptr = &oid;
+    prte_job_t *parent;
+
+    if (PMIX_CHECK_PROCID_STRICT(sender, PRTE_PROC_MY_NAME) &&
+        prte_get_attribute(&jdata->attributes, PRTE_JOB_OWNER_UID,
+                           (void **) &oidptr, PMIX_UINT32)) {
+        jdata->uid = (uid_t) oid;
+        jdata->gid = PRTE_INVALID_GID;
+        if (prte_get_attribute(&jdata->attributes, PRTE_JOB_OWNER_GID,
+                               (void **) &oidptr, PMIX_UINT32)) {
+            jdata->gid = (gid_t) oid;
+        }
+        return PRTE_SUCCESS;
+    }
+    prte_remove_attribute(&jdata->attributes, PRTE_JOB_OWNER_UID);
+    prte_remove_attribute(&jdata->attributes, PRTE_JOB_OWNER_GID);
+
+    if (NULL == proxy) {
+        return PRTE_ERR_NOT_FOUND;
+    }
+    /* strictly: an empty namespace matches anything otherwise */
+    if (PMIX_CHECK_NSPACE_STRICT(proxy->nspace, PRTE_PROC_MY_NAME->nspace)) {
+        jdata->uid = prte_process_info.euid;
+        jdata->gid = prte_process_info.egid;
+        return PRTE_SUCCESS;
+    }
+    parent = prte_get_job_data_object(proxy->nspace);
+    if (NULL == parent) {
+        return PRTE_ERR_NOT_FOUND;
+    }
+    /* which may itself be unset - a singleton's job records none - and is
+     * then our own user's, as that job is */
+    jdata->uid = parent->uid;
+    jdata->gid = parent->gid;
+    return PRTE_SUCCESS;
+}
+
 void prte_plm_base_recv(int status, pmix_proc_t *sender,
                         pmix_data_buffer_t *buffer,
                         prte_rml_tag_t tag, void *cbdata)
@@ -516,15 +662,47 @@ void prte_plm_base_recv(int status, pmix_proc_t *sender,
                 PMIX_ERROR_LOG(rc);
                 goto CLEANUP;
             }
-            /* the new nspace is our base nspace with an "@N" extension */
-            pmix_asprintf(&tmp, "%s@%u", prte_plm_globals.base_nspace, prte_plm_globals.next_jobid);
-            PMIX_LOAD_NSPACE(name.nspace, tmp);
-            free(tmp);
-            prte_plm_globals.next_jobid++;
+            /* the next "@N" of our base nspace that nothing holds - a
+             * tool that named itself may have taken the next in line */
+            rc = prte_plm_base_next_jobid(name.nspace);
         }
-        // see if we already have this job
-        jdata = prte_get_job_data_object(name.nspace);
-        if (NULL != jdata) {
+        /* what the reporting daemon says of the tool: its command line,
+         * pid, and the user and group its PMIx server established for its
+         * connection - which decide whether it may join a job we hold */
+        tmp = NULL;
+        count = 1;
+        if (PMIX_SUCCESS != PMIx_Data_unpack(NULL, buffer, &tmp, &count, PMIX_STRING) ||
+            (count = 1, PMIX_SUCCESS != PMIx_Data_unpack(NULL, buffer, &pid, &count, PMIX_PID)) ||
+            (count = 1, PMIX_SUCCESS != PMIx_Data_unpack(NULL, buffer, &ui32, &count, PMIX_UINT32))) {
+            PMIX_ERROR_LOG(PMIX_ERR_UNPACK_FAILURE);
+            free(tmp);
+            goto CLEANUP;
+        }
+        tooluid = (uid_t) ui32;
+        count = 1;
+        if (PMIX_SUCCESS != PMIx_Data_unpack(NULL, buffer, &ui32, &count, PMIX_UINT32)) {
+            PMIX_ERROR_LOG(PMIX_ERR_UNPACK_FAILURE);
+            free(tmp);
+            goto CLEANUP;
+        }
+        toolgid = (gid_t) ui32;
+        // see if we already have this job - a name we could not find
+        // the tool is refused below, as one it may not join is
+        jdata = NULL;
+        if (PRTE_SUCCESS == rc) {
+            jdata = prte_get_job_data_object(name.nspace);
+            rc = prte_pmix_server_tool_may_join(jdata, name.rank, tooluid);
+        }
+        if (PRTE_SUCCESS != rc) {
+            free(tmp);
+            PMIX_OUTPUT_VERBOSE((2, prte_plm_base_framework.framework_output,
+                                 "%s refusing tool %s: %s",
+                                 PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_NAME_PRINT(&name),
+                                 prte_strerror(rc)));
+            ret = prte_pmix_convert_rc(rc);
+
+        } else if (NULL != jdata) {
+            free(tmp);
             // we do - check if we already have this proc
             proc = (prte_proc_t*)pmix_pointer_array_get_item(jdata->procs, name.rank);
             if (NULL == proc) {
@@ -532,50 +710,22 @@ void prte_plm_base_recv(int status, pmix_proc_t *sender,
                 proc = PMIX_NEW(prte_proc_t);
                 memcpy(&proc->name, &name, sizeof(pmix_proc_t));
                 proc->state = PRTE_PROC_STATE_RUNNING;
-                pmix_pointer_array_set_item(jdata->procs, name.rank, proc);
+                if (PMIX_SUCCESS != pmix_pointer_array_set_item(jdata->procs, name.rank, proc)) {
+                    PMIX_RELEASE(proc);
+                    ret = PMIX_ERR_OUT_OF_RESOURCE;
+                    goto TCONN_ANSWER;
+                }
                 jdata->num_procs++;
             }
             ret = PMIX_SUCCESS;
 
         } else {
-            // unpack the cmd line
-            count = 1;
-            rc = PMIx_Data_unpack(NULL, buffer, &tmp, &count, PMIX_STRING);
-            if (PMIX_SUCCESS != rc) {
-                PMIX_ERROR_LOG(rc);
-                goto CLEANUP;
-            }
-            // and the pid
-            count = 1;
-            rc = PMIx_Data_unpack(NULL, buffer, &pid, &count, PMIX_PID);
-            if (PMIX_SUCCESS != rc) {
-                PMIX_ERROR_LOG(rc);
-                free(tmp);
-                goto CLEANUP;
-            }
-            // and who is running it
-            count = 1;
-            rc = PMIx_Data_unpack(NULL, buffer, &ui32, &count, PMIX_UINT32);
-            if (PMIX_SUCCESS != rc) {
-                PMIX_ERROR_LOG(rc);
-                free(tmp);
-                goto CLEANUP;
-            }
-            tooluid = (uid_t) ui32;
-            count = 1;
-            rc = PMIx_Data_unpack(NULL, buffer, &ui32, &count, PMIX_UINT32);
-            if (PMIX_SUCCESS != rc) {
-                PMIX_ERROR_LOG(rc);
-                free(tmp);
-                goto CLEANUP;
-            }
-            toolgid = (gid_t) ui32;
-
             // need to add the tool job
             jdata = PMIX_NEW(prte_job_t);
             PMIX_LOAD_NSPACE(jdata->nspace, name.nspace);
             PRTE_FLAG_SET(jdata, PRTE_JOB_FLAG_TOOL);
-            /* record who is running the tool - see prte_session_is_owned_by */
+            /* record who is running the tool - every job it starts is that
+             * user's (see the job owner set at PRTE_PLM_LAUNCH_JOB_CMD) */
             jdata->uid = tooluid;
             jdata->gid = toolgid;
             rc = prte_set_job_data_object(jdata);
@@ -601,7 +751,16 @@ void prte_plm_base_recv(int status, pmix_proc_t *sender,
             memcpy(&proc->name, &name, sizeof(pmix_proc_t));
             proc->pid = pid;
             proc->state = PRTE_PROC_STATE_RUNNING;
-            pmix_pointer_array_set_item(jdata->procs, name.rank, proc);
+            /* the rank was screened by prte_pmix_server_tool_may_join(), but
+             * a proc the array will not take is one no lookup finds, and the
+             * tool's job would never retire */
+            if (PMIX_SUCCESS != pmix_pointer_array_set_item(jdata->procs, name.rank, proc)) {
+                PMIX_RELEASE(proc);
+                PMIX_RELEASE(jdata);
+                jdata = NULL;
+                ret = PMIX_ERR_OUT_OF_RESOURCE;
+                goto TCONN_ANSWER;
+            }
             /* Find the node the tool is on: it connected through the daemon
              * that is reporting it, so ask that DAEMON where it is.
              *
@@ -615,8 +774,8 @@ void prte_plm_base_recv(int status, pmix_proc_t *sender,
              * enough to name the wrong node - or, past the end of the pool,
              * none at all.
              *
-             * Not knowing where a tool sits is also not a reason to bring the
-             * DVM down, which is what the old NOT_FOUND did: it fell through
+             * Not knowing where a tool sits is also not a reason to make the
+             * DVM exit, which is what the old NOT_FOUND did: it fell through
              * to the master's CLEANUP, which activates FORCED_EXIT. Record
              * what we know and carry on. */
             daemons = prte_get_job_data_object(PRTE_PROC_MY_NAME->nspace);
@@ -633,6 +792,7 @@ void prte_plm_base_recv(int status, pmix_proc_t *sender,
             }
             jdata->num_procs = 1;
         }
+    TCONN_ANSWER:
         /* setup the response */
         PMIX_DATA_BUFFER_CREATE(answer);
 
@@ -692,7 +852,7 @@ void prte_plm_base_recv(int status, pmix_proc_t *sender,
          * anything), so until it is named, every identity test this job
          * passes through succeeds against every other namespace in the DVM.
          * It is not a hypothetical: an unnamed job has been mistaken for the
-         * daemon job by errmgr/dvm and taken the whole DVM down with it, has
+         * daemon job by errmgr/dvm, which then terminated the DVM, has
          * opened a reservation to every namespace by being recorded as its
          * owner, and has cleared another job's slot in session->jobs.
          *
@@ -717,7 +877,8 @@ void prte_plm_base_recv(int status, pmix_proc_t *sender,
         tmp = PMIx_Argv_join(jdata->personality, ',');
         jdata->schizo = (struct prte_schizo_base_module_t*)prte_schizo_base_detect_proxy(tmp);
         if (NULL == jdata->schizo) {
-            prte_show_help(PRTE_JOB_NSPACE(jdata), "help-schizo-base.txt", "no-proxy", true, prte_tool_basename, tmp);
+            prte_show_help_job(jdata, "help-schizo-base.txt", "no-proxy", true, prte_tool_basename,
+                               tmp);
             free(tmp);
             rc = PRTE_ERR_NOT_FOUND;
             goto ANSWER_LAUNCH;
@@ -732,22 +893,14 @@ void prte_plm_base_recv(int status, pmix_proc_t *sender,
             goto ANSWER_LAUNCH;
         }
 
-        /* The job belongs to whoever asked for it. Identity descends the job
-         * tree from the tool that started it, so an allocation an application
-         * requests is recorded against the user who launched that application
-         * - not left anonymous because the job itself never presented
-         * credentials. */
-        parent = prte_get_job_data_object(nptr->nspace);
-        if (NULL != parent) {
-            jdata->uid = parent->uid;
-            jdata->gid = parent->gid;
-        }
-        /* a job we launch ourselves - prterun's own - is our user's, and
-         * our daemon job records no identity to inherit */
-        if (PRTE_INVALID_UID == jdata->uid &&
-            PMIX_CHECK_NSPACE(nptr->nspace, PRTE_PROC_MY_NAME->nspace)) {
-            jdata->uid = prte_process_info.euid;
-            jdata->gid = prte_process_info.egid;
+        /* The job belongs to whoever asked for it - see
+         * prte_plm_base_job_owner. A job whose requester's job we do not
+         * hold has no owner to run as, and must not run as us instead. */
+        rc = prte_plm_base_job_owner(jdata, sender, nptr);
+        if (PRTE_SUCCESS != rc) {
+            prte_show_help_job(jdata, "help-plm-base.txt", "requester-unknown",
+                               true, PRTE_JOB_NSPACE(jdata), PRTE_NAME_PRINT(nptr));
+            goto ANSWER_LAUNCH;
         }
         /* and every daemon tells its PMIx server who owns the job when it
          * registers it - PMIx decides who may access a job's data by that */
@@ -759,6 +912,51 @@ void prte_plm_base_recv(int status, pmix_proc_t *sender,
                 uint32_t owngid = (uint32_t) jdata->gid;
                 prte_set_attribute(&jdata->attributes, PRTE_JOB_OWNER_GID, PRTE_ATTR_GLOBAL,
                                    &owngid, PMIX_UINT32);
+            }
+        }
+
+        /* A job runs as the user it belongs to (prte_pmix_server_job_run_as).
+         * One this DVM cannot start as its owner it must not start as
+         * itself either, so it is refused here, before anything is mapped
+         * or sent, and the requester told why. */
+        {
+            uid_t ruid;
+            gid_t rgid;
+            bool change;
+            const char *what;
+
+            rc = prte_pmix_server_job_run_as(jdata, &ruid, &rgid, &change);
+            if (PRTE_ERR_PERM == rc) {
+                prte_show_help_job(jdata, "help-prte-odls-base.txt",
+                                   "run-as-refused", true, prte_process_info.nodename,
+                                   PRTE_JOB_NSPACE(jdata),
+                                   (unsigned long) prte_pmix_server_job_owner(jdata),
+                                   (unsigned long) prte_process_info.euid);
+                goto ANSWER_LAUNCH;
+            }
+            if (PRTE_SUCCESS != rc) {
+                prte_show_help_job(jdata, "help-prte-odls-base.txt",
+                                   "run-as-no-group", true, prte_process_info.nodename,
+                                   PRTE_JOB_NSPACE(jdata),
+                                   (unsigned long) prte_pmix_server_job_owner(jdata));
+                rc = PRTE_ERR_PERM;
+                goto ANSWER_LAUNCH;
+            }
+            /* and what the master would do for it as itself */
+            if (!prte_pmix_server_privileged(prte_pmix_server_job_owner(jdata)) &&
+                NULL != (what = foreign_directive(jdata))) {
+                prte_show_help_job(jdata, "help-plm-base.txt", "foreign-directive",
+                                   true, PRTE_JOB_NSPACE(jdata),
+                                   (unsigned long) prte_pmix_server_job_owner(jdata), what);
+                rc = PRTE_ERR_PERM;
+                goto ANSWER_LAUNCH;
+            }
+            /* and the hosts it would have the DVM bring in */
+            if (NULL != (what = grow_directive(jdata, prte_pmix_server_job_owner(jdata)))) {
+                prte_show_help_job(jdata, "help-ras-base.txt",
+                                   "ras-base:grow-not-permitted", true, "spawn", what);
+                rc = PRTE_ERR_PERM;
+                goto ANSWER_LAUNCH;
             }
         }
 
@@ -806,15 +1004,23 @@ void prte_plm_base_recv(int status, pmix_proc_t *sender,
             goto moveon;
         }
 
+        /* A PMIX_ALLOC_REQ_ID names the allocation the requesting job made
+         * under it - only to that job, since a req_id need not be unique,
+         * and only if it made one: more than one is refused, as they can be
+         * told apart only by their PMIX_ALLOC_ID. From here on the job is
+         * placed by the session that holds the allocation. */
         tmp = NULL;
         if (prte_get_attribute(&jdata->attributes, PRTE_JOB_REF_ID, (void **) &tmp, PMIX_STRING) &&
             NULL != tmp) {
-            session = prte_get_session_object_from_refid(tmp);
+            rc = prte_get_session_object_from_refid(nptr->nspace, tmp, &session);
+            if (PRTE_ERR_BAD_PARAM == rc) {
+                prte_show_help_job(jdata, "help-ras-base.txt",
+                                   "ras-base:req-id-ambiguous", true, tmp);
+            }
             free(tmp);
-            if (NULL == session) {
-                /* if the caller specified a session and we don't know about it, then
-                 * that is an unrecoverable error */
-                rc = PRTE_ERR_NOT_FOUND;
+            if (PRTE_SUCCESS != rc) {
+                /* naming an allocation that cannot be found, or cannot be
+                 * told apart from another, is an unrecoverable error */
                 goto ANSWER_LAUNCH;
             }
             goto moveon;
@@ -857,19 +1063,11 @@ moveon:
          * rejected request that has already been added to session->jobs
          * stays there for the life of the session (that array borrows its
          * entries, so nothing ever removes or releases it), leaving a
-         * phantom job the session teardown will walk.
-         *
-         * The matching GRANT - the spawned job becoming an owner itself, so
-         * it can spawn onto those nodes in turn - happens in
-         * prte_plm_base_setup_job.  The job has a name by now, but nothing
-         * ever removes an owner, so the grant waits until the request is
-         * known to be going ahead: a job rejected below this point (a failed
-         * add-hosts, a malformed spawn allocation) must not leave itself
-         * recorded as an owner of a reservation on its way out. */
+         * phantom job the session teardown will walk. */
         if (NULL == jdata->target_sessions && NULL != session &&
             session != prte_default_session &&
             (PRTE_SESSION_FLAG_RESERVED & session->flags)) {
-            if (!prte_session_is_owned_by(session, nptr->nspace)) {
+            if (!session_usable(session, nptr, prte_pmix_server_job_owner(jdata))) {
                 rc = PRTE_ERR_PERM;
                 goto ANSWER_LAUNCH;
             }
@@ -882,9 +1080,12 @@ moveon:
         prte_set_job_session(jdata, session);
         pmix_pointer_array_add(jdata->session->jobs, jdata);
 
-        /* get the parent's job object */
-        if (NULL != (parent = prte_get_job_data_object(nptr->nspace)) &&
-            !PMIX_CHECK_NSPACE(parent->nspace, PRTE_PROC_MY_NAME->nspace)) {
+        /* get the parent's job object - which a job a tool asked for for
+         * itself does not have, whatever name the tool holds: linked in, a
+         * prun's step would join its job script's spawn tree and the prun
+         * would wait for its own script to end. cleanup_job() unlinks by the
+         * same answer. */
+        if (NULL != (parent = prte_get_spawn_parent(jdata))) {
             /* link the spawned job to the spawner */
             PMIX_RETAIN(jdata);
             pmix_list_append(&parent->children, &jdata->super);

@@ -72,6 +72,7 @@
 
 #include <limits.h>
 #include <stdio.h>
+#include <sys/time.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -81,6 +82,7 @@
 
 #include "src/class/pmix_pointer_array.h"
 #include "src/mca/plm/plm_types.h"
+#include "src/mca/rmaps/base/base.h"
 #include "src/runtime/prte_globals.h"
 #include "src/runtime/runtime.h"
 #include "src/util/attr.h"
@@ -92,6 +94,7 @@
 #include "src/util/prte_json_scan.h"
 #include "src/util/prte_json_window.h"
 #include "src/util/pmix_argv.h"
+#include "src/util/pmix_string_copy.h"
 #include "src/util/proc_info.h"
 #include "src/util/sys_limits.h"
 
@@ -101,6 +104,7 @@ extern int test_textfile(void);
 extern int test_dvm_key(void);
 extern int test_session_dir(void);
 extern int test_output_file(void);
+extern int test_config_file(void);
 
 #define CHECK(label, cond)                                              \
     do {                                                                \
@@ -170,6 +174,46 @@ static int test_compare_name_fields(void)
     CHECK("a name beats NULL",
           PRTE_VALUE1_GREATER == prte_util_compare_name_fields(PRTE_NS_CMP_ALL, &a, NULL));
 
+    return failures;
+}
+
+/*
+ * A signal names its targets by job and rank, and each daemon signals the
+ * local procs they name. Only the first target's job used to be signalled,
+ * and a target naming one rank signalled the whole of its job.
+ */
+static int test_proc_targeted(void)
+{
+    int failures = 0;
+    pmix_proc_t t[3], p;
+
+    PMIX_LOAD_PROCID(&t[0], "sig.job1", PMIX_RANK_WILDCARD);
+    PMIX_LOAD_PROCID(&t[1], "sig.job2", 3);
+    PMIX_LOAD_PROCID(&t[2], "sig.job3", 0);
+
+    PMIX_LOAD_PROCID(&p, "sig.job1", 7);
+    CHECK("targeted: any rank of a job named whole", prte_util_proc_targeted(t, 3, &p));
+    PMIX_LOAD_PROCID(&p, "sig.job2", 3);
+    CHECK("targeted: the rank named", prte_util_proc_targeted(t, 3, &p));
+    PMIX_LOAD_PROCID(&p, "sig.job2", 2);
+    CHECK("targeted: not another rank of that job", !prte_util_proc_targeted(t, 3, &p));
+    PMIX_LOAD_PROCID(&p, "sig.job3", 0);
+    CHECK("targeted: a later target's job, not only the first's",
+          prte_util_proc_targeted(t, 3, &p));
+    PMIX_LOAD_PROCID(&p, "sig.job4", 0);
+    CHECK("targeted: not a job none names", !prte_util_proc_targeted(t, 3, &p));
+    CHECK("targeted: no targets name every proc", prte_util_proc_targeted(NULL, 0, &p));
+    /* an empty nspace in a target is no job at all, not every job */
+    PMIX_LOAD_PROCID(&t[0], NULL, PMIX_RANK_WILDCARD);
+    CHECK("targeted: an empty nspace names nothing", !prte_util_proc_targeted(t, 1, &p));
+    /* a prefix of a job's name is not that job */
+    PMIX_LOAD_PROCID(&t[0], "sig.job", PMIX_RANK_WILDCARD);
+    PMIX_LOAD_PROCID(&p, "sig.job1", 0);
+    CHECK("targeted: a job's name is matched whole", !prte_util_proc_targeted(t, 1, &p));
+
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_proc_targeted\n");
+    }
     return failures;
 }
 
@@ -805,6 +849,56 @@ static prte_node_t *find_node(pmix_list_t *list, const char *name)
     return NULL;
 }
 
+/* A host in a list of hosts is a name alone. A name with characters no host
+ * name has is refused, since it goes on the launch agent's command line, and
+ * so is one naming an account to reach the host as ("user@host"). */
+static int test_dash_host_names(void)
+{
+    int failures = 0;
+    pmix_list_t nodes;
+    prte_node_t *nd;
+    char *spec;
+    size_t k;
+    /* An account to reach a host as ("user@host") is refused along with the
+     * malformed names: the DVM reaches every node as its own user, so a
+     * host may not name another - and is not reached as us instead */
+    const char *bad[] = {"no de", "node$x", "-node", "@node", "alice@", "a@b@c", "node'1",
+                         "alice@-node", "al;ice@node", "alice@nodeU", "alice@nodeU:2",
+                         "nodeA,alice@nodeU", NULL};
+
+    PMIX_CONSTRUCT(&nodes, pmix_list_t);
+    spec = strdup("nodeU:2,node_1.a-b");
+    CHECK("names: a host, and a host of every allowed character",
+          PRTE_SUCCESS == prte_util_add_dash_host_nodes(&nodes, spec, NULL, 0));
+    free(spec);
+    nd = find_node(&nodes, "nodeU");
+    CHECK("names: the node is named for the host", NULL != nd && 2 == nd->slots);
+    /* taken - and, its domain being removed where it enters, named
+     * "node_1" with the name as given kept to launch to */
+    nd = find_node(&nodes, "node_1");
+    CHECK("names: dots, dashes and underscores are taken",
+          NULL != nd && NULL != nd->rawname && 0 == strcmp(nd->rawname, "node_1.a-b"));
+    PMIX_LIST_DESTRUCT(&nodes);
+
+    fprintf(stdout, "-- the next cases are refused; the messages they print are expected --\n");
+    for (k = 0; NULL != bad[k]; k++) {
+        char label[96];
+
+        PMIX_CONSTRUCT(&nodes, pmix_list_t);
+        spec = strdup(bad[k]);
+        snprintf(label, sizeof(label), "names: \"%s\" is refused, adding nothing", bad[k]);
+        CHECK(label, PRTE_ERR_SILENT == prte_util_add_dash_host_nodes(&nodes, spec, NULL, 0) &&
+                         0 == pmix_list_get_size(&nodes));
+        free(spec);
+        PMIX_LIST_DESTRUCT(&nodes);
+    }
+
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_dash_host_names\n");
+    }
+    return failures;
+}
+
 static int test_dash_host(void)
 {
     int failures = 0;
@@ -816,7 +910,7 @@ static int test_dash_host(void)
     PMIX_CONSTRUCT(&nodes, pmix_list_t);
     spec = strdup("nodeA,nodeB");
     CHECK("add two plain hosts",
-          PRTE_SUCCESS == prte_util_add_dash_host_nodes(&nodes, spec));
+          PRTE_SUCCESS == prte_util_add_dash_host_nodes(&nodes, spec, NULL, 0));
     free(spec);
     CHECK("two nodes were added", 2 == pmix_list_get_size(&nodes));
     nd = find_node(&nodes, "nodeA");
@@ -828,7 +922,8 @@ static int test_dash_host(void)
     /* a repeated name bumps the slot count instead of duplicating */
     PMIX_CONSTRUCT(&nodes, pmix_list_t);
     spec = strdup("nodeA,nodeA,nodeA");
-    CHECK("add a repeated host", PRTE_SUCCESS == prte_util_add_dash_host_nodes(&nodes, spec));
+    CHECK("add a repeated host", PRTE_SUCCESS == prte_util_add_dash_host_nodes(&nodes, spec, NULL,
+                                                                               0));
     free(spec);
     CHECK("a repeat does not duplicate the node", 1 == pmix_list_get_size(&nodes));
     nd = find_node(&nodes, "nodeA");
@@ -839,7 +934,7 @@ static int test_dash_host(void)
     PMIX_CONSTRUCT(&nodes, pmix_list_t);
     spec = strdup("nodeA:4,nodeB:2");
     CHECK("add hosts with slot counts",
-          PRTE_SUCCESS == prte_util_add_dash_host_nodes(&nodes, spec));
+          PRTE_SUCCESS == prte_util_add_dash_host_nodes(&nodes, spec, NULL, 0));
     free(spec);
     nd = find_node(&nodes, "nodeA");
     CHECK("nodeA got its 4 slots", NULL != nd && 4 == nd->slots);
@@ -858,7 +953,7 @@ static int test_dash_host(void)
     PMIX_CONSTRUCT(&nodes, pmix_list_t);
     spec = strdup("nodeA:*,nodeB");
     CHECK("add an auto-detect host followed by a plain one",
-          PRTE_SUCCESS == prte_util_add_dash_host_nodes(&nodes, spec));
+          PRTE_SUCCESS == prte_util_add_dash_host_nodes(&nodes, spec, NULL, 0));
     free(spec);
     nd = find_node(&nodes, "nodeA");
     CHECK("the auto-detect node defers its slot count",
@@ -877,7 +972,7 @@ static int test_dash_host(void)
     PMIX_CONSTRUCT(&nodes, pmix_list_t);
     spec = strdup("nodeA:+2,nodeB:3");
     CHECK("add an increment host followed by an absolute one",
-          PRTE_SUCCESS == prte_util_add_dash_host_nodes(&nodes, spec));
+          PRTE_SUCCESS == prte_util_add_dash_host_nodes(&nodes, spec, NULL, 0));
     free(spec);
     nd = find_node(&nodes, "nodeA");
     CHECK("the increment is recorded on nodeA",
@@ -900,7 +995,7 @@ static int test_dash_host(void)
             PMIX_CONSTRUCT(&nodes, pmix_list_t);
             spec = strdup(bad[b]);
             CHECK("a malformed slot count is refused",
-                  PRTE_SUCCESS != prte_util_add_dash_host_nodes(&nodes, spec));
+                  PRTE_SUCCESS != prte_util_add_dash_host_nodes(&nodes, spec, NULL, 0));
             free(spec);
             PMIX_LIST_DESTRUCT(&nodes);
         }
@@ -911,7 +1006,7 @@ static int test_dash_host(void)
     PMIX_CONSTRUCT(&nodes, pmix_list_t);
     spec = strdup("nodeA:2147483647,nodeA:5");
     CHECK("add a host at the largest count, then again",
-          PRTE_SUCCESS == prte_util_add_dash_host_nodes(&nodes, spec));
+          PRTE_SUCCESS == prte_util_add_dash_host_nodes(&nodes, spec, NULL, 0));
     free(spec);
     nd = find_node(&nodes, "nodeA");
     CHECK("the count is held at INT_MAX", NULL != nd && INT_MAX == nd->slots);
@@ -992,7 +1087,7 @@ static int test_hostfile(void)
         return 1;
     }
     PMIX_CONSTRUCT(&nodes, pmix_list_t);
-    rc = prte_util_add_hostfile_nodes(&nodes, path);
+    rc = prte_util_add_hostfile_nodes(&nodes, path, NULL, 0);
     CHECK("a plain hostfile parses", PRTE_SUCCESS == rc);
     CHECK("three hosts were read", 3 == pmix_list_get_size(&nodes));
     nd = find_node(&nodes, "hostA");
@@ -1008,7 +1103,7 @@ static int test_hostfile(void)
 
     /* a hostfile that does not exist is an error, not a silent no-op */
     PMIX_CONSTRUCT(&nodes, pmix_list_t);
-    rc = prte_util_add_hostfile_nodes(&nodes, "prte-no-such-hostfile-anywhere");
+    rc = prte_util_add_hostfile_nodes(&nodes, "prte-no-such-hostfile-anywhere", NULL, 0);
     CHECK("a missing hostfile is refused", PRTE_SUCCESS != rc);
     PMIX_LIST_DESTRUCT(&nodes);
 
@@ -1021,7 +1116,7 @@ static int test_hostfile(void)
      * the file is opened, which is what this pins.
      */
     PMIX_CONSTRUCT(&nodes, pmix_list_t);
-    rc = prte_util_add_hostfile_nodes(&nodes, ".");
+    rc = prte_util_add_hostfile_nodes(&nodes, ".", NULL, 0);
     CHECK("a directory is refused, not parsed", PRTE_SUCCESS != rc);
     CHECK("and contributed no nodes", 0 == pmix_list_get_size(&nodes));
     PMIX_LIST_DESTRUCT(&nodes);
@@ -1042,12 +1137,12 @@ static int test_hostfile(void)
         return failures + 1;
     }
     PMIX_CONSTRUCT(&nodes, pmix_list_t);
-    rc = prte_util_add_hostfile_nodes(&nodes, badpath);
+    rc = prte_util_add_hostfile_nodes(&nodes, badpath, NULL, 0);
     CHECK("a malformed slot count is refused", PRTE_SUCCESS != rc);
     PMIX_LIST_DESTRUCT(&nodes);
 
     PMIX_CONSTRUCT(&nodes, pmix_list_t);
-    rc = prte_util_add_hostfile_nodes(&nodes, path);
+    rc = prte_util_add_hostfile_nodes(&nodes, path, NULL, 0);
     CHECK("a good hostfile still parses after a failed one", PRTE_SUCCESS == rc);
     CHECK("and reads the same three hosts", 3 == pmix_list_get_size(&nodes));
     nd = find_node(&nodes, "hostA");
@@ -1056,15 +1151,13 @@ static int test_hostfile(void)
     unlink(badpath);
 
     /*
-     * "user@host" names a host and the account to reach it with. Anything
-     * carrying a second "@" is neither a hostname nor a "user@hostname",
-     * and it has to be refused - by name, file and line, like every other
-     * parse failure here. It used to print a bare "WARNING: Unhandled
-     * user@host-combination" through pmix_output and abandon the rest of
-     * the file, naming neither the file nor the line, which is the least
-     * that was said about any failure and the one a user is most likely to
-     * reach by typo. Both token classes that can carry a name have to
-     * refuse it, so check the plain entry and the "rank N=<host>" form.
+     * An entry with an "@" in it names an account to reach the host with,
+     * which is refused - by name, file and line, like every other parse
+     * failure here. A malformed one (a second "@") used to print a bare
+     * "WARNING: Unhandled user@host-combination" through pmix_output and
+     * abandon the rest of the file, naming neither the file nor the line.
+     * Both token classes that can carry a name have to refuse it, so check
+     * the plain entry and the "rank N=<host>" form.
      */
     if (NULL == write_hostfile("hostA\n"
                                "someone@hostB\n",
@@ -1073,21 +1166,11 @@ static int test_hostfile(void)
         unlink(path);
         return failures + 1;
     }
+    /* an account to reach the host as is refused: the DVM reaches every
+     * node as its own user, and does not reach this one as us instead */
     PMIX_CONSTRUCT(&nodes, pmix_list_t);
-    rc = prte_util_add_hostfile_nodes(&nodes, badpath);
-    CHECK("a user@host entry parses", PRTE_SUCCESS == rc);
-    nd = find_node(&nodes, "hostB");
-    CHECK("and the host is the part after the @", NULL != nd);
-    if (NULL != nd) {
-        char *uname = NULL;
-        CHECK("and the user is the part before it",
-              prte_get_attribute(&nd->attributes, PRTE_NODE_USERNAME, (void **) &uname,
-                                 PMIX_STRING)
-                  && NULL != uname && 0 == strcmp("someone", uname));
-        if (NULL != uname) {
-            free(uname);
-        }
-    }
+    rc = prte_util_add_hostfile_nodes(&nodes, badpath, NULL, 0);
+    CHECK("a user@host entry is refused", PRTE_SUCCESS != rc);
     PMIX_LIST_DESTRUCT(&nodes);
     unlink(badpath);
 
@@ -1100,7 +1183,7 @@ static int test_hostfile(void)
         return failures + 1;
     }
     PMIX_CONSTRUCT(&nodes, pmix_list_t);
-    rc = prte_util_add_hostfile_nodes(&nodes, badpath);
+    rc = prte_util_add_hostfile_nodes(&nodes, badpath, NULL, 0);
     CHECK("a second @ in a host entry is refused", PRTE_SUCCESS != rc);
     PMIX_LIST_DESTRUCT(&nodes);
     unlink(badpath);
@@ -1112,7 +1195,7 @@ static int test_hostfile(void)
         return failures + 1;
     }
     PMIX_CONSTRUCT(&nodes, pmix_list_t);
-    rc = prte_util_add_hostfile_nodes(&nodes, badpath);
+    rc = prte_util_add_hostfile_nodes(&nodes, badpath, NULL, 0);
     CHECK("a second @ in a rank entry is refused", PRTE_SUCCESS != rc);
     PMIX_LIST_DESTRUCT(&nodes);
     unlink(badpath);
@@ -1128,26 +1211,26 @@ static int test_hostfile(void)
         return failures + 1;
     }
     PMIX_CONSTRUCT(&nodes, pmix_list_t);
-    rc = prte_util_add_hostfile_nodes(&nodes, badpath);
+    rc = prte_util_add_hostfile_nodes(&nodes, badpath, NULL, 0);
     CHECK("a rank entry with no host is refused", PRTE_SUCCESS != rc);
     PMIX_LIST_DESTRUCT(&nodes);
     unlink(badpath);
 
     /* and the file the parser gave up on left nothing behind for the next */
     PMIX_CONSTRUCT(&nodes, pmix_list_t);
-    rc = prte_util_add_hostfile_nodes(&nodes, path);
+    rc = prte_util_add_hostfile_nodes(&nodes, path, NULL, 0);
     CHECK("a good hostfile still parses after a refused @", PRTE_SUCCESS == rc);
     CHECK("and reads its three hosts", 3 == pmix_list_get_size(&nodes));
     PMIX_LIST_DESTRUCT(&nodes);
 
     /* filtering an allocation down to what a hostfile names */
     PMIX_CONSTRUCT(&nodes, pmix_list_t);
-    rc = prte_util_add_hostfile_nodes(&nodes, path);
+    rc = prte_util_add_hostfile_nodes(&nodes, path, NULL, 0);
     if (PRTE_SUCCESS == rc) {
         char filterpath[256];
 
         if (NULL != write_hostfile("hostB\n", filterpath, sizeof(filterpath))) {
-            rc = prte_util_filter_hostfile_nodes(&nodes, filterpath, true);
+            rc = prte_util_filter_hostfile_nodes(&nodes, filterpath, true, NULL, 0);
             CHECK("filtering succeeds", PRTE_SUCCESS == rc);
             CHECK("only the named host is left", 1 == pmix_list_get_size(&nodes));
             CHECK("and it is the right one", NULL != find_node(&nodes, "hostB"));
@@ -1163,12 +1246,12 @@ static int test_hostfile(void)
      * the excluded ones included, and the excluded nodes were leaked.
      */
     PMIX_CONSTRUCT(&nodes, pmix_list_t);
-    rc = prte_util_add_hostfile_nodes(&nodes, path);
+    rc = prte_util_add_hostfile_nodes(&nodes, path, NULL, 0);
     if (PRTE_SUCCESS == rc) {
         char filterpath[256];
 
         if (NULL != write_hostfile("^hostB\n", filterpath, sizeof(filterpath))) {
-            rc = prte_util_filter_hostfile_nodes(&nodes, filterpath, true);
+            rc = prte_util_filter_hostfile_nodes(&nodes, filterpath, true, NULL, 0);
             CHECK("an exclusion-only hostfile filters", PRTE_SUCCESS == rc);
             CHECK("...leaving every node it did not exclude",
                   2 == pmix_list_get_size(&nodes) && NULL != find_node(&nodes, "hostA")
@@ -1181,12 +1264,12 @@ static int test_hostfile(void)
 
     /* marking for a daemon (remove == false) honors the exclusion too */
     PMIX_CONSTRUCT(&nodes, pmix_list_t);
-    rc = prte_util_add_hostfile_nodes(&nodes, path);
+    rc = prte_util_add_hostfile_nodes(&nodes, path, NULL, 0);
     if (PRTE_SUCCESS == rc) {
         char filterpath[256];
 
         if (NULL != write_hostfile("^hostB\n", filterpath, sizeof(filterpath))) {
-            rc = prte_util_filter_hostfile_nodes(&nodes, filterpath, false);
+            rc = prte_util_filter_hostfile_nodes(&nodes, filterpath, false, NULL, 0);
             CHECK("an exclusion-only hostfile marks", PRTE_SUCCESS == rc);
             nd = find_node(&nodes, "hostA");
             CHECK("...the nodes it did not exclude",
@@ -1222,7 +1305,7 @@ static int test_hostfile(void)
             PMIX_CONSTRUCT(&nodes, pmix_list_t);
             PMIX_RETAIN(pool[1]);
             pmix_list_append(&nodes, &pool[1]->super);
-            rc = prte_util_filter_hostfile_nodes(&nodes, filterpath, true);
+            rc = prte_util_filter_hostfile_nodes(&nodes, filterpath, true, NULL, 0);
             CHECK("a relative node the job does not have is refused", PRTE_ERR_SILENT == rc);
             PMIX_LIST_DESTRUCT(&nodes);
             unlink(filterpath);
@@ -1233,7 +1316,7 @@ static int test_hostfile(void)
             pmix_list_append(&nodes, &pool[1]->super);
             PMIX_RETAIN(pool[2]);
             pmix_list_append(&nodes, &pool[2]->super);
-            rc = prte_util_filter_hostfile_nodes(&nodes, filterpath, true);
+            rc = prte_util_filter_hostfile_nodes(&nodes, filterpath, true, NULL, 0);
             CHECK("a relative node the job has is selected",
                   PRTE_SUCCESS == rc && 1 == pmix_list_get_size(&nodes)
                       && NULL != find_node(&nodes, "poolX"));
@@ -1258,7 +1341,7 @@ static int test_hostfile(void)
         prte_default_hostfile = "prte-no-such-default-hostfile";
         prte_default_hostfile_given = true;
         PMIX_CONSTRUCT(&nodes, pmix_list_t);
-        rc = prte_util_add_hostfile_nodes(&nodes, prte_default_hostfile);
+        rc = prte_util_add_hostfile_nodes(&nodes, prte_default_hostfile, NULL, 0);
         CHECK("a missing default hostfile asked for by name is refused silently",
               PRTE_ERR_SILENT == rc);
         PMIX_LIST_DESTRUCT(&nodes);
@@ -1268,12 +1351,12 @@ static int test_hostfile(void)
 
     /* a hostfile naming a host the allocation does not have is refused */
     PMIX_CONSTRUCT(&nodes, pmix_list_t);
-    rc = prte_util_add_hostfile_nodes(&nodes, path);
+    rc = prte_util_add_hostfile_nodes(&nodes, path, NULL, 0);
     if (PRTE_SUCCESS == rc) {
         char filterpath[256];
 
         if (NULL != write_hostfile("hostZ\n", filterpath, sizeof(filterpath))) {
-            rc = prte_util_filter_hostfile_nodes(&nodes, filterpath, true);
+            rc = prte_util_filter_hostfile_nodes(&nodes, filterpath, true, NULL, 0);
             CHECK("filtering on an unknown host is refused", PRTE_SUCCESS != rc);
             unlink(filterpath);
         }
@@ -1316,7 +1399,7 @@ static int test_hostfile(void)
         pmix_list_append(&nodes, &nd->super);
 
         if (NULL != write_hostfile("10.0.0.5\n", filterpath, sizeof(filterpath))) {
-            rc = prte_util_filter_hostfile_nodes(&nodes, filterpath, true);
+            rc = prte_util_filter_hostfile_nodes(&nodes, filterpath, true, NULL, 0);
             CHECK("a hostfile name matches an allocated node's alias", PRTE_SUCCESS == rc);
             CHECK("...and the node is kept under the name its daemon reported",
                   1 == pmix_list_get_size(&nodes) && NULL != find_node(&nodes, "node05"));
@@ -1343,6 +1426,320 @@ static int test_hostfile(void)
  * "--set-max-sys-limits openfiles:many" left the daemon unable to open a
  * file. Nothing below raises or lowers an actual limit.
  */
+
+/*
+ * "+e" asks for the job's empty nodes, in list order, passing over any the
+ * file names later. Each case's answer is what the walk over the list that
+ * "+e" used to make gives - the filter now takes the empty nodes from a list
+ * gathered once, so it must give the same ones.
+ *
+ * The list for each case is written as names, with "!" marking a node in
+ * use: "!b0 e1 !b1 e2 e3". When selecting (remove), the answer is the list
+ * left behind, in order; when marking, it is the nodes marked.
+ */
+static pmix_list_t *empty_list(const char *spec)
+{
+    pmix_list_t *list = PMIX_NEW(pmix_list_t);
+    char **names = PMIx_Argv_split(spec, ' ');
+    prte_node_t *nd;
+    int i;
+
+    for (i = 0; NULL != names && NULL != names[i]; i++) {
+        nd = PMIX_NEW(prte_node_t);
+        nd->name = strdup(('!' == names[i][0]) ? names[i] + 1 : names[i]);
+        nd->slots = 2;
+        nd->slots_inuse = ('!' == names[i][0]) ? 1 : 0;
+        pmix_list_append(list, &nd->super);
+    }
+    PMIx_Argv_free(names);
+    return list;
+}
+
+static char *list_names(pmix_list_t *list, bool marked)
+{
+    prte_node_t *nd;
+    char *out = strdup(""), *tmp;
+
+    PMIX_LIST_FOREACH(nd, list, prte_node_t) {
+        if (marked && !PRTE_FLAG_TEST(nd, PRTE_NODE_FLAG_MAPPED)) {
+            continue;
+        }
+        pmix_asprintf(&tmp, "%s%s%s", out, ('\0' == out[0]) ? "" : " ", nd->name);
+        free(out);
+        out = tmp;
+    }
+    return out;
+}
+
+static int empty_case(const char *label, const char *spec, const char *file, bool remove,
+                      int want_rc, const char *want)
+{
+    int failures = 0, rc;
+    pmix_list_t *list = empty_list(spec);
+    char path[256], *got;
+
+    if (NULL == write_hostfile(file, path, sizeof(path))) {
+        fprintf(stderr, "FAIL [%s]: could not write a temp hostfile\n", label);
+        PMIX_RELEASE(list);
+        return 1;
+    }
+    rc = prte_util_filter_hostfile_nodes(list, path, remove, NULL, 0);
+    unlink(path);
+    if (rc != want_rc) {
+        fprintf(stderr, "FAIL [%s]: rc %d, wanted %d\n", label, rc, want_rc);
+        failures++;
+    } else if (NULL != want) {
+        got = list_names(list, !remove);
+        if (0 != strcmp(got, want)) {
+            fprintf(stderr, "FAIL [%s]: got \"%s\", wanted \"%s\"\n", label, got, want);
+            failures++;
+        }
+        free(got);
+    }
+    PMIX_LIST_RELEASE(list);
+    return failures;
+}
+
+static int test_filter_empty(void)
+{
+    int failures = 0;
+    const char *L = "!b0 e1 !b1 e2 e3";
+
+    failures += empty_case("+e takes every empty node", L, "+e\n", true, PRTE_SUCCESS,
+                           "e1 e2 e3");
+    failures += empty_case("a second +e finds nothing more", L, "+e\n+e\n", true,
+                           PRTE_SUCCESS, "e1 e2 e3");
+    failures += empty_case("+e:1 three times takes them in order", L, "+e:1\n+e:1\n+e:1\n",
+                           true, PRTE_SUCCESS, "e1 e2 e3");
+    failures += empty_case("+e:2 takes the first two", L, "+e:2\n", true, PRTE_SUCCESS,
+                           "e1 e2");
+    failures += empty_case("+e passes over a node named later", L, "+e:1\ne1\n", true,
+                           PRTE_SUCCESS, "e2 e1");
+    failures += empty_case("+e does not take a node already named", L, "e1\n+e:1\n", true,
+                           PRTE_SUCCESS, "e1 e2");
+    failures += empty_case("+e:N for more than there are is refused", L, "+e:4\n", true,
+                           PRTE_ERR_SILENT, NULL);
+    failures += empty_case("+e after +e has none left to give", L, "+e\n+e:1\n", true,
+                           PRTE_ERR_SILENT, NULL);
+    /* marking leaves the list as it is, so each +e finds the same nodes */
+    failures += empty_case("marking: +e:1 twice marks the first", L, "+e:1\n+e:1\n", false,
+                           PRTE_SUCCESS, "e1");
+    failures += empty_case("marking: +e marks every empty node", L, "+e\n+e\n", false,
+                           PRTE_SUCCESS, "e1 e2 e3");
+    /* Two nodes of one name, both named later: "+e" passes over both, the
+     * name takes the first, and the next "+e" - with nothing named after
+     * it - takes the second, which it passed over before */
+    failures += empty_case("a node passed over is taken by a later +e", "d d x",
+                           "+e:1\nd\n+e:1\n", true, PRTE_SUCCESS, "x d d");
+
+    if (0 == failures) {
+        fprintf(stdout, "  PASS test_filter_empty\n");
+    }
+    return failures;
+}
+
+/*
+ * A host's name takes its final form where it enters the system: without
+ * its domain, unless prte_keep_fqdn_hostnames - so that every comparison
+ * after that point is between names of one form, and none of them has to
+ * know about domains.  The hostfile and --host parsers stopped doing this
+ * when the shortening moved into prte_ras_base_node_insert(), which neither
+ * filter goes through, so a hostfile or --host naming "n02.cluster.org"
+ * no longer found the "n02" an allocation held.  Each entry point is
+ * checked here, with the name as given kept as the name to launch to.
+ */
+static int test_hostname_domain(void)
+{
+    int failures = 0;
+    pmix_list_t nodes, *list;
+    prte_node_t *nd;
+    char path[256], buf[64], *spec;
+    bool save_keep = prte_keep_fqdn_hostnames;
+    int rc;
+
+    prte_keep_fqdn_hostnames = false;
+
+    /* the rule itself */
+    pmix_string_copy(buf, "n02.cluster.test", sizeof(buf));
+    CHECK("domain: a qualified name loses its domain",
+          prte_hostname_strip_domain(buf) && 0 == strcmp(buf, "n02"));
+    pmix_string_copy(buf, "n02", sizeof(buf));
+    CHECK("domain: a short name is left alone",
+          !prte_hostname_strip_domain(buf) && 0 == strcmp(buf, "n02"));
+    pmix_string_copy(buf, "10.1.2.3", sizeof(buf));
+    CHECK("domain: an address keeps its dots",
+          !prte_hostname_strip_domain(buf) && 0 == strcmp(buf, "10.1.2.3"));
+    pmix_string_copy(buf, ".cluster.test", sizeof(buf));
+    CHECK("domain: a leading dot is no name to shorten",
+          !prte_hostname_strip_domain(buf) && 0 == strcmp(buf, ".cluster.test"));
+    prte_keep_fqdn_hostnames = true;
+    pmix_string_copy(buf, "n02.cluster.test", sizeof(buf));
+    CHECK("domain: kept names are kept whole",
+          !prte_hostname_strip_domain(buf) && 0 == strcmp(buf, "n02.cluster.test"));
+    prte_keep_fqdn_hostnames = false;
+
+    /* a hostfile */
+    if (NULL == write_hostfile("unittest-fq-n02.cluster.test slots=2\n"
+                               "unittest-fq-n02\n"
+                               "^unittest-fq-n03.cluster.test\n",
+                               path, sizeof(path))) {
+        fprintf(stderr, "FAIL [domain]: could not write a temp hostfile\n");
+        prte_keep_fqdn_hostnames = save_keep;
+        return 1;
+    }
+    PMIX_CONSTRUCT(&nodes, pmix_list_t);
+    rc = prte_util_add_hostfile_nodes(&nodes, path, NULL, 0);
+    unlink(path);
+    CHECK("domain: hostfile parses", PRTE_SUCCESS == rc);
+    CHECK("domain: hostfile - both spellings are one node", 1 == pmix_list_get_size(&nodes));
+    nd = find_node(&nodes, "unittest-fq-n02");
+    CHECK("domain: hostfile - named without the domain", NULL != nd);
+    CHECK("domain: hostfile - launched to by the name given",
+          NULL != nd && NULL != nd->rawname &&
+              0 == strcmp(nd->rawname, "unittest-fq-n02.cluster.test"));
+    CHECK("domain: hostfile - a later short entry adds its slot",
+          NULL != nd && 3 == nd->slots);
+    PMIX_LIST_DESTRUCT(&nodes);
+
+    /* a --host list */
+    PMIX_CONSTRUCT(&nodes, pmix_list_t);
+    spec = strdup("unittest-fq-n02.cluster.test:2,unittest-fq-n02");
+    rc = prte_util_add_dash_host_nodes(&nodes, spec, NULL, 0);
+    free(spec);
+    CHECK("domain: --host parses", PRTE_SUCCESS == rc);
+    CHECK("domain: --host - both spellings are one node", 1 == pmix_list_get_size(&nodes));
+    nd = find_node(&nodes, "unittest-fq-n02");
+    CHECK("domain: --host - named without the domain", NULL != nd && 3 == nd->slots);
+    CHECK("domain: --host - launched to by the name given",
+          NULL != nd && NULL != nd->rawname &&
+              0 == strcmp(nd->rawname, "unittest-fq-n02.cluster.test"));
+    PMIX_LIST_DESTRUCT(&nodes);
+
+    /* selecting from an allocation that names the node without a domain,
+     * by a hostfile and by a --host list that name it with one */
+    list = PMIX_NEW(pmix_list_t);
+    nd = PMIX_NEW(prte_node_t);
+    nd->name = strdup("unittest-fq-n02");
+    nd->slots = 4;
+    pmix_list_append(list, &nd->super);
+    if (NULL == write_hostfile("unittest-fq-n02.cluster.test\n", path, sizeof(path))) {
+        fprintf(stderr, "FAIL [domain]: could not write a temp hostfile\n");
+        PMIX_LIST_RELEASE(list);
+        prte_keep_fqdn_hostnames = save_keep;
+        return failures + 1;
+    }
+    rc = prte_util_filter_hostfile_nodes(list, path, false, NULL, 0);
+    unlink(path);
+    CHECK("domain: a hostfile selects the node by its qualified name",
+          PRTE_SUCCESS == rc && PRTE_FLAG_TEST(nd, PRTE_NODE_FLAG_MAPPED));
+    PRTE_FLAG_UNSET(nd, PRTE_NODE_FLAG_MAPPED);
+    spec = strdup("unittest-fq-n02.cluster.test:3");
+    rc = prte_util_filter_dash_host_nodes(list, spec, false, NULL, 0);
+    CHECK("domain: --host selects the node by its qualified name",
+          PRTE_SUCCESS == rc && PRTE_FLAG_TEST(nd, PRTE_NODE_FLAG_MAPPED));
+    free(spec);
+    spec = strdup("unittest-fq-n02.cluster.test:3");
+    CHECK("domain: and gives it the slots it names",
+          3 == prte_util_dash_host_compute_slots(nd, spec));
+    free(spec);
+    PMIX_LIST_RELEASE(list);
+
+    prte_keep_fqdn_hostnames = save_keep;
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_hostname_domain\n");
+    }
+    return failures;
+}
+
+/*
+ * Reading a hostfile, and filtering a job's nodes through one, used to look
+ * each entry up by walking every entry before it - or every node on the
+ * job's list - so the cost grew with the square of the file: 40000 lines
+ * took 27 s. Both now index what they look up. The bound is loose enough
+ * for any build, sanitized or not, and far below what the walk took.
+ *
+ * Filtering also caps each node at the file's "slots=" for the job, and
+ * records the count it had (prte_rmaps_base_record_resize) for the map to
+ * put back. That record was a list walked for every node it took, so a
+ * file capping every node was quadratic again - 40000 nodes took 5 s under
+ * ASan, and twice as many four times as long. Every node is recorded once,
+ * and the counts go back as a map would put them back.
+ */
+static double elapsed(struct timeval *t0)
+{
+    struct timeval t1;
+
+    gettimeofday(&t1, NULL);
+    return (double) (t1.tv_sec - t0->tv_sec) + (double) (t1.tv_usec - t0->tv_usec) / 1e6;
+}
+
+static int test_hostfile_scale(void)
+{
+    int failures = 0, rc, i;
+    const int n = 40000;
+    char path[256], name[32];
+    pmix_list_t nodes;
+    prte_node_t *nd;
+    struct timeval t0;
+    double secs;
+    FILE *fp;
+
+    snprintf(path, sizeof(path), "prte_hf_scale_%lu.txt", (unsigned long) getpid());
+    fp = fopen(path, "w");
+    if (NULL == fp) {
+        fprintf(stderr, "FAIL [hostfile scale]: could not write a temp hostfile\n");
+        return 1;
+    }
+    for (i = 0; i < n; i++) {
+        fprintf(fp, "node%06d slots=2\n", i);
+    }
+    fclose(fp);
+
+    PMIX_CONSTRUCT(&nodes, pmix_list_t);
+    gettimeofday(&t0, NULL);
+    rc = prte_util_add_hostfile_nodes(&nodes, path, NULL, 0);
+    secs = elapsed(&t0);
+    CHECK("a 40000-line hostfile reads", PRTE_SUCCESS == rc && n == (int) pmix_list_get_size(&nodes));
+    if (5.0 < secs) {
+        fprintf(stderr, "FAIL [hostfile scale]: reading %d lines took %.1f s\n", n, secs);
+        failures++;
+    }
+    PMIX_LIST_DESTRUCT(&nodes);
+
+    /* a job's list of as many nodes, filtered through the same file */
+    PMIX_CONSTRUCT(&nodes, pmix_list_t);
+    for (i = 0; i < n; i++) {
+        nd = PMIX_NEW(prte_node_t);
+        snprintf(name, sizeof(name), "node%06d", i);
+        nd->name = strdup(name);
+        nd->slots = 4;
+        pmix_list_append(&nodes, &nd->super);
+    }
+    gettimeofday(&t0, NULL);
+    rc = prte_util_filter_hostfile_nodes(&nodes, path, true, NULL, 0);
+    secs = elapsed(&t0);
+    CHECK("a 40000-node list filters", PRTE_SUCCESS == rc && n == (int) pmix_list_get_size(&nodes));
+    if (5.0 < secs) {
+        fprintf(stderr, "FAIL [hostfile scale]: filtering %d nodes took %.1f s\n", n, secs);
+        failures++;
+    }
+    CHECK("each capped node's count is recorded once",
+          n == (int) pmix_list_get_size(&prte_rmaps_base.resized_nodes));
+    nd = (prte_node_t *) pmix_list_get_first(&nodes);
+    CHECK("...and the file's count is the job's", 2 == nd->slots);
+    /* as the map that filtered would, before the nodes go */
+    prte_rmaps_base_restore_resized();
+    CHECK("...and goes back afterwards", 4 == nd->slots &&
+          0 == pmix_list_get_size(&prte_rmaps_base.resized_nodes));
+    PMIX_LIST_DESTRUCT(&nodes);
+    unlink(path);
+
+    if (0 == failures) {
+        fprintf(stdout, "  PASS test_hostfile_scale\n");
+    }
+    return failures;
+}
+
 static int test_sys_limits(void)
 {
     int failures = 0;
@@ -1992,13 +2389,18 @@ int main(void)
     failures += test_json_window_resizes();
     failures += test_compare_name_fields();
     failures += test_name_printing();
+    failures += test_proc_targeted();
     failures += test_error_strings();
     failures += test_error_bound();
     failures += test_state_strings();
     failures += test_attr_key_names();
     failures += test_attr_round_trip();
     failures += test_dash_host();
+    failures += test_dash_host_names();
     failures += test_hostfile();
+    failures += test_filter_empty();
+    failures += test_hostname_domain();
+    failures += test_hostfile_scale();
     failures += test_textfile();
     failures += test_hostfile_corpus();
     failures += test_rankfile_corpus();
@@ -2006,6 +2408,7 @@ int main(void)
     failures += test_dvm_key();
     failures += test_session_dir();
     failures += test_output_file();
+    failures += test_config_file();
 
     prte_finalize();
 

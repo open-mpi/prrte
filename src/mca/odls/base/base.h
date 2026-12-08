@@ -13,6 +13,7 @@
  * Copyright (c) 2013      Los Alamos National Security, LLC.  All rights reserved.
  * Copyright (c) 2017-2019 Intel, Inc.  All rights reserved.
  * Copyright (c) 2021-2025 Nanook Consulting  All rights reserved.
+ * Copyright (c) 2026      SiPearl.  All rights reserved.
  * $COPYRIGHT$
  *
  * Additional copyrights may follow
@@ -42,6 +43,18 @@
 #include "src/mca/base/pmix_mca_base_framework.h"
 #include "src/mca/iof/base/iof_base_setup.h"
 #include "src/mca/odls/odls.h"
+#include <errno.h>
+
+/* The errno recorded in membind_prep_errno when a memory binding by
+ * attribute found no node to bind to - no local, allowed NUMA node with a
+ * value for the attribute. Neither set_mempolicy() nor sched_setaffinity()
+ * returns it, so bind_errmsg() can name the cause instead of printing
+ * strerror(). */
+#ifdef ENODATA
+#define PRTE_ODLS_MEMATTR_NODATA ENODATA
+#else
+#define PRTE_ODLS_MEMATTR_NODATA ENOENT
+#endif
 
 BEGIN_C_DECLS
 
@@ -152,6 +165,17 @@ typedef struct {
      * both settled on the progress thread before dispatch */
     char *xterm_spec;
     char **xterm_argv;
+    /* Who the child runs as (prte_pmix_server_job_run_as), settled on the
+     * progress thread before dispatch. When cred_switch is set the child
+     * takes these groups, group and user before it execs - all looked up
+     * here, because the child may make only async-signal-safe calls and a
+     * group lookup is not one. cred_uid/cred_gid are the user and group
+     * its PMIx registration names either way. */
+    bool cred_switch;
+    uid_t cred_uid;
+    gid_t cred_gid;
+    gid_t *cred_gids;
+    int cred_ngids;
     prte_iof_base_io_conf_t opts;
     prte_odls_base_fork_local_proc_fn_t fork_local;
     /* CPU/memory binding computed by the parent
@@ -161,6 +185,10 @@ typedef struct {
     hwloc_cpuset_t bind_cpuset;         /* target cpu set, NULL if no binding */
     bool bind_fatal;                    /* preparation hit a required-binding error */
     bool do_membind;                    /* also apply the memory binding policy */
+    prte_hwloc_base_memattr_t membind_memattr; /* --membind for this child's app,
+                                                  else its job's, else the MCA
+                                                  default - resolved on the
+                                                  progress thread with the rest */
     hwloc_membind_policy_t membind_policy;
     int membind_flags;
     int membind_prep_errno;             /* nonzero: report this instead of
@@ -202,6 +230,21 @@ PRTE_EXPORT void prte_odls_base_default_wait_local_proc(int fd, short sd, void *
 
 /* define a function type to signal a local proc */
 typedef int (*prte_odls_base_signal_local_fn_t)(pid_t pid, int signum);
+
+/* Check an app's working directory, if check_cwd, and its executable, if
+ * check_app, as uid/gid, in a child. With check_cwd the directory is
+ * entered, falling back to that user's home directory when usercwd is
+ * false, and on success app->cwd and *wdir take what was used and the
+ * absolute directory, and the app's PWD is set; without it the directory
+ * is only entered. With check_app the executable is resolved through the
+ * app's PATH and checked for execution, and app->app takes what was found
+ * - so it is called once the app's environment is complete. Returns PMIx's PMIX_ERR_JOB_WDIR_NOT_ACCESSIBLE,
+ * PMIX_ERR_JOB_EXE_NOT_FOUND or PMIX_ERR_EXE_NOT_ACCESSIBLE as
+ * pmix_util_check_context_cwd()/_app() would. Used for a job whose owner
+ * is not the daemon's own user. */
+PRTE_EXPORT int prte_odls_base_check_as_owner(prte_app_context_t *app, char **wdir, uid_t uid,
+                                              gid_t gid, bool usercwd, bool check_cwd,
+                                              bool check_app);
 
 PRTE_EXPORT int
 prte_odls_base_default_signal_local_procs(const pmix_proc_t *proc, int32_t signal,
@@ -259,6 +302,12 @@ PRTE_EXPORT void prte_odls_base_child_fail(int write_fd, int exit_status,
                                            int errnum) __prte_attribute_noreturn__;
 PRTE_EXPORT void prte_odls_base_child_warn(int write_fd, prte_odls_child_err_t which,
                                            int errnum);
+
+/* In the forked child: become the user, group and groups the caddy names
+ * (cd->cred_switch), and check that it took - reporting a failure up the
+ * pipe, which does not return. Nothing to do when no switch is asked for.
+ * Async-signal-safe; see odls_base_cred.c. */
+PRTE_EXPORT void prte_odls_base_set_credentials(prte_odls_spawn_caddy_t *cd, int write_fd);
 
 
 /* Fail every local child of job "ns" belonging to app index "j" (UINT_MAX

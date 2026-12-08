@@ -20,6 +20,7 @@
  * Copyright (c) 2017      Mellanox Technologies Ltd. All rights reserved.
  * Copyright (c) 2017-2020 IBM Corporation.  All rights reserved.
  * Copyright (c) 2021-2026 Nanook Consulting  All rights reserved.
+ * Copyright (c) 2026      SiPearl.  All rights reserved.
  * $COPYRIGHT$
  *
  * Additional copyrights may follow
@@ -35,6 +36,12 @@
 #    include <sys/wait.h>
 #endif
 #include <errno.h>
+#include <fcntl.h>
+#include <pwd.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
 #ifdef HAVE_SYS_STAT_H
 #    include <sys/stat.h>
 #endif /* HAVE_SYS_STAT_H */
@@ -77,6 +84,7 @@
 #include "src/mca/state/state.h"
 
 #include "src/prted/pmix/pmix_server.h"
+#include "src/prted/pmix/pmix_server_internal.h"
 #include "src/prted/prted.h"
 #include "src/runtime/prte_globals.h"
 #include "src/runtime/prte_wait.h"
@@ -399,10 +407,49 @@ int prte_odls_base_default_get_add_procs_data(pmix_data_buffer_t *buffer, pmix_n
     PMIX_DATA_ARRAY_DESTRUCT(&darray);
     PMIX_INFO_LIST_RELEASE(mlist);
 
-    /* add in the user's uid and gid */
-    uid = geteuid();
+    /* and the process that spawned the job, if an application process did.
+     * A fabric key that processes must share to reach each other - OPX's,
+     * for one - is given to a job and the jobs it spawns, so the spawned
+     * job's key is found from its parent's.  The test is the one
+     * pmix_server_register_fns.c applies before it reports PMIX_PARENT_ID
+     * to the job's processes: the DVM itself, a tool, and a tool holding an
+     * application process's name are no parent. */
+    {
+        pmix_proc_t *pproc = NULL;
+        prte_job_t *pjob = NULL;
+
+        if (prte_get_attribute(&jdata->attributes, PRTE_JOB_LAUNCH_PROXY, (void **) &pproc,
+                               PMIX_PROC)) {
+            if (!PMIX_CHECK_NSPACE_STRICT(PRTE_PROC_MY_NAME->nspace, pproc->nspace)) {
+                pjob = prte_get_job_data_object(pproc->nspace);
+            }
+            if (NULL != pjob && PRTE_FLAG_TEST(pjob, PRTE_JOB_FLAG_TOOL)) {
+                pjob = NULL;
+            }
+            if (PRTE_ATTR_IS_TRUE(&jdata->attributes, PRTE_JOB_NO_PARENT_PROC)) {
+                pjob = NULL;
+            }
+            if (NULL != pjob) {
+                PMIX_INFO_LIST_ADD(ret, ilist, PMIX_PARENT_ID, pproc, PMIX_PROC);
+            }
+            PMIX_PROC_RELEASE(pproc);
+        }
+    }
+
+    /* add in the uid and gid the job's processes run as */
+    {
+        uid_t ruid;
+        gid_t rgid;
+        bool change;
+
+        if (PRTE_SUCCESS != prte_pmix_server_job_run_as(jdata, &ruid, &rgid, &change)) {
+            ruid = geteuid();
+            rgid = getegid();
+        }
+        uid = (uint32_t) ruid;
+        gid = (uint32_t) rgid;
+    }
     PMIX_INFO_LIST_ADD(ret, ilist, PMIX_USERID, &uid, PMIX_UINT32);
-    gid = getegid();
     PMIX_INFO_LIST_ADD(ret, ilist, PMIX_GRPID, &gid, PMIX_UINT32);
 
     /* if they haven't harvested envars, do so now */
@@ -1023,8 +1070,8 @@ int prte_odls_base_default_construct_child_list(pmix_data_buffer_t *buffer, pmix
             goto REPORT_ERROR;
         }
         if (NULL == jdata->schizo) {
-            prte_show_help(PRTE_JOB_NSPACE(jdata), "help-schizo-base.txt", "no-proxy", true,
-                           prte_tool_basename, "NULL");
+            prte_show_help_job(jdata, "help-schizo-base.txt", "no-proxy", true,
+                               prte_tool_basename, "NULL");
             rc = PRTE_ERR_NOT_FOUND;
             goto REPORT_ERROR;
         }
@@ -1054,8 +1101,8 @@ int prte_odls_base_default_construct_child_list(pmix_data_buffer_t *buffer, pmix
         }
         jdata->schizo = (struct prte_schizo_base_module_t*)prte_schizo_base_detect_proxy(tmp);
         if (NULL == jdata->schizo) {
-            prte_show_help(PRTE_JOB_NSPACE(jdata), "help-schizo-base.txt", "no-proxy", true,
-                           prte_tool_basename, (NULL == tmp) ? "NULL" : tmp);
+            prte_show_help_job(jdata, "help-schizo-base.txt", "no-proxy", true,
+                               prte_tool_basename, (NULL == tmp) ? "NULL" : tmp);
             if (NULL != tmp) {
                 free(tmp);
             }
@@ -1084,6 +1131,13 @@ int prte_odls_base_default_construct_child_list(pmix_data_buffer_t *buffer, pmix
         cnt = 1;
         ret = PMIx_Data_unpack(NULL, &pbuf, &ninfo, &cnt, PMIX_SIZE);
         if (PMIX_SUCCESS != ret) {
+            PMIX_ERROR_LOG(ret);
+            PMIX_DATA_BUFFER_DESTRUCT(&pbuf);
+            rc = PRTE_ERROR;
+            goto REPORT_ERROR;
+        }
+        if (!prte_pmix_count_fits(&pbuf, ninfo)) {
+            ret = PMIX_ERR_BAD_PARAM;
             PMIX_ERROR_LOG(ret);
             PMIX_DATA_BUFFER_DESTRUCT(&pbuf);
             rc = PRTE_ERROR;
@@ -1297,6 +1351,215 @@ REPORT_ERROR:
     return rc;
 }
 
+/*
+ * The working directory and the executable, checked as the job's owner.
+ *
+ * pmix_util_check_context_cwd() and _app() decide where a job runs and what
+ * it runs - chdir() into the directory, fall back to the home directory when
+ * the directory was not one the user asked for, search PATH for a naked
+ * name, access(X_OK) - and they decide it as whoever calls them. Here that
+ * is the daemon's user, which for a job of another user's is root: a
+ * directory or program only root can reach passed, a naked name could
+ * resolve to one the owner cannot run, the fallback went to root's own home
+ * rather than the owner's, and the daemon itself moved into directories the
+ * user named. So for a job of another user's, each check is made in a
+ * child that is the owner (prte_pmix_server_work_as), and the daemon reads
+ * the answers back. They are two children, at the two places the checks
+ * have always been made: the directory in setup_path(), before anything is
+ * placed in it, and the executable once the job's environment is complete -
+ * the env directives that set its PATH are applied in between. A job of the
+ * daemon's own user is checked in place, as before: the identity is
+ * already the right one, and the launch path pays for no child.
+ *
+ * The child writes a status, then the directory it used, the absolute
+ * directory it ended up in and the executable it resolved, each as a length
+ * and its bytes, into the daemon's temporary file. The owner's home
+ * directory is looked up before the fork: NSS is not safe to call in it.
+ */
+typedef struct {
+    const char *cwd;  /* app->cwd, if there is one */
+    bool check_cwd;   /* decide the directory, or only enter it */
+    bool usercwd;     /* the user asked for that directory */
+    const char *home; /* the owner's home directory, or NULL */
+    const char *app;  /* app->app, NULL if it is not to be checked */
+    char **env;       /* app->env, for its PATH */
+    int out;          /* the daemon's temporary file */
+} prte_odls_owner_check_t;
+
+static int put_bytes(int fd, off_t *off, const void *p, size_t n)
+{
+    const char *b = (const char *) p;
+    ssize_t nw;
+
+    while (0 < n) {
+        nw = pwrite(fd, b, n, *off);
+        if (0 > nw && EINTR == errno) {
+            continue;
+        }
+        if (0 >= nw) {
+            return -1;
+        }
+        b += nw;
+        n -= (size_t) nw;
+        *off += nw;
+    }
+    return 0;
+}
+
+static int put_str(int fd, off_t *off, const char *s)
+{
+    uint32_t len = (NULL == s) ? 0 : (uint32_t) strlen(s);
+
+    if (0 != put_bytes(fd, off, &len, sizeof(len))) {
+        return -1;
+    }
+    return (0 == len) ? 0 : put_bytes(fd, off, s, len);
+}
+
+static int owner_check_fn(void *arg)
+{
+    prte_odls_owner_check_t *oc = (prte_odls_owner_check_t *) arg;
+    int32_t status = PMIX_SUCCESS;
+    const char *used = oc->cwd;
+    char dir[PRTE_PATH_MAX];
+    char *app = NULL;
+    off_t off = 0;
+
+    /* as pmix_util_check_context_cwd() does, but as the owner, and falling
+     * back to the owner's home directory - or, when the directory was
+     * decided already, only entering it, so a relative program is looked
+     * up from there */
+    if (NULL != oc->cwd && 0 != chdir(oc->cwd)) {
+        if (!oc->check_cwd || oc->usercwd) {
+            status = PMIX_ERR_JOB_WDIR_NOT_ACCESSIBLE;
+        } else if (NULL != oc->home) {
+            if (0 != chdir(oc->home)) {
+                status = PMIX_ERR_JOB_WDIR_NOT_ACCESSIBLE;
+            } else {
+                used = oc->home;
+            }
+        }
+    }
+    dir[0] = '\0';
+    if (PMIX_SUCCESS == status && NULL == getcwd(dir, sizeof(dir))) {
+        status = PRTE_ERR_OUT_OF_RESOURCE;
+    }
+    if (PMIX_SUCCESS == status && NULL != oc->app) {
+        app = strdup(oc->app);
+        status = (NULL == app) ? PRTE_ERR_OUT_OF_RESOURCE
+                               : pmix_util_check_context_app(&app, (char *) used, oc->env);
+    }
+    if (0 != put_bytes(oc->out, &off, &status, sizeof(status)) ||
+        0 != put_str(oc->out, &off, used) || 0 != put_str(oc->out, &off, dir) ||
+        0 != put_str(oc->out, &off, app)) {
+        return -1;
+    }
+    return 0;
+}
+
+static int get_str(int fd, off_t *off, char **s)
+{
+    uint32_t len;
+
+    *s = NULL;
+    if (sizeof(len) != pread(fd, &len, sizeof(len), *off)) {
+        return -1;
+    }
+    *off += sizeof(len);
+    if (0 == len) {
+        return 0;
+    }
+    if (4 * PRTE_PATH_MAX < len || NULL == (*s = (char *) malloc(len + 1))) {
+        return -1;
+    }
+    if ((ssize_t) len != pread(fd, *s, len, *off)) {
+        free(*s);
+        *s = NULL;
+        return -1;
+    }
+    (*s)[len] = '\0';
+    *off += len;
+    return 0;
+}
+
+int prte_odls_base_check_as_owner(prte_app_context_t *app, char **wdir, uid_t uid, gid_t gid,
+                                  bool usercwd, bool check_cwd, bool check_app)
+{
+    prte_odls_owner_check_t oc;
+    struct passwd pwd, *pwp = NULL;
+    char pwbuf[4096];
+    char *used = NULL, *dir = NULL, *exe = NULL;
+    int32_t status;
+    off_t off = 0;
+    FILE *tf;
+    int rc;
+
+    memset(&oc, 0, sizeof(oc));
+    oc.cwd = app->cwd;
+    oc.check_cwd = check_cwd;
+    oc.usercwd = usercwd;
+    if (0 == getpwuid_r(uid, &pwd, pwbuf, sizeof(pwbuf), &pwp) && NULL != pwp) {
+        oc.home = pwp->pw_dir;
+    }
+    oc.app = check_app ? app->app : NULL;
+    oc.env = app->env;
+    tf = tmpfile();
+    if (NULL == tf) {
+        return PRTE_ERR_OUT_OF_RESOURCE;
+    }
+    /* nothing we launch should inherit it */
+    (void) fcntl(fileno(tf), F_SETFD, FD_CLOEXEC);
+    oc.out = fileno(tf);
+    if (0 != prte_pmix_server_work_as(uid, gid, owner_check_fn, &oc)) {
+        /* it did not answer in time - the directory is on a filesystem
+         * that has stopped answering - or could not be run */
+        fclose(tf);
+        return PMIX_ERR_JOB_WDIR_NOT_ACCESSIBLE;
+    }
+    if (sizeof(status) != pread(fileno(tf), &status, sizeof(status), 0)) {
+        fclose(tf);
+        return PRTE_ERROR;
+    }
+    off = sizeof(status);
+    if (0 != get_str(fileno(tf), &off, &used) || 0 != get_str(fileno(tf), &off, &dir) ||
+        0 != get_str(fileno(tf), &off, &exe)) {
+        fclose(tf);
+        free(used);
+        free(dir);
+        free(exe);
+        return PRTE_ERROR;
+    }
+    fclose(tf);
+    rc = status;
+    if (PMIX_SUCCESS == rc && check_cwd) {
+        /* the directory the job runs in: the fallback, if it came to that */
+        if (NULL != used && (NULL == app->cwd || 0 != strcmp(used, app->cwd))) {
+            free(app->cwd);
+            app->cwd = used;
+            used = NULL;
+        }
+        if (NULL != dir && NULL != wdir) {
+            if (NULL != *wdir) {
+                free(*wdir);
+            }
+            *wdir = dir;
+            PMIx_Setenv("PWD", dir, true, &app->env);
+            dir = NULL;
+        }
+    }
+    if (PMIX_SUCCESS == rc) {
+        if (NULL != exe) {
+            free(app->app);
+            app->app = exe;
+            exe = NULL;
+        }
+    }
+    free(used);
+    free(dir);
+    free(exe);
+    return rc;
+}
+
 static int setup_path(prte_job_t *job, prte_app_context_t *app, char **wdir)
 {
     int rc = PRTE_SUCCESS;
@@ -1342,6 +1605,21 @@ static int setup_path(prte_job_t *job, prte_app_context_t *app, char **wdir)
         */
         if (PRTE_ATTR_IS_TRUE(&app->attributes, PRTE_APP_USER_CWD)) {
             usercwd = true;
+        }
+        /* a job of another user's is checked as that user - see
+         * prte_odls_base_check_as_owner(). Its executable is checked later,
+         * where everyone's is: the job's environment, and with it its PATH,
+         * is not complete until the env directives have been applied */
+        {
+            uid_t uid;
+            gid_t gid;
+            bool change = false;
+
+            if (NULL != job &&
+                PRTE_SUCCESS == prte_pmix_server_job_run_as(job, &uid, &gid, &change) && change) {
+                rc = prte_odls_base_check_as_owner(app, wdir, uid, gid, usercwd, true, false);
+                goto CLEANUP;
+            }
         }
         rc = pmix_util_check_context_cwd(&app->cwd, true, usercwd);
         if (PMIX_SUCCESS != rc) {
@@ -1650,8 +1928,9 @@ void prte_odls_base_spawn_proc(int fd, short sd, void *cbdata)
         }
         cd->cmd = pmix_path_findv(cd->argv[0], X_OK, prte_launch_environ, NULL);
         if (NULL == cd->cmd) {
-            prte_show_help(PRTE_JOB_NSPACE(jobdat), "help-prte-odls-base.txt", "prte-odls-base:fork-agent-not-found", true,
-                           prte_process_info.nodename, ptr);
+            prte_show_help_job(jobdat, "help-prte-odls-base.txt",
+                               "prte-odls-base:fork-agent-not-found", true,
+                               prte_process_info.nodename, ptr);
             rc = PRTE_ERR_NOT_FOUND;
             state = PRTE_PROC_STATE_FAILED_TO_LAUNCH;
             goto errorout;
@@ -1665,8 +1944,9 @@ void prte_odls_base_spawn_proc(int fd, short sd, void *cbdata)
         }
         cd->cmd = pmix_path_findv(cd->argv[0], X_OK, prte_launch_environ, NULL);
         if (NULL == cd->cmd) {
-            prte_show_help(PRTE_JOB_NSPACE(jobdat), "help-prte-odls-base.txt", "prte-odls-base:fork-agent-not-found", true,
-                           prte_process_info.nodename, cd->argv[0]);
+            prte_show_help_job(jobdat, "help-prte-odls-base.txt",
+                               "prte-odls-base:fork-agent-not-found", true,
+                               prte_process_info.nodename, cd->argv[0]);
             rc = PRTE_ERR_NOT_FOUND;
             state = PRTE_PROC_STATE_FAILED_TO_LAUNCH;
             goto errorout;
@@ -1954,6 +2234,17 @@ void prte_odls_base_process_envars(prte_job_t *jdata,
     }
 }
 
+/* The memory binding a child is to get: its app's "--membind", else its
+ * job's, else the DVM's hwloc_default_membind. It is applied by
+ * prte_odls_base_prepare_binding() only if the mapper gave the child a
+ * cpuset; the HNP has already warned, once per app, about the children it
+ * did not. Reads attribute lists, so progress thread only (see
+ * prte_odls_spawn_caddy_t). */
+static prte_hwloc_base_memattr_t membind_resolve(prte_job_t *jobdat, prte_app_context_t *app)
+{
+    return prte_hwloc_base_membind_resolve(jobdat, app);
+}
+
 /* Resolve the job attributes the fork path consults onto a caddy, and copy
  * them from one caddy to another.  Progress thread only. */
 static void spawn_caddy_resolve(prte_odls_spawn_caddy_t *cd, prte_job_t *jobdat)
@@ -1985,6 +2276,83 @@ static void spawn_caddy_resolve(prte_odls_spawn_caddy_t *cd, prte_job_t *jobdat)
     }
 }
 
+/* Who this job's processes are started as here, and - when that is its
+ * owner rather than ourselves - the groups they take. Resolved before
+ * dispatch with the rest, because the lookup behind the groups may not be
+ * made in the child: it can only make async-signal-safe calls. A job this
+ * daemon may not start (prte_pmix_server_job_run_as) is reported here and
+ * answered PRTE_ERR_SILENT. Progress thread only. */
+static int spawn_caddy_credentials(prte_odls_spawn_caddy_t *cd, prte_job_t *jobdat)
+{
+    pmix_data_array_t *groups = NULL;
+    pmix_status_t prc;
+    size_t n, ngids;
+    long max;
+    bool change;
+    int rc;
+
+    if (NULL != cd->cred_gids) {
+        free(cd->cred_gids);
+        cd->cred_gids = NULL;
+    }
+    cd->cred_ngids = 0;
+    cd->cred_switch = false;
+    rc = prte_pmix_server_job_run_as(jobdat, &cd->cred_uid, &cd->cred_gid, &change);
+    if (PRTE_ERR_PERM == rc) {
+        prte_show_help_job(jobdat, "help-prte-odls-base.txt", "run-as-refused",
+                           true, prte_process_info.nodename, PRTE_JOB_NSPACE(jobdat),
+                           (unsigned long) prte_pmix_server_job_owner(jobdat),
+                           (unsigned long) prte_process_info.euid);
+        return PRTE_ERR_SILENT;
+    }
+    if (PRTE_SUCCESS != rc) {
+        prte_show_help_job(jobdat, "help-prte-odls-base.txt", "run-as-no-group",
+                           true, prte_process_info.nodename, PRTE_JOB_NSPACE(jobdat),
+                           (unsigned long) prte_pmix_server_job_owner(jobdat));
+        return PRTE_ERR_SILENT;
+    }
+    if (!change) {
+        return PRTE_SUCCESS;
+    }
+
+    prc = prte_pmix_server_owner_groups(cd->cred_uid, &groups);
+    if (PMIX_SUCCESS != prc) {
+        return PRTE_ERR_OUT_OF_RESOURCE;
+    }
+    ngids = (NULL == groups) ? 0 : groups->size;
+    if (0 == ngids) {
+        /* none found - an owner with no account on this node, say - so
+         * it keeps its own group alone */
+        cd->cred_gids = (gid_t *) malloc(sizeof(gid_t));
+        if (NULL == cd->cred_gids) {
+            return PRTE_ERR_OUT_OF_RESOURCE;
+        }
+        cd->cred_gids[0] = cd->cred_gid;
+        cd->cred_ngids = 1;
+    } else {
+        /* no more than the kernel takes. Leaving groups out loses the
+         * process access it would have had, never gains it any */
+        max = sysconf(_SC_NGROUPS_MAX);
+        if (0 < max && (long) ngids > max) {
+            ngids = (size_t) max;
+        }
+        cd->cred_gids = (gid_t *) malloc(ngids * sizeof(gid_t));
+        if (NULL == cd->cred_gids) {
+            PMIX_DATA_ARRAY_FREE(groups);
+            return PRTE_ERR_OUT_OF_RESOURCE;
+        }
+        for (n = 0; n < ngids; n++) {
+            cd->cred_gids[n] = (gid_t) ((uint32_t *) groups->array)[n];
+        }
+        cd->cred_ngids = (int) ngids;
+    }
+    if (NULL != groups) {
+        PMIX_DATA_ARRAY_FREE(groups);
+    }
+    cd->cred_switch = true;
+    return PRTE_SUCCESS;
+}
+
 /* Decide whether this child is to be run inside an xterm and, if so,
  * build the command to do it.  "--xterm" is a directive of the job, not of
  * the DVM: a persistent DVM's daemons were started long before the job that
@@ -2012,8 +2380,8 @@ static int xterm_select(prte_odls_spawn_caddy_t *cd, prte_job_t *jobdat, prte_pr
     }
     rc = prte_parse_xterm_option(cd->xterm_spec, &ranges, &nranges, &all, &hold, &badrank);
     if (PRTE_ERR_VALUE_OUT_OF_BOUNDS == rc) {
-        prte_show_help(PRTE_JOB_NSPACE(jobdat), "help-prte-odls-base.txt",
-                       "prte-odls-base:xterm-neg-rank", true, (int) badrank);
+        prte_show_help_job(jobdat, "help-prte-odls-base.txt",
+                           "prte-odls-base:xterm-neg-rank", true, (int) badrank);
         return PRTE_ERR_BAD_PARAM;
     } else if (PRTE_SUCCESS != rc) {
         PRTE_ERROR_LOG(rc);
@@ -2021,10 +2389,10 @@ static int xterm_select(prte_odls_spawn_caddy_t *cd, prte_job_t *jobdat, prte_pr
     }
     for (n = 0; n < nranges; n++) {
         if (jobdat->num_procs <= ranges[n].hi) {
-            prte_show_help(PRTE_JOB_NSPACE(jobdat), "help-prte-odls-base.txt",
-                           "prte-odls-base:xterm-rank-out-of-bounds", true,
-                           prte_process_info.nodename, (int) ranges[n].hi,
-                           (int) jobdat->num_procs);
+            prte_show_help_job(jobdat, "help-prte-odls-base.txt",
+                               "prte-odls-base:xterm-rank-out-of-bounds", true,
+                               prte_process_info.nodename, (int) ranges[n].hi,
+                               (int) jobdat->num_procs);
             free(ranges);
             return PRTE_ERR_BAD_PARAM;
         }
@@ -2037,8 +2405,8 @@ static int xterm_select(prte_odls_spawn_caddy_t *cd, prte_job_t *jobdat, prte_pr
 
     path = pmix_find_absolute_path("xterm");
     if (NULL == path) {
-        prte_show_help(PRTE_JOB_NSPACE(jobdat), "help-prte-odls-base.txt",
-                       "prte-odls-base:xterm-not-found", true, prte_process_info.nodename);
+        prte_show_help_job(jobdat, "help-prte-odls-base.txt",
+                           "prte-odls-base:xterm-not-found", true, prte_process_info.nodename);
         return PRTE_ERR_NOT_FOUND;
     }
     PMIx_Argv_append_nosize(&cd->xterm_argv, path);
@@ -2054,7 +2422,7 @@ static int xterm_select(prte_odls_spawn_caddy_t *cd, prte_job_t *jobdat, prte_pr
     return PRTE_SUCCESS;
 }
 
-static void spawn_caddy_copy(prte_odls_spawn_caddy_t *dst, prte_odls_spawn_caddy_t *src)
+static int spawn_caddy_copy(prte_odls_spawn_caddy_t *dst, prte_odls_spawn_caddy_t *src)
 {
     dst->do_not_spawn = src->do_not_spawn;
     dst->stop_on_exec = src->stop_on_exec;
@@ -2067,6 +2435,20 @@ static void spawn_caddy_copy(prte_odls_spawn_caddy_t *dst, prte_odls_spawn_caddy
     if (NULL != src->xterm_spec) {
         dst->xterm_spec = strdup(src->xterm_spec);
     }
+    dst->cred_uid = src->cred_uid;
+    dst->cred_gid = src->cred_gid;
+    if (src->cred_switch) {
+        /* a child that cannot be given its groups must not be started:
+         * without them it would keep ours */
+        dst->cred_gids = (gid_t *) malloc(src->cred_ngids * sizeof(gid_t));
+        if (NULL == dst->cred_gids) {
+            return PRTE_ERR_OUT_OF_RESOURCE;
+        }
+        memcpy(dst->cred_gids, src->cred_gids, src->cred_ngids * sizeof(gid_t));
+        dst->cred_ngids = src->cred_ngids;
+        dst->cred_switch = true;
+    }
+    return PRTE_SUCCESS;
 }
 
 /* Clear a child's record of any previous launch before handing it to a
@@ -2215,6 +2597,11 @@ void prte_odls_base_default_launch_local(int fd, short sd, void *cbdata)
      * (see prte_odls_spawn_caddy_t) - resolved here, past the retries above,
      * which return without passing the cleanup below */
     spawn_caddy_resolve(&proto, jobdat);
+    if (PRTE_SUCCESS != (rc = spawn_caddy_credentials(&proto, jobdat))) {
+        PRTE_ODLS_SET_ERROR(job, rc, UINT_MAX);
+        PRTE_ACTIVATE_JOB_STATE(jobdat, PRTE_JOB_STATE_FAILED_TO_LAUNCH);
+        goto GETOUT;
+    }
 
     for (j = 0; j < jobdat->apps->size; j++) {
         app = (prte_app_context_t *) pmix_pointer_array_get_item(jobdat->apps, j);
@@ -2288,7 +2675,24 @@ void prte_odls_base_default_launch_local(int fd, short sd, void *cbdata)
             goto GETOUT;
         }
 
-        rc = pmix_util_check_context_app(&app->app, app->cwd, app->env);
+        /* found and checked as the job's owner, for a job of another
+         * user's (prte_odls_base_check_as_owner): here, with the job's
+         * environment complete, so it is searched for on the PATH the job
+         * will have. Folded into setup_path(), it was searched for before
+         * the env directives were applied, and a PATH given with -x was
+         * not the one searched. */
+        {
+            uid_t ouid;
+            gid_t ogid;
+            bool change = false;
+
+            if (PRTE_SUCCESS == prte_pmix_server_job_run_as(jobdat, &ouid, &ogid, &change) &&
+                change) {
+                rc = prte_odls_base_check_as_owner(app, NULL, ouid, ogid, false, false, true);
+            } else {
+                rc = pmix_util_check_context_app(&app->app, app->cwd, app->env);
+            }
+        }
         /* do not ERROR_LOG - it will be reported elsewhere */
         if (PMIX_SUCCESS != rc) {
             /* Deliberately NOT converted - see the note in setup_path().
@@ -2305,8 +2709,8 @@ void prte_odls_base_default_launch_local(int fd, short sd, void *cbdata)
         if (PRTE_SUCCESS != (rc = prte_util_init_sys_limits(&msg))) {
             /* the "Application name" field is a %s - pass the app's
              * executable, not the app_context object itself */
-            prte_show_help(PRTE_JOB_NSPACE(jobdat), "help-prte-odls-default.txt", "set limit", true,
-                           prte_process_info.nodename, app->app, __FILE__, __LINE__, msg);
+            prte_show_help_job(jobdat, "help-prte-odls-default.txt", "set limit", true,
+                               prte_process_info.nodename, app->app, __FILE__, __LINE__, msg);
             /* flag this app's procs and abort the whole job (see setup_fork) */
             PRTE_ODLS_SET_ERROR(job, rc, j);
             PRTE_ACTIVATE_JOB_STATE(jobdat, PRTE_JOB_STATE_FAILED_TO_LAUNCH);
@@ -2415,8 +2819,10 @@ void prte_odls_base_default_launch_local(int fd, short sd, void *cbdata)
             cd->child = child;
             cd->fork_local = fork_local;
             cd->index_argv = index_argv;
-            spawn_caddy_copy(cd, &proto);
-            if (PRTE_SUCCESS != (rc = xterm_select(cd, jobdat, child))) {
+            rc = spawn_caddy_copy(cd, &proto);
+            /* per app, so not part of the job-level prototype */
+            cd->membind_memattr = membind_resolve(jobdat, app);
+            if (PRTE_SUCCESS != rc || PRTE_SUCCESS != (rc = xterm_select(cd, jobdat, child))) {
                 child->exit_code = rc;
                 PMIX_RELEASE(cd);
                 /* see the note on the prefork failure below */
@@ -3080,10 +3486,14 @@ int prte_odls_base_default_kill_local_procs(pmix_pointer_array_t *procs,
 
             /* Since we are not going to wait for this process, make sure
              * we mark it as not-alive so that we don't wait for it
-             * in orted_cmd
-             */
+             * in orted_cmd. Not-alive is also what keeps anything from
+             * signalling the pid again once it may have been reused, so
+             * the pid itself is kept - as the reaper keeps it for a child
+             * that exited on its own - for the report of how the proc
+             * ended, which names it. Zeroing it here made a proc that
+             * called abort and was then killed with its job be reported
+             * as "PID 0". */
             PRTE_FLAG_UNSET(cd->child, PRTE_PROC_FLAG_ALIVE);
-            cd->child->pid = 0;
 
             if (prte_finalizing) {
                 continue;
@@ -3187,7 +3597,9 @@ int prte_odls_base_default_restart_proc(prte_proc_t *child,
     cd->child = child;
     cd->fork_local = fork_local;
     spawn_caddy_resolve(cd, jobdat);
-    if (PRTE_SUCCESS != (rc = xterm_select(cd, jobdat, child))) {
+    cd->membind_memattr = membind_resolve(jobdat, app);
+    if (PRTE_SUCCESS != (rc = spawn_caddy_credentials(cd, jobdat)) ||
+        PRTE_SUCCESS != (rc = xterm_select(cd, jobdat, child))) {
         child->exit_code = rc;
         PMIX_RELEASE(cd);
         PRTE_ACTIVATE_PROC_STATE(&child->name, PRTE_PROC_STATE_FAILED_TO_LAUNCH);
@@ -3218,6 +3630,38 @@ int prte_odls_base_default_restart_proc(prte_proc_t *child,
             PRTE_ACTIVATE_PROC_STATE(&child->name, PRTE_PROC_STATE_FAILED_TO_LAUNCH);
             goto CLEANUP;
         }
+    }
+    /* The new incarnation is a participant in its job's collectives again,
+     * under the same rank. Two things counted the old one out when it
+     * terminated, and both have to be undone before it is launched:
+     *
+     *  - the departed set the fences consult (grpcomm_departed.c). Done
+     *    first, so the news travels up the routing tree ahead of anything
+     *    the new process contributes; left standing, a fence would stop
+     *    waiting for a live process and complete without it;
+     *  - its PMIx registration, which the termination accounting gives up
+     *    (state/prted, and state/base for a process the HNP hosts). The
+     *    server refuses the connection of a rank it does not have, and
+     *    registering it again is also what counts it back into its job's
+     *    collectives there. A rank still registered is updated, which is
+     *    not a failure. */
+    prte_grpcomm_proc_restarted(&child->name);
+    rc = PMIx_server_register_client(&child->name, cd->cred_uid, cd->cred_gid,
+                                     (void *) child, NULL, NULL);
+    if (PMIX_ERR_DUPLICATE_KEY == rc ||
+#ifdef PMIX_UPDATED
+        PMIX_UPDATED == rc ||
+#endif
+        PMIX_OPERATION_SUCCEEDED == rc) {
+        rc = PMIX_SUCCESS;
+    }
+    if (PMIX_SUCCESS != rc) {
+        PMIX_ERROR_LOG(rc);
+        child->exit_code = prte_pmix_convert_status(rc);
+        PMIX_RELEASE(cd);
+        PRTE_ACTIVATE_PROC_STATE(&child->name, PRTE_PROC_STATE_FAILED_TO_LAUNCH);
+        rc = prte_pmix_convert_status(rc);
+        goto CLEANUP;
     }
     /* see comment in launch_local_procs() regarding STOP_ON_EXEC + ptrace
      * tracer-thread affinity */

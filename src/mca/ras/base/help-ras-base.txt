@@ -43,6 +43,34 @@ file could not be opened for reading:
 
 Please check the filename and try again.
 #
+[ras-base:addhost-not-a-file]
+A request was made to add hosts from a hostfile, but the
+path given is not a regular file:
+
+  File: %s
+
+A directory, FIFO, device or socket cannot be read as a hostfile.
+Please check the filename and try again.
+#
+[ras-base:addhost-bad-name]
+A host in an add-hostfile is not a name a host can have:
+
+  Host: %s
+  File: %s
+
+A host's name is made of letters, digits, ".", "-" and "_", and does
+not begin with "-".
+#
+[ras-base:addhost-user-host]
+A host in an add-hostfile names an account to reach it as:
+
+  Host: %s
+  File: %s
+
+The DVM reaches every node as the user it runs as, and runs no daemon as
+any other user, so a host may not be given as "user@host". Remove the
+account and try again.
+#
 [negative-slots]
 A host was provided in an add-hostfile that is unknown
 to the DVM but was given a negative number of slots:
@@ -199,3 +227,168 @@ A request named a node that another session holds:
 
 A session keeps its nodes until it ends or releases them, so they cannot
 be given to another session or reservation. The request was refused.
+#
+[ras-base:user-host]
+A request naming hosts was refused, because a host in it names an account
+to reach it as ("user@host"):
+
+  Request:  %s
+
+The DVM reaches every node as the user it runs as, and runs no daemon as
+any other user, so a host may not name an account. Remove it and try
+again.
+#
+[ras-base:grow-not-permitted]
+A request to bring hosts into the DVM was refused, because the user
+who made it may not ask for what it named:
+
+  Request:  %s
+  Named:    %s
+
+Bringing hosts into a DVM changes what it consists of, and is for root,
+the user the DVM runs as, and the users and groups the DVM was started
+with ("--rtos users=..." and "groups=..."). A file of hosts is read as
+the user who named it, and its hosts are judged the same way. A session
+control directive to instantiate
+or extend a session is held to the same rules, including when it comes
+from the session's owner: a user asks for more resources with an
+allocation request, which the scheduler decides.
+#
+[ras-base:limit-not-permitted]
+A request to change an allocation's time limit was refused:
+
+  Allocation:  %s
+
+The limit was set by the scheduler, or by a user who may change the DVM
+(root, the user the DVM runs as, and the users and groups the DVM was
+started with), and only they may change it. A limit the allocation's
+owner set on its own request may be changed by the owner.
+#
+[ras-base:release-not-permitted]
+A request to take nodes out of the DVM was refused, because the user who
+made it may not release what it named:
+
+  Named:  %s
+
+An allocation, and a node of a reservation, may be released by the
+reservation's owner, root and the user the DVM runs as - and by members of
+its group, when that group was named for it. A node of the DVM's general pool, or a number of nodes the
+DVM is to choose, may be released only by those who may change what the
+DVM consists of: root, the user the DVM runs as, and the users and groups
+the DVM was started with ("--rtos users=..." and "groups=...").
+#
+[ras-base:alloc-owner-missing]
+An allocation request was answered without saying whom the allocation
+belongs to:
+
+  Request:  %s
+
+The component that served the request must return the user and group the
+allocation was granted for, as PMIX_ALLOC_UID and PMIX_ALLOC_GID. Without
+them there is no owner to record for the allocation, so the request was
+treated as failed.
+#
+[ras-base:alloc-id-requested]
+A request for a new allocation carried an allocation id (PMIX_ALLOC_ID).
+
+The id of an allocation is assigned by the scheduler that grants it, or by
+the DVM when there is no scheduler, and is returned in the response. A
+requester names its request with PMIX_ALLOC_REQ_ID instead. The request was
+refused.
+#
+[ras-base:alloc-id-missing]
+A new allocation was granted without an allocation id (PMIX_ALLOC_ID).
+
+The component that served the request must return the id the allocation
+was given: it is how the allocation is named from then on, and without it
+nothing could extend or release the allocation. The request was treated as
+failed.
+#
+[ras-base:req-id-ambiguous]
+A request named an allocation by the request id it was made under
+(PMIX_ALLOC_REQ_ID), but the job making the request made more than one
+allocation request under that id:
+
+  Request id:  %s
+
+A request id need not be unique, so it cannot say which of them is meant.
+Name the allocation by its allocation id (PMIX_ALLOC_ID) instead, which was
+returned when the allocation was granted and which a query for
+PMIX_QUERY_ALLOC_IDS lists. The request was refused.
+#
+[ras-base:alloc-id-in-use]
+A new allocation was granted with an allocation id that already names
+another allocation:
+
+  Allocation id:  %s
+
+Allocation ids must be unique, as each is how its allocation is named. The
+request was treated as failed, and the existing allocation is unchanged.
+#
+[ras-base:alloc-owner-mismatch]
+A scheduler answered an allocation request for a different user or group
+than the one it was asked for:
+
+  Request:   %s
+  Asked for: uid %u, gid %u
+  Answered:  %s
+
+The allocation was refused and returned to the scheduler. A scheduler must
+grant an allocation for the user and group named in the request
+(PMIX_ALLOC_UID and PMIX_ALLOC_GID), and say so in its answer.
+#
+[ras-base:hosts-not-seeded]
+The DVM was given a %s, but its nodes are allocated by a scheduler
+(ras/pmix), so the hosts it names were not used and the DVM started on
+its head node alone.
+
+To start the DVM on those hosts, and have the scheduler allocate them,
+set the MCA parameter ras_pmix_seed_pool to 1. That is meant for testing
+and development: a scheduler normally obtains its nodes itself.
+#
+[ras-base:extend-not-applied]
+A scheduler granted an extension of an allocation without first directing
+the DVM to extend it:
+
+  Allocation id: %s
+  Node:          %s
+
+The node is not in the allocation. A scheduler that directs the DVM by
+session control grants an extension by extending the session
+(PMIx_Session_control with PMIX_SESSION_EXTEND), and answers the request
+only once the DVM has done so. The answer only tells the requester what
+was added. The request was treated as failed.
+#
+[ras-base:grant-not-instantiated]
+A scheduler granted an allocation request without first directing the
+DVM to instantiate the session it granted:
+
+  Request:       %s
+  Allocation id: %s
+
+A scheduler that directs the DVM by session control grants a new
+allocation by instantiating its session (PMIx_Session_control with
+PMIX_SESSION_INSTANTIATE) under the same allocation id, and answers the
+request only once the DVM has done so. The answer only tells the
+requester what was granted. The request was treated as failed.
+#
+[ras-base:share-under-scheduler]
+A request for a new allocation asked for its resources to be put in the
+DVM's general pool (PMIX_ALLOC_SHARE), which a DVM directed by a
+scheduler does not support yet:
+
+  Request: %s
+
+The scheduler grants from the general pool, so a grant to it is not yet
+something it can make. Ask for the allocation without PMIX_ALLOC_SHARE.
+#
+[ras-base:partial-node-grant]
+A scheduler granted only part of a node - some of its CPUs or devices -
+and PRRTE can only give a session whole nodes:
+
+  Request: %s
+  Node:    %s
+
+The grant was refused. A scheduler that allocates parts of nodes says what
+it granted on each one in PMIX_ALLOC_NODE_RESOURCES; PRRTE accepts that
+description when every node in it is granted whole.

@@ -62,6 +62,10 @@ typedef struct prte_ras_base_t {
      * when they arrived, in arrival order. See prte_ras_base_dvm_is_growing()
      * and prte_ras_base_replay_deferred_releases() below. */
     pmix_list_t deferred_releases;
+    /* Shrinks that would have been broadcast while the DVM was still
+     * growing, held until the grow drains - see ras_base_send_dvm_shrink()
+     * and prte_ras_base_replay_deferred_releases() below. */
+    pmix_list_t deferred_shrinks;
     int total_slots_alloc;
     int multiplier;
     bool launch_orted_on_hn;
@@ -70,6 +74,13 @@ typedef struct prte_ras_base_t {
      * reuse the existing allocation rather than re-run discovery. This is
      * independent of whether the HNP node itself is part of the allocation. */
     bool allocation_established;
+    /* Shrink campaigns whose broadcast has completed but whose departing
+     * daemons have not all been seen to go: what the campaign reports - its
+     * requester's completion event, the nodes it returns to a scheduler - waits
+     * on them (see prte_ras_base_daemon_departed), for at most
+     * departure_timeout seconds. */
+    pmix_list_t departures;
+    int departure_timeout;
 } prte_ras_base_t;
 
 PRTE_EXPORT extern prte_ras_base_t prte_ras_base;
@@ -93,6 +104,12 @@ PRTE_EXPORT void prte_ras_base_display_cpus(prte_job_t *jdata, char *nodelist);
 
 PRTE_EXPORT void prte_ras_base_allocate(int fd, short args, void *cbdata);
 
+/* Read the initial node pool from a rankfile, -host, -hostfile or the default
+ * hostfile, in that order, appending the nodes to the list.  Follows the
+ * allocate() return protocol: PRTE_SUCCESS when it found nodes,
+ * PRTE_ERR_TAKE_NEXT_OPTION when there was nothing to read. */
+PRTE_EXPORT int prte_ras_base_allocate_from_hosts(prte_job_t *jdata, pmix_list_t *nodes);
+
 PRTE_EXPORT void prte_ras_base_modify(int fd, short args, void *cbdata);
 
 /* Is any daemon still joining the DVM?  No shrink campaign may be created
@@ -103,13 +120,15 @@ PRTE_EXPORT void prte_ras_base_modify(int fd, short args, void *cbdata);
 PRTE_EXPORT bool prte_ras_base_dvm_is_growing(void);
 
 /* Re-drive every PMIX_ALLOC_RELEASE that prte_ras_base_modify parked because
- * the DVM was still growing when it arrived.  Called from
+ * the DVM was still growing when it arrived, and send every shrink that was
+ * held for the same reason.  Called from
  * prte_plm_base_grow_drain() on both of its outcomes: the requests are replayed
  * from scratch, so a grow that failed simply lets them re-evaluate against the
  * rolled-back DVM and fail through the ordinary error paths. */
 PRTE_EXPORT void prte_ras_base_replay_deferred_releases(void);
 
-/* Answer every parked release with the given status and drop it.  For teardown,
+/* Answer every parked release with the given status and drop it, and abort
+ * every held shrink.  For teardown,
  * where the grow that would have replayed them is never going to resolve. */
 PRTE_EXPORT void prte_ras_base_flush_deferred_releases(pmix_status_t status);
 
@@ -118,6 +137,14 @@ PRTE_EXPORT void prte_ras_base_flush_deferred_releases(pmix_status_t status);
  * selected module, calling the shrink_complete entry point on each that
  * provides one. */
 PRTE_EXPORT void prte_ras_base_shrink_complete(prte_shrink_campaign_t *campaign);
+
+/* A daemon a completed shrink was waiting on has gone: its connection to us
+ * has failed after the shrink tore it out of the DVM. Once every departing
+ * daemon of a campaign has gone, what the campaign reports is reported. */
+PRTE_EXPORT void prte_ras_base_daemon_departed(pmix_rank_t rank);
+
+/* The DVM is going: drop whatever is still waiting on departures */
+PRTE_EXPORT void prte_ras_base_drop_departures(void);
 
 PRTE_EXPORT void prte_ras_base_release_allocation(prte_session_t *session);
 
@@ -179,12 +206,18 @@ PRTE_EXPORT int prte_ras_base_release_spawn_alloc(prte_job_t *jdata,
  * specification is "--host" syntax, including the "file=<path>" form, and is
  * parsed by the same code that parses "--activate".
  *
+ * A hostfile named, directly or by a "file=" token, is read for the
+ * requester req describes (prte_requester_info_proc()), and what is refused
+ * is reported to them; NULL, 0 is our own user and everyone (see
+ * prte_textfile_open and prte_show_help_info).
+ *
  * This resolves and marks only: activating the grow is the caller's, since
  * only the caller knows whether another request is already about to launch
  * one.  Refusals are reported through show_help and returned as
  * PRTE_ERR_SILENT. */
 PRTE_EXPORT int prte_ras_base_activate_nodes(const char *hosts,
                                              const char *hostfile,
+                                             const pmix_info_t *req, size_t nreq,
                                              int *nactivated);
 
 /* Render the node specification carried by a PMIX_ALLOC_NODE_LIST-style info
@@ -193,12 +226,23 @@ PRTE_EXPORT int prte_ras_base_activate_nodes(const char *hosts,
 PRTE_EXPORT pmix_status_t prte_ras_base_parse_node_list(pmix_info_t *info,
                                                         char **ndstring);
 
+/* Read a PMIX_ALLOC_NODE_RESOURCES value - what a grant gives on each node -
+ * and say whether it grants every node it lists whole, which is all a PRRTE
+ * session can hold: PMIX_SUCCESS if so; PMIX_ERR_NOT_SUPPORTED if a node is
+ * granted only some of its cpus or devices, with *node set to that node's
+ * name for the caller to report and free; PMIX_ERR_BAD_PARAM if the value is
+ * not the array of PMIX_NODE_INFO_ARRAY entries, each naming its node, that
+ * the attribute is defined as. */
+PRTE_EXPORT pmix_status_t prte_ras_base_check_node_resources(const pmix_info_t *info,
+                                                             char **node);
+
 /* Add the named nodes to the global pool, marking each PRTE_NODE_STATE_ADDED,
  * and register them with the destination reservation (which withholds them
  * from general use). Pass NULL or the default session to leave them in the
- * general pool. Returns a PRRTE code. */
-PRTE_EXPORT int prte_ras_base_insert_node_string(char *ndstring,
-                                                 prte_session_t *dest);
+ * general pool. What is refused is told to requester, the process that asked
+ * (NULL for the DVM itself). Returns a PRRTE code. */
+PRTE_EXPORT int prte_ras_base_insert_node_string(char *ndstring, prte_session_t *dest,
+                                                 const pmix_proc_t *requester);
 
 PRTE_EXPORT char *prte_ras_base_flag_string(prte_node_t *node);
 
@@ -214,6 +258,39 @@ PRTE_EXPORT int prte_ras_base_commit_dvm_shrink(prte_shrink_campaign_t *campaign
 PRTE_EXPORT void prte_ras_base_abort_dvm_shrink(prte_shrink_campaign_t *campaign);
 
 PRTE_EXPORT void prte_ras_base_complete_request(prte_pmix_server_req_t *req);
+
+/* Release the named nodes of a session (PMIX_SESSION_REDUCE): every one must
+ * be the session's. They are shrunk out of the DVM, and the session reports
+ * them returned to its scheduler once they have gone; a node with no daemon
+ * of its own just leaves the session and is reported at once. */
+PRTE_EXPORT int prte_ras_base_release_session_nodes(prte_session_t *session, char **names,
+                                                    const pmix_proc_t *requester);
+
+/* A scheduler that directs us by session control grants a NEW by
+ * instantiating the session (pmix_server_session.c) before it answers the
+ * request. Finish that session from the request whose answer names it by
+ * alloc_id: whose it is, how long it lives, and what becomes of it - what
+ * only the request says. A request that cannot have it fails, and the
+ * session is given back. */
+PRTE_EXPORT pmix_status_t prte_ras_base_adopt_session(prte_pmix_server_req_t *req,
+                                                      const char *alloc_id);
+
+/* Settle whom a PMIX_ALLOC_NEW or PMIX_ALLOC_EXTEND is for, before any
+ * module sees it. A requester may name its own user (root: any user) and
+ * any group it belongs to as PMIX_ALLOC_UID/GID - PMIX_ERR_NO_PERMISSIONS
+ * otherwise - and where it names none, its own are added to the request.
+ * A module serving the request passes them to its scheduler, checks that
+ * the answer says the same, and returns them in its answer; the base
+ * records them as the reservation's owner (prte_ras_base_complete_request).
+ * Requests that grow the general pool by --add-host/--add-hostfile ask for
+ * no allocation and are left alone. */
+PRTE_EXPORT pmix_status_t prte_ras_base_alloc_owner(prte_pmix_server_req_t *req);
+
+/* Add PMIX_ALLOC_ID id to a request's info, taking ownership of the array
+ * (the original is borrowed from the caller unless req->copy says it is the
+ * request's own). PMIX_ERR_NOMEM if it could not. */
+PRTE_EXPORT pmix_status_t prte_ras_base_add_alloc_id(prte_pmix_server_req_t *req,
+                                                     const char *id);
 
 END_C_DECLS
 

@@ -37,7 +37,7 @@ differences are in §3, §9 and §10 and nowhere else.
 | `slurm-alloc.py` | Creates and holds a real allocation across many `docker exec` calls, and replays the environment SLURM put in it. See §11. |
 | `slurm-shim.py` | A recording, optionally misbehaving, **wrapper** around the real `salloc`/`scontrol`/`scancel`. Answers the two questions slurmctld cannot: what PRRTE *asked* for, and what PRRTE does when the scheduler misbehaves. See §14. |
 | `docker-compose.yml` | The ten nodes `prteslurm-node1..prteslurm-node10`. Every name derives from `$PRTE_SLURM_SWARM`, so two clones can each run a cluster. |
-| *(no file here)* | The `elastic` test client is compiled from [`../dockerswarm/elastic.c`](../dockerswarm/elastic.c) rather than copied — it is the same program, and two copies would drift. |
+| *(no file here)* | The `elastic`, `slotinfo` and `roletool` test clients are compiled from [`../dockerswarm/elastic.c`](../dockerswarm/elastic.c), [`../dockerswarm/slotinfo.c`](../dockerswarm/slotinfo.c) and [`../dockerswarm/roletool.c`](../dockerswarm/roletool.c) rather than copied — they are the same programs, and two copies would drift. `roletool` is here for its allocation queries (`allocids`, `allocprops`). |
 
 ## 2. How it works
 
@@ -268,7 +268,39 @@ Five cases are worth calling out:
 - **A pending extend, with no fault injection.** A fake scheduler has to be
   *told* to make a job pend. Here the case asks for more nodes than the
   cluster has free and SLURM queues it PENDING by itself, which is the state
-  `PMIX_ALLOC_REQ_CANCEL` exists for.
+  `PMIX_ALLOC_REQ_CANCEL` exists for. The extend is answered while the job
+  is queued, with the job id as its `PMIX_ALLOC_ID`, and the queued request
+  is an allocation of its own until it is granted: the case checks that
+  `PMIX_QUERY_ALLOC_IDS` lists it and that its properties say it is still in
+  progress, then cancels it **from a second run of the tool**. That is the
+  point of the id. A req_id names a request only to the job that made it,
+  and every run of `elastic` is a job of its own, so the case also checks
+  that the same cancel by req_id is refused as not found and leaves the job
+  queued. The cancel by id must scancel the job, tell the waiting extend it
+  failed (the phase-two `PMIX_ERR_DVM_MOD`), and take the allocation out of
+  the listing.
+
+  The next group covers a cancel after the grant. By id, or by req_id from
+  the requesting job (`elastic --cancel-after-grant`), it gets
+  `PMIX_ERR_EXISTS` with the id; by req_id from another run, still not
+  found. The allocation stays and is released as usual. The group also
+  checks the extend's `PMIX_DVM_IS_READY` carries a `PMIX_ALLOC_GRANT_TIME`
+  between the client's request and phase-two clock readings, and a
+  `PMIX_ALLOC_SUBMIT_TIME` between the request and the grant, and that
+  the allocation's properties report the same two times. The comparisons
+  are exact here because the containers share one clock.
+
+  A consequence for every other case: phase one now arrives when SLURM
+  *queues* the job, so a `>>> ALLOC_ID` line no longer means the extend was
+  granted. Assert on `>>> SUCCESS` (or `>>> FAILURE`) for the outcome. The
+  client's wait for phase two now includes the time the job is queued, and
+  a released node's cores are freed on slurmctld's own schedule, so an
+  ordinary extend can queue for a minute: `run-tests.sh` therefore sets
+  `ELASTIC_WAIT_SECS` (default 170, just short of the `timeout` most cases
+  put around the client) in every command it runs, in place of the client's
+  own 60s, which suits the sibling harness where nothing queues. Left at
+  60s, the first extend that queued for longer reported a timeout, and every
+  case after it worked from an allocation that had no nodes yet.
 - **An extend that lands on a node an earlier release gave back.** Reported
   as a hang, and the half of it `ras/slurm` owns: a grow completes only
   through `DAEMONS_REPORTED` → `VM_READY`, and neither of the counters that
@@ -332,7 +364,7 @@ run, and the only visible symptom was a suite total about fifty checks lower
 than the run before. A group that gives up now says what it gave up on, and
 the caller runs the next one regardless.
 
-One more group runs on a DVM of its own:
+Three more groups run on a DVM of their own:
 
 - **A node granted again, out of SLURM's order.** vpids follow the node
   pool, where a regranted node keeps its old place, so a grant can list
@@ -342,6 +374,18 @@ One more group runs on a DVM of its own:
   checks from the HNP's log that each daemon reported from its assigned
   node, then grants the pair again and checks for a daemon and a job on
   each. A grant that lands elsewhere is a skip: the order was not forced.
+- **A grow under step management.** The parent allocation is made with
+  `--stepmgr`, so its environment carries `SLURM_STEPMGR`, which sends the
+  grow's `srun --jobid=<expander>` to the parent's step manager instead of
+  `slurmctld`. The case asserts the grow completes and its daemons come up.
+  `--stepmgr` needs `PrologFlags=Contain`, which is why `slurm.conf` sets
+  it; without it SLURM accepts the option, ignores it, and the case skips.
+- **Every daemon of an `srun` step lost.** `--no-kill` makes a lost daemon
+  cost one daemon, but losing all of a step's daemons ends its `srun`. The
+  case kills node2's daemon, the only remote one of the DVM's own step, and
+  then the daemon an extend started, and checks from the HNP's log
+  (`plm_base_verbose 1`) that each `srun` end was taken as expected and that
+  the DVM still runs a job.
 
 [#2617]: https://github.com/openpmix/prrte/issues/2617
 [#2491]: https://github.com/openpmix/prrte/issues/2491
@@ -547,6 +591,46 @@ only and the slot-count cases would be measuring nothing.
 containers share one. A test cluster whose credential key sits in a local
 image is not a security posture — it is why this must only ever run on a
 private docker network.
+
+### 9b. Confining jobs to their cpus
+
+A cluster that hands out part of a node — individual cores to each job, so
+several jobs share a node — confines each job step, under `task/cgroup` with
+`ConstrainCores=yes` in `cgroup.conf`, to the cpus SLURM gave it there. A
+`prted` launched by `srun` is in such a step, so the topology it reports
+holds only its job's cpus on its node: hwloc leaves out the ones a cgroup
+denies. Identical hardware then makes different topologies on different
+nodes, and the code that de-duplicates topologies, hands one node's topology
+to another (`--uniform-nodes`) or binds against a node's cpus is exercised
+in a shape a whole-node allocation never produces.
+
+That mode is opt-in, and needs cgroup process tracking:
+
+```sh
+export PRTE_SLURM_PROCTRACK=cgroup PRTE_SLURM_PRIVILEGED=true PRTE_SLURM_CONSTRAIN_CORES=yes
+docker compose up -d --force-recreate
+./run-tests.sh
+```
+
+The entrypoint appends `ConstrainCores=yes` to `cgroup.conf`, and refuses to
+start if it was asked for without `PRTE_SLURM_PROCTRACK=cgroup`. The preflight
+reports the setting from `scontrol show config`; without it the
+cpu-confinement phase skips. That phase arranges the shape with a filler job
+(three cores of node3), so two jobs on node2 and node3 hold different cpus on
+each node, and checks that both, run at once, bind every rank inside their own
+cpus; that `--uniform-nodes` over such nodes is refused, naming the node and
+its cpus, both from `node1` (outside the allocation) and from an `sbatch`
+script (inside it); that an elastic `--uniform-nodes` DVM refuses a grow onto
+a node of its own job held on different cpus - by `elastic activate` and by
+`prun --activate`, each requester told why - takes the grown daemon back down,
+and carries on; and that `--uniform-nodes` still works where a job holds the
+same cpus on every node.
+
+Every container sees the same cpus of the one docker VM, and `slurm.conf`
+claims eight cores a node whatever the VM has (§9). Confinement still works —
+the cgroup holds the cpu numbers SLURM chose — but only if the VM has those
+cpus: give it at least eight. With fewer, SLURM can choose cpu numbers the VM
+does not have; what the step does then has not been tried.
 
 ## 10. Why the SLURM version is pinned: the JSON schema
 

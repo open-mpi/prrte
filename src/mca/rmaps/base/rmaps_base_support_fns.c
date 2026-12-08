@@ -45,6 +45,7 @@
 #include "src/mca/iof/base/base.h"
 #include "src/mca/ras/base/base.h"
 #include "src/mca/state/state.h"
+#include "src/prted/pmix/pmix_server_internal.h"
 #include "src/runtime/prte_globals.h"
 #include "src/util/dash_host/dash_host.h"
 #include "src/util/hostfile/hostfile.h"
@@ -56,7 +57,8 @@
 #include "src/mca/rmaps/base/base.h"
 #include "src/mca/rmaps/base/rmaps_private.h"
 
-int prte_rmaps_base_filter_nodes(prte_app_context_t *app, pmix_list_t *nodes, bool remove)
+int prte_rmaps_base_filter_nodes(prte_job_t *jdata, prte_app_context_t *app, pmix_list_t *nodes,
+                                 bool remove)
 {
     int rc = PRTE_ERR_TAKE_NEXT_OPTION;
     char *hosts;
@@ -68,7 +70,17 @@ int prte_rmaps_base_filter_nodes(prte_app_context_t *app, pmix_list_t *nodes, bo
         /* yes - filter the node list through the file, removing
          * any nodes not found in the file
          */
-        rc = prte_util_filter_hostfile_nodes(nodes, hosts, remove);
+        pmix_info_t *req;
+        size_t nreq;
+
+        /* read for the owner of the job that named it */
+        rc = prte_requester_info_job(jdata, &req, &nreq);
+        if (PRTE_SUCCESS != rc) {
+            free(hosts);
+            return rc;
+        }
+        rc = prte_util_filter_hostfile_nodes(nodes, hosts, remove, req, nreq);
+        PMIX_INFO_FREE(req, nreq);
         if (PRTE_ERR_TAKE_NEXT_OPTION == rc) {
             /* the hostfile was empty and filtered nothing - which is no
              * reason to skip a -host given alongside it.  Returning here
@@ -80,8 +92,8 @@ int prte_rmaps_base_filter_nodes(prte_app_context_t *app, pmix_list_t *nodes, bo
             return rc;
         } else if (0 == pmix_list_get_size(nodes)) {
             /** check that anything is here */
-            prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-prte-rmaps-base.txt", "prte-rmaps-base:no-mapped-node", true,
-                           app->app, "-hostfile", hosts);
+            prte_show_help_job(jdata, "help-prte-rmaps-base.txt", "prte-rmaps-base:no-mapped-node",
+                               true, app->app, "-hostfile", hosts);
             free(hosts);
             return PRTE_ERR_SILENT;
         }
@@ -91,15 +103,26 @@ int prte_rmaps_base_filter_nodes(prte_app_context_t *app, pmix_list_t *nodes, bo
     hosts = NULL;
     if (prte_get_attribute(&app->attributes, PRTE_APP_DASH_HOST, (void **) &hosts, PMIX_STRING) &&
         NULL != hosts) {
-        if (PRTE_SUCCESS != (rc = prte_util_filter_dash_host_nodes(nodes, hosts, remove))) {
+        pmix_info_t *req;
+        size_t nreq;
+
+        /* what is wrong with it is told to whoever asked for the job */
+        rc = prte_requester_info_job(jdata, &req, &nreq);
+        if (PRTE_SUCCESS != rc) {
+            free(hosts);
+            return rc;
+        }
+        rc = prte_util_filter_dash_host_nodes(nodes, hosts, remove, req, nreq);
+        PMIX_INFO_FREE(req, nreq);
+        if (PRTE_SUCCESS != rc) {
             PRTE_ERROR_LOG(rc);
             free(hosts);
             return rc;
         }
         /** check that anything is left! */
         if (0 == pmix_list_get_size(nodes)) {
-            prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-prte-rmaps-base.txt", "prte-rmaps-base:no-mapped-node", true,
-                           app->app, "-host", hosts);
+            prte_show_help_job(jdata, "help-prte-rmaps-base.txt", "prte-rmaps-base:no-mapped-node",
+                               true, app->app, "-host", hosts);
             free(hosts);
             return PRTE_ERR_SILENT;
         }
@@ -134,6 +157,19 @@ static bool node_in_targets(prte_node_t *nd,
 /*
  * Query the registry for all nodes allocated to a specified app_context
  */
+/* The entry this map recorded for node, or NULL */
+static prte_rmaps_base_resize_t *resized_entry(prte_node_t *node)
+{
+    void *rsz = NULL;
+
+    if (!prte_rmaps_base.resized_indexed ||
+        PMIX_SUCCESS != pmix_hash_table_get_value_uint64(&prte_rmaps_base.resized_index,
+                                                         (uint64_t) (uintptr_t) node, &rsz)) {
+        return NULL;
+    }
+    return (prte_rmaps_base_resize_t *) rsz;
+}
+
 void prte_rmaps_base_record_resize(prte_node_t *node, int32_t slots)
 {
     prte_rmaps_base_resize_t *rsz;
@@ -141,21 +177,31 @@ void prte_rmaps_base_record_resize(prte_node_t *node, int32_t slots)
     /* if this map already grew the node, the value it had the first time is
      * the one to put back - a later app must not record the grown count as
      * the original */
-    PMIX_LIST_FOREACH(rsz, &prte_rmaps_base.resized_nodes, prte_rmaps_base_resize_t) {
-        if (rsz->node == node) {
-            return;
-        }
+    if (NULL != resized_entry(node)) {
+        return;
+    }
+    if (!prte_rmaps_base.resized_indexed) {
+        PMIX_CONSTRUCT(&prte_rmaps_base.resized_index, pmix_hash_table_t);
+        pmix_hash_table_init(&prte_rmaps_base.resized_index, 1024);
+        prte_rmaps_base.resized_indexed = true;
     }
     rsz = PMIX_NEW(prte_rmaps_base_resize_t);
     rsz->node = node;   // borrowed - the pool owns it
     rsz->slots = slots;
     rsz->slots_given = PRTE_FLAG_TEST(node, PRTE_NODE_FLAG_SLOTS_GIVEN);
     pmix_list_append(&prte_rmaps_base.resized_nodes, &rsz->super);
+    /* the list holds the entry; the index only points at it */
+    pmix_hash_table_set_value_uint64(&prte_rmaps_base.resized_index,
+                                     (uint64_t) (uintptr_t) node, rsz);
 }
 
 void prte_rmaps_base_restore_resized(void)
 {
     prte_rmaps_base_resize_t *rsz;
+
+    if (prte_rmaps_base.resized_indexed) {
+        pmix_hash_table_remove_all(&prte_rmaps_base.resized_index);
+    }
 
     while (NULL != (rsz = (prte_rmaps_base_resize_t *)
                     pmix_list_remove_first(&prte_rmaps_base.resized_nodes))) {
@@ -182,14 +228,9 @@ void prte_rmaps_base_restore_resized(void)
  * count if this map has not touched it. */
 static int32_t original_slots(prte_node_t *node)
 {
-    prte_rmaps_base_resize_t *rsz;
+    prte_rmaps_base_resize_t *rsz = resized_entry(node);
 
-    PMIX_LIST_FOREACH(rsz, &prte_rmaps_base.resized_nodes, prte_rmaps_base_resize_t) {
-        if (rsz->node == node) {
-            return rsz->slots;
-        }
-    }
-    return node->slots;
+    return (NULL == rsz) ? node->slots : rsz->slots;
 }
 
 /* Whether this app counts hwthreads, rather than cores, as its cpus: the
@@ -304,7 +345,7 @@ int prte_rmaps_base_get_target_nodes(pmix_list_t *allocated_nodes,
      * A second path used to run here for an unmanaged allocation, assembling
      * the list from the app specs and looking each name up in the pool. It
      * reached the same set by a longer route - nothing outside the pool could
-     * ever survive it either - but it bypassed the checks this one applies,
+     * ever survive it either - but it skipped the checks this one applies,
      * notably that an unallocated head node is not usable just because
      * someone named it.
      */
@@ -410,8 +451,8 @@ int prte_rmaps_base_get_target_nodes(pmix_list_t *allocated_nodes,
     /** check that anything is here */
     if (0 == pmix_list_get_size(allocated_nodes)) {
         if (!silent) {
-            prte_show_help(PRTE_JOB_NSPACE(jdata), "help-prte-rmaps-base.txt", "prte-rmaps-base:no-available-resources",
-                           true);
+            prte_show_help_job(jdata, "help-prte-rmaps-base.txt",
+                               "prte-rmaps-base:no-available-resources", true);
         }
         return PRTE_ERR_SILENT;
     }
@@ -420,7 +461,7 @@ int prte_rmaps_base_get_target_nodes(pmix_list_t *allocated_nodes,
     PMIX_OUTPUT_VERBOSE((5, prte_rmaps_base_framework.framework_output, "%s Filtering thru apps",
                          PRTE_NAME_PRINT(PRTE_PROC_MY_NAME)));
 
-    if (PRTE_SUCCESS != (rc = prte_rmaps_base_filter_nodes(app, allocated_nodes, true))
+    if (PRTE_SUCCESS != (rc = prte_rmaps_base_filter_nodes(jdata, app, allocated_nodes, true))
         && PRTE_ERR_TAKE_NEXT_OPTION != rc) {
         PRTE_ERROR_LOG(rc);
         return rc;
@@ -526,19 +567,19 @@ int prte_rmaps_base_get_target_nodes(pmix_list_t *allocated_nodes,
                         (PRTE_MAPPING_NO_OVERSUBSCRIBE &
                          PRTE_GET_MAPPING_DIRECTIVE(policy))) {
                         if (prte_ras_base.scheduler_owned) {
-                            prte_show_help(PRTE_JOB_NSPACE(jdata), "help-dash-host.txt",
-                                           "dash-host:slots-exceed-allocation", true,
-                                           node->name, s,
-                                           node->slots - node->slots_inuse);
+                            prte_show_help_job(jdata, "help-dash-host.txt",
+                                               "dash-host:slots-exceed-allocation", true,
+                                               node->name, s,
+                                               node->slots - node->slots_inuse);
                             return PRTE_ERR_SILENT;
                         }
                         if (0 != node->slots_max &&
                             (long long) node->slots_inuse + s > node->slots_max) {
-                            prte_show_help(PRTE_JOB_NSPACE(jdata), "help-dash-host.txt",
-                                           "dash-host:slots-exceed-max", true,
-                                           node->name, s,
-                                           node->slots_max - node->slots_inuse,
-                                           node->slots_max);
+                            prte_show_help_job(jdata, "help-dash-host.txt",
+                                               "dash-host:slots-exceed-max", true,
+                                               node->name, s,
+                                               node->slots_max - node->slots_inuse,
+                                               node->slots_max);
                             return PRTE_ERR_SILENT;
                         }
                         /* grow the node to what the user just told us it is,
@@ -601,8 +642,8 @@ int prte_rmaps_base_get_target_nodes(pmix_list_t *allocated_nodes,
              */
             return PRTE_ERR_RESOURCE_BUSY;
         } else {
-            prte_show_help(PRTE_JOB_NSPACE(jdata), "help-prte-rmaps-base.txt",
-                           "prte-rmaps-base:all-available-resources-used", true);
+            prte_show_help_job(jdata, "help-prte-rmaps-base.txt",
+                               "prte-rmaps-base:all-available-resources-used", true);
             return PRTE_ERR_SILENT;
         }
     }
@@ -670,6 +711,30 @@ int prte_rmaps_base_get_target_nodes(pmix_list_t *allocated_nodes,
     return PRTE_SUCCESS;
 }
 
+/* The most procs this node may hold.  An oversubscribed mapping has nothing
+ * else to stop it: with slots_max unlimited, which is the default, a mapper
+ * places one proc per requested process however many were asked for, and
+ * every daemon builds the same proc objects again when it unpacks the job.
+ * So a node holds at most max_procs_per_slot times its slots, never fewer
+ * than max_procs_per_node_floor, and never more than a node rank can name. */
+int prte_rmaps_base_node_proc_limit(const prte_node_t *node)
+{
+    uint64_t lim;
+
+    if (0 == prte_rmaps_base.max_procs_per_slot) {
+        return PRTE_NODE_RANK_MAX;
+    }
+    lim = (uint64_t) prte_rmaps_base.max_procs_per_slot *
+          (uint64_t) ((0 < node->slots) ? node->slots : 0);
+    if (lim < prte_rmaps_base.max_procs_per_node_floor) {
+        lim = prte_rmaps_base.max_procs_per_node_floor;
+    }
+    if ((uint64_t) PRTE_NODE_RANK_MAX < lim) {
+        lim = PRTE_NODE_RANK_MAX;
+    }
+    return (int) lim;
+}
+
 prte_proc_t *prte_rmaps_base_setup_proc(prte_job_t *jdata,
                                         prte_app_idx_t idx,
                                         prte_node_t *node,
@@ -689,6 +754,24 @@ prte_proc_t *prte_rmaps_base_setup_proc(prte_job_t *jdata,
     app = (prte_app_context_t*)pmix_pointer_array_get_item(jdata->apps, idx);
     if (NULL == app) {
         PRTE_ERROR_LOG(PRTE_ERR_NOT_FOUND);
+        PMIX_RELEASE(proc);
+        return NULL;
+    }
+    /* a full node is refused like any other: every mapper takes a NULL
+     * here as "this node can take no more" and moves on or fails the map */
+    if (!PRTE_FLAG_TEST(app, PRTE_APP_FLAG_TOOL) &&
+        prte_rmaps_base_node_proc_limit(node) <= (int) node->num_procs) {
+        static pmix_nspace_t reported = {0};
+
+        /* once per job - the mapper will try every node */
+        if (0 != strncmp(reported, jdata->nspace, PMIX_MAX_NSLEN)) {
+            PMIX_LOAD_NSPACE(reported, jdata->nspace);
+            prte_show_help_job(jdata, "help-prte-rmaps-base.txt",
+                               "node-proc-limit", true, node->name, (int) node->slots,
+                               prte_rmaps_base_node_proc_limit(node),
+                               prte_rmaps_base.max_procs_per_slot,
+                               prte_rmaps_base.max_procs_per_node_floor);
+        }
         PMIX_RELEASE(proc);
         return NULL;
     }
@@ -937,8 +1020,6 @@ void prte_rmaps_base_get_cpuset(prte_job_t *jdata,
                                 prte_node_t *node,
                                 prte_rmaps_options_t *options)
 {
-    PRTE_HIDE_UNUSED_PARAMS(jdata);
-
     /* mappers call this once per candidate node, so drop the cpuset computed
      * for the previous node before computing this one's */
     if (NULL != options->job_cpuset) {
@@ -947,7 +1028,8 @@ void prte_rmaps_base_get_cpuset(prte_job_t *jdata,
     }
 
     if (NULL != options->cpuset) {
-        options->job_cpuset = prte_hwloc_base_generate_cpuset(node->topology->topo,
+        options->job_cpuset = prte_hwloc_base_generate_cpuset(PRTE_JOB_NSPACE(jdata),
+                                                              node->topology->topo,
                                                               options->use_hwthreads,
                                                               &options->cpuset);
         if (NULL == options->job_cpuset) {
@@ -985,8 +1067,8 @@ int prte_rmaps_base_check_support(prte_job_t *jdata,
         if (PRTE_BINDING_REQUIRED(jdata->map->binding) &&
             PRTE_BINDING_POLICY_IS_SET(jdata->map->binding)) {
             /* we are required to bind but cannot */
-            prte_show_help(PRTE_JOB_NSPACE(jdata), "help-prte-rmaps-base.txt", "rmaps:cpubind-not-supported",
-                           true, node->name);
+            prte_show_help_job(jdata, "help-prte-rmaps-base.txt", "rmaps:cpubind-not-supported",
+                               true, node->name);
             return PRTE_ERR_SILENT;
         }
     }
@@ -1002,12 +1084,12 @@ int prte_rmaps_base_check_support(prte_job_t *jdata,
         !support->membind->set_thisthread_membind &&
         PRTE_BINDING_POLICY_IS_SET(jdata->map->binding)) {
         if (PRTE_HWLOC_BASE_MBFA_WARN == prte_hwloc_base_mbfa && !options->membind_warned) {
-            prte_show_help(PRTE_JOB_NSPACE(jdata), "help-prte-rmaps-base.txt", "rmaps:membind-not-supported", true,
-                           node->name);
+            prte_show_help_job(jdata, "help-prte-rmaps-base.txt", "rmaps:membind-not-supported",
+                               true, node->name);
             options->membind_warned = true;
         } else if (PRTE_HWLOC_BASE_MBFA_ERROR == prte_hwloc_base_mbfa) {
-            prte_show_help(PRTE_JOB_NSPACE(jdata), "help-prte-rmaps-base.txt", "rmaps:membind-not-supported-fatal",
-                           true, node->name);
+            prte_show_help_job(jdata, "help-prte-rmaps-base.txt",
+                               "rmaps:membind-not-supported-fatal", true, node->name);
             return PRTE_ERR_SILENT;
         }
     }
@@ -1047,14 +1129,14 @@ int prte_rmaps_base_check_oversubscribed(prte_job_t *jdata,
              * via hostfile/dash-host */
             if (!(PRTE_MAPPING_SUBSCRIBE_GIVEN &
                   PRTE_GET_MAPPING_DIRECTIVE(jdata->map->mapping))) {
-                prte_show_help(PRTE_JOB_NSPACE(jdata), "help-prte-rmaps-base.txt", "prte-rmaps-base:alloc-error",
-                               true, app->num_procs, app->app);
+                prte_show_help_job(jdata, "help-prte-rmaps-base.txt", "prte-rmaps-base:alloc-error",
+                                   true, app->num_procs, app->app);
                 PRTE_UPDATE_EXIT_STATUS(PRTE_ERROR_DEFAULT_EXIT_CODE);
                 return PRTE_ERR_SILENT;
             } else if (!options->oversubscribe) {
                 /* if we were explicitly told not to oversubscribe, then don't */
-                prte_show_help(PRTE_JOB_NSPACE(jdata), "help-prte-rmaps-base.txt", "prte-rmaps-base:alloc-error",
-                               true, app->num_procs, app->app);
+                prte_show_help_job(jdata, "help-prte-rmaps-base.txt", "prte-rmaps-base:alloc-error",
+                                   true, app->num_procs, app->app);
                 PRTE_UPDATE_EXIT_STATUS(PRTE_ERROR_DEFAULT_EXIT_CODE);
                 return PRTE_ERR_SILENT;
             }

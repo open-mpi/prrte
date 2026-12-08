@@ -116,7 +116,8 @@ progress thread, where ``prte_oob_base_send_nb`` (``oob_base_stubs.c``) runs:
    (``MCA_OOB_TCP_QUEUE_PENDING``) and the connection state machine is started.
 
 Once the socket is up and the IDENT handshake has completed, the send handler in
-``oob_tcp_sendrecv.c`` writes the header and then the payload.
+``oob_tcp_sendrecv.c`` writes the header, then the payload, and - on a
+connection that tags its messages (see `Message tagging`_ below) - the tag.
 
 The connection state machine
 ----------------------------
@@ -130,26 +131,29 @@ one DVM shares and nothing else has.  The dialer sends ``AUTH_HELLO`` carrying
 a fresh nonce; the acceptor answers ``AUTH_CHALLENGE`` with its own nonce and
 its proof; the dialer checks that proof and answers ``AUTH_RESPONSE`` with its
 own.  Each proof is an HMAC-SHA256, under the key, of both nonces, both ranks,
-the namespace and which end made it, so no proof can be replayed, reflected
-back, or presented on another connection, and the key itself never crosses the
-wire.  Nothing outside the handshake is touched until a peer has proved
-itself: no peer object is created and no existing connection is disturbed.
+the namespace, which end made it, and whether that end tags its messages, so
+no proof can be replayed, reflected back, or presented on another connection,
+and the key itself never crosses the wire.  Nothing outside the handshake is
+touched until a peer has proved itself: no peer object is created and no
+existing connection is disturbed.
 
 The key travels to each daemon by a channel private to the DVM's user - never
 on a command line, where the namespace and the HNP's contact address already
 are.
 ``prte`` generates it; ``plm/ssh`` writes it down the stdin of each ``ssh`` it
 starts; ``plm/slurm``, ``plm/lsf`` and ``plm/pals`` put it in the launcher's
-environment, which the resource manager hands to every daemon; and a
+environment, which the resource manager hands to every daemon; ``plm/tm``
+gives it to its TM helper down a pipe, and the helper puts it in the
+environment each daemon is started with, and nowhere else; and a
 bootstrapped DVM reads it from the file ``DVMKeyFile`` names in ``prte.conf``.
 A daemon removes it from its environment as soon as it has it, so nothing the
-daemon starts inherits it.  ``prte_oob_authenticate`` (default ``true``) turns
-the check off for a launch agent that cannot forward stdin; daemons then
-cannot tell their own peers from any other process that connects to their
-ports.
+daemon starts inherits it.  The check is always made; nothing turns it off.
+For the same reason ``plm/ssh`` refuses ``rsh`` and ``remsh`` as launch
+agents: they would carry the key across the network as plain text.
 
-Authentication establishes who is at the other end of a connection; it does
-not encrypt or sign the traffic that follows.
+Authentication establishes who is at the other end of a connection.  On its
+own it says nothing about the messages that follow; that is what message
+tagging adds (see `Message tagging`_).
 
 Then the ``IDENT`` exchange that has always opened a connection: the daemon
 that initiated it names itself (and must name the rank it proved); the
@@ -165,12 +169,19 @@ rather than by waiting for them.  A connection that sends part of one and
 stops costs its socket, not the daemon - and only for so long, and only so
 many of them:
 
-* ``prte_oob_handshake_timeout`` (default 30 seconds) is how long an inbound
-  connection has to finish its handshake before it is dropped;
+* ``prte_oob_handshake_timeout`` (default 30 seconds) is how long a
+  connection has to finish its handshake.  An inbound one is dropped when it
+  runs out; one this daemon opened is treated as a failed address, so the
+  daemon moves on to the peer's next address, or reports the peer
+  unreachable when none is left, instead of waiting on a port that accepted
+  the connection and never answered;
 * ``prte_oob_max_pending`` (default: half the process's file-descriptor limit)
   bounds how many inbound connections may be part way through their handshake
-  at once, and ``prte_oob_max_pending_per_host`` (default 64) how many of
-  those may come from any one address.
+  at once, counted from the moment ``accept()`` returns them, and
+  ``prte_oob_max_pending_per_host`` (default 64) how many of those may come
+  from any one host.  An IPv6 host is identified by the leading
+  ``prte_oob_pending_ipv6_prefix`` bits of its address (default 64), since one
+  host may use any address in its prefix.
 
 Should ``accept()`` nonetheless run out of descriptors or memory, the listener
 pauses for a second and tries again; it used to close for good, after which
@@ -196,7 +207,8 @@ original behavior:
 Receiving and relaying
 ----------------------
 
-When a peer's socket has delivered a complete message, the recv handler in
+When a peer's socket has delivered a complete message - and, on a connection
+that tags its messages, its tag has checked out - the recv handler in
 ``oob_tcp_sendrecv.c`` inspects ``hdr.dst``:
 
 * **For us.**  It calls ``PRTE_RML_POST_MESSAGE`` to hand the message up to the
@@ -211,6 +223,49 @@ Connection loss.  When a socket drops, ``oob_tcp_component.c`` fires its
 ``lost_connection`` / ``failed_to_connect`` handlers, which turn a transport
 event into a routing event: the RML is told to treat the peer as lost so the
 tree can be repaired (see :ref:`rml-label`).
+
+Message tagging
+---------------
+
+Every message on a daemon connection is tagged, so that the receiving daemon
+acts on a message only once it has checked that it is the next message the
+far end sent on that connection, unchanged.  The keys come from the
+handshake above.  Tagging is always on: every hop computes a tag on each
+message it sends and checks one on each message it receives, which costs a
+few percent of a large launch and nothing measurable in a collective.
+
+* **Keys.**  When a connection's handshake succeeds, both ends derive a
+  connection key - an HMAC-SHA256, under the DVM key, of the same namespace,
+  ranks and nonces the proofs cover, under a label of its own - and from it
+  one key for each direction.  The nonces are fresh on both sides, so no two
+  connections share a key, even between the same two daemons; and with a key
+  per direction a message cannot be sent back to the end that tagged it.
+
+* **Tags.**  Each direction numbers its messages from 0.  A message's tag is
+  a 16-byte Poly1305 tag, under a key made from the direction's key and the
+  message's number, over the header as it goes on the wire and then the
+  payload; it follows the payload on the wire.  Because each message has a
+  key of its own, a message that is repeated, sent out of order, or left out
+  is checked under a key that did not tag it.
+
+* **Checking.**  The receiver checks the tag before it does anything else
+  with the message - before the incarnation check, before delivering it, and
+  before relaying it.  A message whose tag does not match closes the
+  connection, with a message naming both daemons and the message's number:
+  once one message cannot be accounted for, nothing later on the same stream
+  can be relied on either.
+
+* **Relays.**  A daemon that relays a message sends it again as a new message
+  on its own connection to the next hop, so every hop tags and checks under
+  the keys of the connection the message is on.
+
+Confidentiality
+^^^^^^^^^^^^^^^
+
+PRRTE authenticates its daemons' connections and their messages; it does
+not encrypt them.  Where the traffic between nodes has to
+be kept private, provide that at the network layer: an isolated fabric, or
+IPsec or WireGuard between the nodes.
 
 Which thread moves the bytes
 ----------------------------

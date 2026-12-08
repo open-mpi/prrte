@@ -193,6 +193,8 @@ int prte_util_dash_host_compute_slots(prte_node_t *node, char *hosts)
         } else {
             cptr = NULL;
         }
+        /* the same name the node list was selected by, in the same form */
+        prte_hostname_strip_domain(specs[n]);
         if (dash_host_match(node, specs[n])) {
             if (NULL != cptr) {
                 if ('*' == *cptr || 0 == strcmp(cptr, "auto")) {
@@ -211,12 +213,30 @@ int prte_util_dash_host_compute_slots(prte_node_t *node, char *hosts)
     return slots;
 }
 
+/* Is this a name a host, or the user to reach it as, may have? Letters,
+ * digits, '.', '-' and '_', not starting with '-'. Anything else - a quote,
+ * a '$', a space - is no name, and the launcher puts these on a command
+ * line. */
+bool prte_util_host_name_ok(const char *s)
+{
+    if (NULL == s || '\0' == *s || '-' == *s) {
+        return false;
+    }
+    for (; '\0' != *s; s++) {
+        if (!isalnum((unsigned char) *s) && NULL == strchr("._-", *s)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 /* Add the nodes named by a -host/--host specification to an allocation
  * being built. Every caller is doing exactly that - selecting nodes for a
  * job from an allocation that already exists goes through
  * prte_util_filter_dash_host_nodes instead.
  */
-int prte_util_add_dash_host_nodes(pmix_list_t *nodes, char *hosts)
+int prte_util_add_dash_host_nodes(pmix_list_t *nodes, char *hosts, const pmix_info_t *req,
+                                  size_t nreq)
 {
     pmix_list_item_t *item;
     int32_t i, j, k;
@@ -228,7 +248,7 @@ int prte_util_add_dash_host_nodes(pmix_list_t *nodes, char *hosts)
     bool needcheck;
     int slots;
     bool slots_given;
-    char *cptr;
+    char *cptr, *entry, *given, *shortname = NULL;
     bool add_slots;
 
     PMIX_OUTPUT_VERBOSE((1, prte_ras_base_framework.framework_output,
@@ -309,6 +329,13 @@ int prte_util_add_dash_host_nodes(pmix_list_t *nodes, char *hosts)
         slots = 0;
         add_slots = false;
         slots_given = false;
+        /* as given, for a refusal to quote */
+        entry = strdup(mini_map[i]);
+        if (NULL == entry) {
+            PMIx_Argv_free(mini_map);
+            rc = PRTE_ERR_OUT_OF_RESOURCE;
+            goto cleanup;
+        }
         if (NULL != (cptr = strchr(mini_map[i], ':'))) {
             *cptr = '\0';
             ++cptr;
@@ -318,8 +345,9 @@ int prte_util_add_dash_host_nodes(pmix_list_t *nodes, char *hosts)
                 slots_given = false;
             } else {
                 if (!dash_count(cptr, true, &slots)) {
-                    prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-dash-host.txt",
+                    prte_show_help_info(req, nreq, "help-dash-host.txt",
                                    "dash-host:invalid-slots", true, mini_map[i], cptr);
+                    free(entry);
                     PMIx_Argv_free(mini_map);
                     rc = PRTE_ERR_SILENT;
                     goto cleanup;
@@ -332,11 +360,48 @@ int prte_util_add_dash_host_nodes(pmix_list_t *nodes, char *hosts)
             }
         }
 
+        /* "user@host" used to name an account to reach the host as, and the
+         * launcher logged in to it as that account, so the daemon there ran
+         * as a user other than the DVM's own. Nothing in the DVM is built for
+         * that, so an entry naming an account is refused - not reached as our
+         * own user instead, which is not what it asked for. */
+        ndname = mini_map[i];
+        if (NULL != strchr(ndname, '@')) {
+            prte_show_help_info(req, nreq, "help-dash-host.txt",
+                           "dash-host:user-host", true, entry);
+            free(entry);
+            PMIx_Argv_free(mini_map);
+            rc = PRTE_ERR_SILENT;
+            goto cleanup;
+        }
+        if (!prte_util_host_name_ok(ndname)) {
+            prte_show_help_info(req, nreq, "help-dash-host.txt",
+                           "dash-host:invalid-name", true, entry);
+            free(entry);
+            PMIx_Argv_free(mini_map);
+            rc = PRTE_ERR_SILENT;
+            goto cleanup;
+        }
+        free(entry);
+        given = ndname;
+
+        /* a --host list is where these names enter the system, so this is
+         * where they take the form every later comparison expects: without
+         * their domain, unless we keep them.  The name as given is kept
+         * below as an alias, and as the name to launch to. */
+        shortname = strdup(ndname);
+        if (NULL == shortname) {
+            PMIx_Argv_free(mini_map);
+            rc = PRTE_ERR_OUT_OF_RESOURCE;
+            goto cleanup;
+        }
+        if (prte_hostname_strip_domain(shortname)) {
+            ndname = shortname;
+        }
+
         /* check for local name */
-        if (prte_check_host_is_local(mini_map[i])) {
+        if (prte_check_host_is_local(ndname)) {
             ndname = prte_process_info.nodename;
-        } else {
-            ndname = mini_map[i];
         }
 
         /* see if a node of this name is already on the list */
@@ -362,10 +427,16 @@ int prte_util_add_dash_host_nodes(pmix_list_t *nodes, char *hosts)
             /* if we didn't find it, add it to the list */
             node = PMIX_NEW(prte_node_t);
             if (NULL == node) {
-                PMIx_Argv_free(mapped_nodes);
-                return PRTE_ERR_OUT_OF_RESOURCE;
+                free(shortname);
+                PMIx_Argv_free(mini_map);
+                rc = PRTE_ERR_OUT_OF_RESOURCE;
+                goto cleanup;
             }
             node->name = strdup(ndname);
+            if (ndname == shortname) {
+                /* the launcher reaches the node by the name it was given */
+                node->rawname = strdup(given);
+            }
             PMIX_OUTPUT_VERBOSE((1, prte_ras_base_framework.framework_output,
                                  "%s dashhost: added node %s to list - slots %d",
                                  PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), node->name, slots));
@@ -387,10 +458,12 @@ int prte_util_add_dash_host_nodes(pmix_list_t *nodes, char *hosts)
             }
             pmix_list_append(&adds, &node->super);
         }
-        if (0 != strcmp(node->name, mini_map[i])) {
-            // add the mini_map entry as an alias if it differs from the resolved name
-            PMIx_Argv_append_unique_nosize(&node->aliases, mini_map[i]);
+        if (0 != strcmp(node->name, given)) {
+            // add the name as given as an alias if it differs from the resolved name
+            PMIx_Argv_append_unique_nosize(&node->aliases, given);
         }
+        free(shortname);
+        shortname = NULL;
     }
     PMIx_Argv_free(mini_map);
 
@@ -445,7 +518,8 @@ cleanup:
  * and relative mode, so we have to check for pre-existing
  * allocations if we are to use relative node syntax
  */
-static int parse_dash_host(char ***mapped_nodes, char *hosts)
+static int parse_dash_host(char ***mapped_nodes, char *hosts, const pmix_info_t *req,
+                           size_t nreq)
 {
     int32_t j, k, n, start;
     int rc = PRTE_SUCCESS;
@@ -477,14 +551,14 @@ static int parse_dash_host(char ***mapped_nodes, char *hosts)
                         ++cptr;
                         if ('\0' == *cptr) {
                             // missing number of nodes being requested
-                            prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-dash-host.txt",
+                            prte_show_help_info(req, nreq, "help-dash-host.txt",
                                            "dash-host:invalid-relative-node-syntax", true,
                                            mini_map[k]);
                             rc = PRTE_ERR_SILENT;
                             goto cleanup;
                         }
                         if (!dash_count(cptr, false, &nnodes)) {
-                            prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-dash-host.txt",
+                            prte_show_help_info(req, nreq, "help-dash-host.txt",
                                            "dash-host:invalid-relative-node-syntax", true,
                                            mini_map[k]);
                             rc = PRTE_ERR_SILENT;
@@ -514,7 +588,7 @@ static int parse_dash_host(char ***mapped_nodes, char *hosts)
                         }
                         if (p < nnodes) {
                             // not enough empty nodes
-                            prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-dash-host.txt",
+                            prte_show_help_info(req, nreq, "help-dash-host.txt",
                                            "dash-host:not-enough-empty", true,
                                            nnodes-p);
                             rc = PRTE_ERR_SILENT;
@@ -529,7 +603,7 @@ static int parse_dash_host(char ***mapped_nodes, char *hosts)
                      * look it up on global pool
                      */
                     if (!dash_count(&mini_map[k][2], false, &nodeidx)) {
-                        prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-dash-host.txt",
+                        prte_show_help_info(req, nreq, "help-dash-host.txt",
                                        "dash-host:invalid-relative-node-syntax", true,
                                        mini_map[k]);
                         rc = PRTE_ERR_SILENT;
@@ -537,7 +611,7 @@ static int parse_dash_host(char ***mapped_nodes, char *hosts)
                     }
                     if (nodeidx >= (int) prte_node_pool->size) {
                         /* this is an error */
-                        prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-dash-host.txt",
+                        prte_show_help_info(req, nreq, "help-dash-host.txt",
                                        "dash-host:relative-node-out-of-bounds", true, nodeidx,
                                        mini_map[k]);
                         rc = PRTE_ERR_SILENT;
@@ -554,8 +628,9 @@ static int parse_dash_host(char ***mapped_nodes, char *hosts)
                     node = (prte_node_t *) pmix_pointer_array_get_item(prte_node_pool, nodeidx);
                     if (NULL == node) {
                         /* this is an error */
-                        prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-dash-host.txt", "dash-host:relative-node-not-found",
-                                       true, nodeidx, mini_map[k]);
+                        prte_show_help_info(req, nreq, "help-dash-host.txt",
+                                            "dash-host:relative-node-not-found", true, nodeidx,
+                                            mini_map[k]);
                         rc = PRTE_ERR_SILENT;
                         goto cleanup;
                     }
@@ -563,8 +638,9 @@ static int parse_dash_host(char ***mapped_nodes, char *hosts)
                     PMIx_Argv_append_nosize(mapped_nodes, node->name);
                 } else {
                     /* invalid relative node syntax */
-                    prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-dash-host.txt", "dash-host:invalid-relative-node-syntax",
-                                   true, mini_map[k]);
+                    prte_show_help_info(req, nreq, "help-dash-host.txt",
+                                        "dash-host:invalid-relative-node-syntax", true,
+                                        mini_map[k]);
                     rc = PRTE_ERR_SILENT;
                     goto cleanup;
                 }
@@ -573,6 +649,10 @@ static int parse_dash_host(char ***mapped_nodes, char *hosts)
                 if (NULL != (cptr = strchr(mini_map[k], ':'))) {
                     *cptr = '\0';
                 }
+                /* the name enters here, and takes the form the node list
+                 * it is matched against already has: no domain, unless we
+                 * keep them (our own copy, so it is truncated in place) */
+                prte_hostname_strip_domain(mini_map[k]);
                 /* check for local alias */
                 if (prte_check_host_is_local(mini_map[k])) {
                     PMIx_Argv_append_nosize(mapped_nodes, prte_process_info.nodename);
@@ -595,7 +675,8 @@ cleanup:
     return rc;
 }
 
-int prte_util_filter_dash_host_nodes(pmix_list_t *nodes, char *hosts, bool remove)
+int prte_util_filter_dash_host_nodes(pmix_list_t *nodes, char *hosts, bool remove,
+                                     const pmix_info_t *req, size_t nreq)
 {
     pmix_list_item_t *item;
     pmix_list_item_t *next;
@@ -616,7 +697,7 @@ int prte_util_filter_dash_host_nodes(pmix_list_t *nodes, char *hosts, bool remov
         return PRTE_SUCCESS;
     }
 
-    if (PRTE_SUCCESS != (rc = parse_dash_host(&mapped_nodes, hosts))) {
+    if (PRTE_SUCCESS != (rc = parse_dash_host(&mapped_nodes, hosts, req, nreq))) {
         PRTE_ERROR_LOG(rc);
         return rc;
     }
@@ -735,7 +816,8 @@ int prte_util_filter_dash_host_nodes(pmix_list_t *nodes, char *hosts, bool remov
     /* was something specified that was -not- found? */
     for (i = 0; i < len_mapped_node; i++) {
         if (NULL != mapped_nodes[i]) {
-            prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-dash-host.txt", "not-all-mapped-alloc", true, mapped_nodes[i]);
+            prte_show_help_info(req, nreq, "help-dash-host.txt", "not-all-mapped-alloc", true,
+                                mapped_nodes[i]);
             rc = PRTE_ERR_SILENT;
             goto cleanup;
         }
@@ -759,7 +841,8 @@ int prte_util_filter_dash_host_nodes(pmix_list_t *nodes, char *hosts, bool remov
 
     /* did they ask for more than we could provide */
     if (!want_all_empty && 0 < num_empty) {
-        prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-dash-host.txt", "dash-host:not-enough-empty", true, num_empty);
+        prte_show_help_info(req, nreq, "help-dash-host.txt", "dash-host:not-enough-empty", true,
+                            num_empty);
         rc = PRTE_ERR_SILENT;
         goto cleanup;
     }
@@ -782,13 +865,14 @@ cleanup:
 }
 
 
-int prte_util_get_ordered_dash_host_list(pmix_list_t *nodes, char *hosts)
+int prte_util_get_ordered_dash_host_list(pmix_list_t *nodes, char *hosts,
+                                         const pmix_info_t *req, size_t nreq)
 {
     int rc, i;
     char **mapped_nodes = NULL;
     prte_node_t *node;
 
-    if (PRTE_SUCCESS != (rc = parse_dash_host(&mapped_nodes, hosts))) {
+    if (PRTE_SUCCESS != (rc = parse_dash_host(&mapped_nodes, hosts, req, nreq))) {
         PRTE_ERROR_LOG(rc);
         /* the parse failed, so there is no list to walk - and on the
          * failure paths there may be no array at all. Falling through to

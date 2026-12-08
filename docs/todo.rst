@@ -73,11 +73,11 @@ than used to choose one.  Either PMIx grows a way to name a scheduler by
 these, or the parameters should go; they are registered and reported by
 ``prte_info`` today, which is a promise neither can keep.
 
-**``ras/pmix`` forwards allocation requests to a scheduler and never gives
-anything back.**  The component (``src/mca/ras/pmix/``) exists to relay a
-runtime ``PMIx_Allocation_request`` to a host PMIx server acting as the system
-scheduler, and it does that — but three things around it are unfinished, and
-they became visible only once ``ras`` selection went single-owner.
+**``ras/pmix`` forwards allocation requests to a scheduler, and two things
+around it are unfinished.**  The component (``src/mca/ras/pmix/``) exists to
+relay a runtime ``PMIx_Allocation_request`` to a host PMIx server acting as the
+system scheduler, and it does that — but the two things below became visible
+only once ``ras`` selection went single-owner.
 
 Its ``allocate()`` returns ``PRTE_ERR_TAKE_NEXT_OPTION``: it discovers no
 initial allocation at all.  While every component that answered the query was
@@ -85,17 +85,12 @@ kept, the next one down did that job.  Now the component that answers *is* the
 allocator, so pointing a DVM at a PMIx scheduler — a ``ras_pmix_uri``, an
 ``ras_pmix_server_host``, ``ras_pmix_system_scheduler`` — makes this the
 allocator and leaves the base falling through to its one-slot local-node
-fabrication, with any ``--hostfile`` unread.  Asking the scheduler for the
-DVM's own allocation is the missing piece; until it exists, this component is
-only usable on a DVM whose initial nodes came from somewhere the user does not
-mind being ignored.
-
-It declares ``scheduler_owned = true`` and implements neither
-``release_allocation`` nor ``shrink_complete`` — the two module hooks the
-framework offers precisely so an RM learns when a reservation is torn down or
-a shrink has drained.  ``ras/slurm`` implements both.  So nodes a PMIx
-scheduler grants are never handed back to it, and stay charged to the DVM for
-its lifetime.
+fabrication.  Asking the scheduler for the DVM's own allocation is the missing
+piece.  Until it exists, a DVM can be started on nodes named by ``--host``,
+``--hostfile`` or the default hostfile, for the scheduler to allocate, by
+setting ``ras_pmix_seed_pool`` - meant for testing and development, since a
+scheduler normally obtains its nodes itself.  Without it, a ``--host`` or
+``--hostfile`` given to such a DVM is not used, and PRRTE says so.
 
 And a request the scheduler *grants* but PRRTE then fails to apply locally is
 not compensated: ``passthru`` reports the local failure to the requester and
@@ -171,31 +166,31 @@ with that blast radius has to be asked for by the run that wants it.  An
 older ``prte.conf`` carrying the keys still parses: they are unknown keys
 now, and unknown keys are ignored.
 
-**A connected job's teardown costs one DVM-wide broadcast per process.**
+**A connected job's departures are still broadcast across the whole DVM.**
 `PMIx_Connect` obliges the host to tell an assemblage about every member
 that leaves without disconnecting first, and PRRTE keeps that promise in
-``notify_assemblage()`` (``src/prted/pmix/pmix_server_connect.c``): one
-``PMIX_ERR_PROC_TERM_WO_SYNC`` per departing proc, each broadcast to every
-daemon in the DVM with a ``PMIX_EVENT_CUSTOM_RANGE`` naming the membership,
-so that PMIx delivers it to exactly the members that registered for it.
+``notify_assemblage()`` (``src/prted/pmix/pmix_server_connect.c``), which
+broadcasts each event to every daemon in the DVM with a
+``PMIX_EVENT_CUSTOM_RANGE`` naming the membership, so that PMIx delivers it
+to exactly the members that registered for it.
 
-Running to completion is not a disconnect, and a spawned child is connected
-to its parent by default, so an ``MPI_Comm_spawn``\ ed job of N ranks ends by
-issuing N broadcasts across the whole DVM.  Nothing pays for this unless an
-assemblage exists — the registry is empty in the ordinary case and the check
-is the first thing every one of those entry points makes — but where one
-does exist the cost grows with the product of the job size and the DVM.
+Departures are no longer one event each: they are gathered by job and
+audience and sent once per pass of the event loop, a job the master ordered
+down is announced once at its end, and a set holding a whole job names it by
+wildcard.  What remains is that each event still goes to every daemon.  The
+membership is held on the master and the daemons hosting those members are
+derivable from it, so the notification could be sent to those daemons rather
+than xcast to all of them.  That trades a broadcast for a proc-to-daemon walk
+on the master, and it needs the dockerswarm harness to show it delivers the
+same events.
 
-Coalescing them is not simply an optimization to write.  The event is per
-proc by definition: a member is entitled to know *which* peer went, and the
-exit code travels with it.  A batched event would have to carry a list and
-every consumer would have to learn to read one, which is a PMIx interface
-question rather than a PRRTE one.  What could be done here without touching
-the definition is to stop broadcasting: the membership is held on the master
-and the daemons hosting those members are derivable from it, so the
-notification could be sent to those daemons rather than xcast to all of
-them.  That trades a broadcast for a proc-to-daemon walk on the master, and
-it needs the dockerswarm harness to show it delivers the same events.
+Separately, departures from different nodes of a job that ends on its own
+still arrive as one event per node.  A short window that rearms on each
+departure (with a cap) would fold those together too, at the price of
+delaying every organic departure by up to the cap - which a fault-tolerant
+consumer, wanting to know at once, would pay for.  That is a tuning question
+to settle with a measurement, and it would want an MCA parameter defaulting
+to off.
 
 **A job cannot ask for a transport.**  The network allocation request the
 odls builds for each job names ``<nspace>.net`` and a security key and
@@ -411,18 +406,6 @@ the fix is argued rather than demonstrated.  The case is cheap —
 ``examples/sessionctrl.c`` already takes a session id, so it needs a
 ``UINT32_MAX`` spelling, two sessions instantiated by the same requestor,
 and the request issued from a node that is not the master.
-
-**``prte_pmix_server_register_tool()`` past its early returns.**  The unit
-test (``test_tool_registration``) pins the three decisions the function
-makes before it needs a live PMIx server: the rank screen, the refusal of a
-namespace PRRTE will not file, and the already-registered short circuit.
-Everything after that — including the missing-command-line case, where PMIx
-sent no ``PMIX_CMD_LINE`` because it could not read its own argv — ends in
-``PMIx_server_register_nspace`` and so cannot be reached from
-``test/unit/prted``, which initializes no server.  Nor does the harness
-produce it: PMIx on Linux always finds ``/proc/self/cmdline``, so the tool
-always sends one.  What would cover it is a client that attaches with
-``PMIx_tool_init`` and composes its own connection info array.
 
 **The XML arm, and the copy constructors.**  In
 ``src/runtime/data_type_support/``, the print functions' XML output has no

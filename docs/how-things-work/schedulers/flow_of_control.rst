@@ -33,6 +33,27 @@ PRRTE's role in the ``PMIx_Allocation_request`` flow is generally to
 pass the request on to the scheduler, and transport the reply back
 to the requestor.
 
+When PRRTE passes a request on - to the scheduler, or to another DVM's
+data server - the scheduler's PMIx tells it that PRRTE is asking, and
+PRRTE says whom it asks for in ``PMIX_ORIGIN_USERID``,
+``PMIX_ORIGIN_GRPID`` and the other ``PMIX_ORIGIN_*`` attributes, beside
+``PMIX_REQUESTOR``. Whether to believe that is the receiving host's
+decision. PRRTE, receiving a relayed request itself, believes it from a
+relay running as the same user it names, as root, or as the user the DVM
+runs as. Any other relay's request is taken as the relay's own.
+
+Every request for new or extended resources (``PMIX_ALLOC_NEW``,
+``PMIX_ALLOC_EXTEND``) also says whom the allocation is for, as
+``PMIX_ALLOC_UID`` and ``PMIX_ALLOC_GID``. A requester may name its own
+user - root may name any user - and any group it belongs to; naming
+anything else is refused with ``PMIX_ERR_NO_PERMISSIONS`` before the
+request goes anywhere. Where the requester names neither, PRRTE adds its
+own user and group. The scheduler is to grant the allocation for exactly
+that user and group and return both in its answer; an answer that names
+another, or none, is an error, and PRRTE hands what was granted back.
+The allocation then belongs to that user and group - they are who may
+later extend or release it.
+
 ``PMIX_ALLOC_ACTIVATE`` is the exception: PRRTE answers it itself,
 without involving any resource manager. It asks for a daemon on nodes
 the requestor **already holds** - an allocated node the DVM is not
@@ -48,6 +69,17 @@ option takes, and the request is answered when it is granted - the
 daemons themselves are reported by the ``PMIX_DVM_IS_READY`` event that
 completes any DVM size change.
 
+Under Slurm, a client's ``PMIX_ALLOC_EXTEND`` is answered once queued,
+with ``PMIX_OPERATION_IN_PROGRESS`` and the ``PMIX_ALLOC_ID``.
+``PMIX_DVM_IS_READY`` or ``PMIX_ERR_DVM_MOD`` reports the grant. Until
+then ``PMIX_ALLOC_REQ_CANCEL`` cancels it; after it, the cancel is
+answered ``PMIX_ERR_EXISTS`` with the ``PMIX_ALLOC_ID``, and the
+allocation must be released. That ``PMIX_DVM_IS_READY``, and
+``PMIX_QUERY_ALLOC_PROPERTIES``, carry ``PMIX_ALLOC_GRANT_TIME``: when
+the DVM learned it was granted. ``PMIX_ALLOC_SUBMIT_TIME`` comes with it:
+when the DVM master received the request, on the same clock, so a
+requester on another host can use the difference between the two.
+
 An allocation request can also arrive **on a spawn**, as
 ``PMIX_SPAWN_ALLOC``: the value is an array of ``pmix_info_t`` holding the
 request's directive (``PMIX_ALLOC_REQ_DIRECTIVE``) and the info a standalone
@@ -57,12 +89,43 @@ would serve the standalone one, and only launches the job once it is granted
 rather than onto everything else. The two failures are kept apart: an
 allocation that is refused fails the spawn with ``PMIX_ERR_JOB_ALLOC_FAILED``
 and launches nothing, while a spawn that fails *after* the grant hands the
-allocation back before returning its own error. This saves a caller the
+allocation back before returning its own error. The request is made in the
+name of whoever asked for the spawn, but the allocation is the job's: it
+lasts as long as the job, and ends with it. A tool that spawns a job and
+leaves while it runs leaves the job its allocation, and a process whose
+spawned job finishes first does not keep that job's resources held. This
+holds for a new allocation; one that extends an existing allocation, or
+names its owner with ``PMIX_ALLOC_TARGET``, keeps that owner. This saves a caller the
 "request, wait, read the id, spawn into it" sequence, and closes the window
 in that sequence where resources are held for a job that does not exist.
 
 PRRTE only creates a session object as a result of a call from the
-scheduler via ``PMIx_Session_control``. What it does with each directive
+scheduler via ``PMIx_Session_control``. That holds for a new allocation
+PRRTE passed on, too: the scheduler grants it by instantiating the session
+(``PMIX_SESSION_INSTANTIATE``) under its own session id and the
+allocation's ``PMIX_ALLOC_ID``, naming the requester in
+``PMIX_REQUESTOR``, and answers the request only once PRRTE has done so.
+The answer then only tells the requester what was granted. PRRTE finds the
+session the answer names, and finishes it from the request - what only the
+request says: the namespace that owns it (``PMIX_ALLOC_TARGET``, or the
+requester), and what becomes of its nodes when that namespace ends
+(``PMIX_ALLOC_INHERITANCE``). The allocation stands on its own: it lasts
+until it is released, its time runs out or the scheduler ends it, and the
+tool that asked for it may leave as soon as it has its answer. It lasts
+only as long as its owner when the request asks for that - by naming
+``PMIX_ALLOC_INHERITANCE``, or with ``PMIX_SESSION_SEP`` set to false - and
+the allocation a spawn carries lasts as long as the job. A session made to
+run apps ends when they do. A request that is not waiting
+(``PMIX_ALLOC_NOT_WAITING``) is only acknowledged; its session is the one
+the scheduler's directive makes, when it is granted.
+
+PRRTE tells the scheduler which session a requester runs in
+(``PMIX_SESSION_ID``) on every request it passes on that does not name one
+- on a new allocation, always, in place of any the requester named. That is
+where the scheduler finds the resource blocks the requester defined there.
+A request for a new allocation that asks for its resources to be put in
+the general pool (``PMIX_ALLOC_SHARE``) is not supported under a scheduler
+yet, which grants from that pool. What it does with each directive
 of that API - and where it deviates from the letter of the attribute
 description, as it must for preemption - is documented in
 :ref:`Session Control <session-control-label>`.

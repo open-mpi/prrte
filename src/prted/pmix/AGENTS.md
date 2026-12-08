@@ -37,7 +37,7 @@ upcall; each file below implements a related group of them.
 |------|----------------|
 | `pmix_server.c` | Init/finalize, MCA params, the module table, the request trackers, direct-modex RML plumbing (`dmdx_recv`/`dmdx_resp`), logging relay, the scheduler relay (`pmix_server_sched`). The biggest file. |
 | `pmix_server_internal.h` | `prte_pmix_server_req_t` (the universal request tracker), `prte_pmix_server_op_caddy_t`, the globals struct, and the thread-shift macros. **Read this first.** |
-| `pmix_server_register_fns.c` | Turning a `prte_job_t` into the info arrays PMIx needs (`PMIx_server_register_nspace`, `register_client`, tool registration). |
+| `pmix_server_register_fns.c` | Turning a `prte_job_t` into the info arrays PMIx needs (`PMIx_server_register_nspace`, `register_client`), and a tool's job object. |
 | `pmix_server_dyn.c` | `spawn` — plus `prte_pmix_xfer_job_info()`/`prte_pmix_xfer_app()`, the translators from PMIx directives to PRRTE job/app attributes. Also `connect`/`disconnect`. |
 | `pmix_server_queries.c` | `query` — namespaces, proc tables, psets, groups, allocations. |
 | `pmix_server_gen.c` | `abort`, `client_finalized`, `client_connected2`, `tool_connected`, `iof_pull`, `push_stdin`, `log`. `client_finalized` is how a **tool**'s departure is learned as well — see below. |
@@ -143,6 +143,44 @@ with a comment saying so at each site.
 
 ---
 
+## The rendezvous ID of a DVM's session server
+
+`prte` (and `prterun`) always runs as a session-level PMIx server
+(`prte.c` sets `PRTE_MCA_pmix_session_server`), and so does each of its
+daemons. PMIx names a session server's rendezvous file by an ID -
+`pmix.<host>.session.<id>` - given as `PMIX_SESSION_RNDZ_ID`, else
+`PMIX_SESSION_ID`, and refuses `PMIX_SERVER_SESSION_SUPPORT` without
+either. `pmix_server_init()` always passes `PMIX_SESSION_RNDZ_ID` (when
+the PMIx defines it), never its own value as `PMIX_SESSION_ID`: that is
+the scheduler's ID of the session, which clients and tools read.
+
+- **The controller computes it**, `prte_pmix_server_compute_rndz_id()`:
+  OMPI's job-family hash (`opal_pmix_convert_nspace`) of its namespace
+  less the trailing `-<pid>` - `prte-<host>` - with the pid XORed in, kept
+  to all 32 bits, and never 0 or `UINT32_MAX`. Not the pid alone (not
+  unique across nodes) and not a scheduler's allocation ID (several DVMs
+  can run in one allocation).
+- **Each daemon is handed it** with `pmix_session_server` on its command
+  line (`plm_base_launch_support.c`, which keeps `pmix_session_*` out of
+  the forwarded environment so they are passed once), as
+  `pmix_session_rndz_id`. A daemon told to be a session server without an
+  ID fails (`session-server-no-id`).
+- **A bootstrapped DVM has no launch to hand it down**, so every daemon
+  computes it in `ess_base_bootstrap.c` from what they all read - the
+  same hash over `<cluster>-<controller host>`, XOR the DVM port - and
+  sets `pmix_session_server` and `pmix_session_rndz_id` itself. Two
+  bootstrapped DVMs of one configuration are the same DVM.
+- **A collision fails.** Two DVMs of one user whose IDs coincide on a node
+  find the name held, and the second's `PMIx_server_init` fails - the
+  only answer to a hash collision.
+- **It is not the DVM's `prte_default_session`**, which is session 0;
+  the ID names the rendezvous file and nothing else, so what jobs see as
+  `PMIX_SESSION_ID` is unchanged.
+
+A tool told no target takes its user's only session server on the node,
+and fails listing them when there are several (PMIx's `too-many-sessions`);
+`--dvm-uri`, `--pid` or `--namespace` pick one.
+
 ## `prte_pmix_server_req_t` — the universal tracker
 
 Almost every asynchronous operation in this directory is tracked by one
@@ -229,7 +267,7 @@ the departure `prte_pmix_server_job_has_departed()` tests. A dmodex request
 landing in between finds a job that is present, is not yet "departed", and
 has a NULL `map`. The `PMIX_RANK_WILDCARD` arm handed that job straight to
 `prte_pmix_server_register_nspace()`, which assembles the job-level data by
-walking `map->nodes` — a NULL dereference that took the daemon down after
+walking `map->nodes` — a NULL dereference that faulted the daemon after
 the job had run correctly, so it read as a clean run with a segfault at the
 end. The proc-level arm immediately below already refused the equivalent
 case (a proc the mapper has not placed) with `PMIX_ERR_NOT_FOUND`; the
@@ -238,6 +276,23 @@ ordinary — a parent asking about a short-lived child it just spawned
 (`examples/dynamic.c`) hit it in roughly 1% of runs on the container
 harness, in both spellings of `report-child-jobs-separately` and on master
 before this change.
+
+**A job not yet known gets a bounded wait, and nothing else answers it.**
+`dmodex_req()` cannot tell a namespace whose launch message is still on its
+way from one that will never exist, so it waits, but nothing wakes it when
+the job arrives. PMIx has already handed us the target and will not ask
+again (`pmix_pending_nspace_requests()` skips a target it has already sent
+up). Such a request used to sit in `local_reqs` for the life of the daemon,
+and `dmodex_req()`'s de-duplication scan parked every later request for the
+same proc behind it. So now it waits on its own `cycle` timer. Each second it
+leaves the array and runs `dmodex_req()` again from the top. It is answered
+`PMIX_ERR_NOT_FOUND` after `prte_pmix_dmodex_job_wait` seconds (default 60).
+No more than `prte_pmix_dmodex_job_wait_max` (default 1024) wait at once;
+past that, a new one is answered `NOT_FOUND` immediately. While it waits it
+is marked `awaiting_job`, and both the de-duplication scan and
+`pmix_server_dmdx_resp()` skip it: it asked nobody, so nothing it could be
+paired with is coming. `test_dmodex_job_wait` pins the cap, the timeout,
+and two requests for one proc both being answered once the job appears.
 
 **Two request arrays, two meanings.** `local_reqs` holds requests *we*
 originated and are waiting on; `remote_reqs` holds requests *a peer*
@@ -287,21 +342,26 @@ requester's index so the reply can find its way home:
 | monitor | `..._MONITOR_REQUEST` | `..._MONITOR_RESP` |
 | log | `PRTE_RML_TAG_LOGGING` | `..._LOGGING_RESP` |
 
-When adding to a relay, remember that the index arriving on the wire is
-untrusted input. `pmix_pointer_array_get_item()` bounds-checks and
+When adding to a relay, remember that the index arriving on the wire has
+not been checked. `pmix_pointer_array_get_item()` bounds-checks and
 returns NULL, so check for NULL — but do not then `return` without
 completing the request, because the requester is still waiting.
 
-**And a *count* arriving on the wire is untrusted in a second way.** The
-`PMIX_*_CREATE` macros multiply the count by the element size with no
-overflow guard and then run a constructor over every element they claimed,
-so a count large enough to wrap that product yields a short allocation and
-a constructor loop that walks off the end — before the unpack that would
-have rejected the buffer gets a chance to say anything. Screen it by
-requiring it to survive the round trip through the `int32_t` the unpack
-consumes it as (`pmix_server_query_request()` is the worked example; PMIx
-screens its own client-facing query the same way), and NULL-check the
-allocation afterwards.
+**And a *count* arriving on the wire sizes an allocation, so check it with
+`prte_pmix_count_fits()` first.** The `PMIX_*_CREATE` macros allocate the
+count's worth of elements and construct every one of them, ahead of the
+unpack that would refuse a buffer too short to hold them. They do not wrap:
+in every PMIx PRRTE supports (7.0.0 on) they allocate with
+`calloc(n, size)`, which refuses a product that overflows. But a count that
+does not wrap can still be far larger than the message - one just under
+`INT32_MAX` asks for a terabyte of `pmix_info_t` - and a screen on the
+count's *range* says nothing about that. `prte_pmix_count_fits(buf, n)`
+(in `src/pmix/pmix-internal.h`) refuses a count larger than the bytes `buf`
+has left to unpack, since every element takes at least one, and one the
+unpack's `int32_t` count cannot hold. Call it with the buffer the elements
+come from, after unpacking the count and before the allocation; every
+receive in this directory that sizes an array from the wire does. It also
+makes `n + 1` and `n + 2` safe for the handlers that reserve extra slots.
 
 **A relay must answer even a request it cannot parse.** Every `goto reply`
 in `pmix_server_sched()` happens after the requestor's index has been
@@ -336,26 +396,26 @@ answers the tool.
 **The info array on a tool connection is the tool's own, straight off the
 wire.** `ptl_base_connection_hdlr.c` unpacks whatever the connecting
 process sent and hands it to the `tool_connected` upcall with only the
-uid/gid/version appended, so `_toolconn()` is parsing untrusted input in
+uid/gid/version appended, so `_toolconn()` is parsing unchecked input in
 exactly the way `prte_pmix_xfer_job_info()` is - see the NULL-value rule
 under "Directive translation" below, which is the same rule. It bit here
 too: `PMIX_HOSTNAME` and `PMIX_CMD_LINE` were `strdup`ed unchecked, and a
 `PMIX_STRING` carrying no string survives the wire as a NULL (the packer
-writes a zero length, the unpacker hands back NULL), so any tool could
-segfault the daemon it attached to by connecting.
+writes a zero length, the unpacker hands back NULL), so the daemon passed
+that NULL to `strdup` and faulted.
 
-**A directive's value is untrusted until its type has been checked, and
+**A directive's value cannot be read until its type has been checked, and
 `job_control` is the second place that bit.** The directives reach
 `process_job_ctrl()` exactly as the client sent them - PMIx's job-control
 path forwards the array to the host without inspecting what any entry holds
 - so reading a fixed member of the value union is reading whatever eight
 bytes the caller chose to put there. `PMIX_JOB_CTRL_DEFINE_PSET` took the
 pset name straight from `value.data.string` and handed it to the packer,
-which calls `strlen` on it: any process attached to a daemon could fault it
-with one `PMIx_Job_control` carrying that key with, say, a `PMIX_SIZE`
-value. Check the type, and check the string is there - and while you are
-about it check the parts of the request the *receiving* daemon will need,
-because a directive that is merely useless rather than fatal still gets
+which calls `strlen` on it: a `PMIX_SIZE` value under that key had its
+number passed to `strlen` as a pointer, and the daemon faulted. Check the
+type, and check the string is there - and while you are about it check
+the parts of the request the *receiving* daemon will need, because a
+directive that is merely useless rather than fatal still gets
 broadcast to the whole DVM and answered with success. A pset with no members
 is the case: `PMIx_Proc_create(0)` returns NULL and PMIx refuses a set with
 no name or no members, so every daemon logged an error and the requestor was
@@ -650,11 +710,12 @@ holds a reference on the job). "Registered" has to mean *PMIx has our
 answer*; a request arriving mid-flight would otherwise be told `NOT_FOUND`
 about data that was seconds from landing. That window is instead the one
 place a namespace can still be registered twice, which is why the client
-loop keeps `PMIX_ERR_DUPLICATE_KEY` as a tolerated status — PMIx must
-refuse a second add of a rank (a duplicate entry in its rank list puts that
-list permanently past `nlocalprocs`, so `all_registered` is never set and
-every collective involving the namespace hangs) and reports it as a hard
-error.
+loop tolerates a rank already registered. PMIx never adds a second entry
+for a rank (a duplicate in its rank list puts that list permanently past
+`nlocalprocs`, so `all_registered` is never set and every collective
+involving the namespace hangs). An older PMIx refuses the second
+registration as `PMIX_ERR_DUPLICATE_KEY`; one with `PMIX_UPDATED` updates
+the rank in place and returns that instead. Both are success here.
 
 **None of this is the lazy-procdata derivation.** That answers a request for
 a *per-proc* placement key (`prte_pmix_server_derivable_key()` — rank,
@@ -664,7 +725,8 @@ It never comes through the wildcard arm, and the wildcard arm has nothing to
 derive.
 
 **A client we cannot register is a launch failure, not a log line.** Every
-other status from `PMIx_server_register_client` aborts the registration and
+status from `PMIx_server_register_client` other than those aborts the
+registration and
 returns an error. Forking a proc our own PMIx server will refuse at
 `PMIx_Init` only moves the failure to where nobody can read it — the
 application sees an obscure error some way downstream of a launch that
@@ -818,10 +880,97 @@ the job store, and that is the half it is easy to miss. `PMIX_MEM_ALLOC_KIND`
 is not a key `prte_pmix_xfer_job_info()` recognizes, so its default arm
 caches the spawn directive **verbatim** and PMIx registers it with whatever
 type the spawning client chose. `PMIx_Get` hands it straight back, so
-reading `data.string` off it is reading the client's eight bytes again — any
-process able to spawn could fault the daemon answering the query. What this
-file fetches out of the job store is requestor data wearing a server's
-clothes; check its type on the way out as carefully as on the way in.
+reading `data.string` off it is reading the client's eight bytes again, and
+the daemon answering the query faulted on them. What this file fetches out
+of the job store is requestor data wearing a server's clothes; check its
+type on the way out as carefully as on the way in.
+
+### Allocations are told to those who may operate on them
+
+Every node in the pool came either with the DVM's own allocation (or with
+nodes added to the general pool), which anyone may use, or with a
+reservation granted to a user, which no one else may. So a query tells its
+caller about a reservation, and about the nodes in it, only if
+`prte_pmix_server_session_usable()` lets the caller use it -
+whether or not the query names it. `session_visible()` is that rule, and
+`visible_alloc_nodes()` applies it for the arms that report nodes:
+
+- `PMIX_QUERY_ALLOCATION` lists the general pool's nodes and those of the
+  caller's reservations;
+- `PMIX_NUM_SLOTS` counts the same nodes, and `PMIX_QUERY_AVAILABLE_SLOTS`
+  the free slots on them;
+- `PMIX_QUERY_ALLOC_IDS` lists, besides the general pool, only the
+  caller's reservations.
+
+Naming another's reservation (`PMIX_ALLOC_ID`) or a node in it
+(`PMIX_HOSTNAME`, `PMIX_NODEID`) is `PMIX_ERR_NO_PERMISSIONS`, as is asking
+for its properties. Whether a caller may operate on a session can take a
+group lookup, so `visible_build()` decides it once per session for the
+query rather than once per node.
+
+`PMIX_QUERY_ALLOCATION` describes each node it lists beyond its name and
+slots:
+- **`PMIX_TOPOLOGY_INDEX`:** its topology's slot in `prte_node_topologies`.
+- **`PMIX_AVAIL_CPUSET`:** the PUs it offers, worked out afresh from that
+  topology (`prte_hwloc_base_filter_cpus()`). It is deliberately not
+  `node->available`, which the mappers shrink as they bind and so says what
+  is free at the moment.
+- **`PMIX_TOPOLOGY_DIFF`:** where the node has a `node->topodiff`, that diff
+  as hwloc diff XML. Nodes of the same structure share one topology, and the
+  diff is what tells them apart.
+
+Each topology a listed node has goes once, as a `PMIX_TOPOLOGY_INFO` array
+holding the topology (`PMIX_TOPOLOGY2`) and its `PMIX_TOPOLOGY_INDEX`. A
+reader therefore matches topologies to nodes by the index, not by their
+order, and a topology that no listed node has is not sent. They used to go
+as bare `PMIX_HWLOC_XML_V2` strings in slot order, where leaving one out
+would have shifted every later one onto the wrong nodes.
+
+`PMIx_Resource_block()` reaches us through the `resource_block` upcall
+(`pmix_server_resource_block_fn()` in `pmix_server_allocate.c`). A block is
+the scheduler's to keep, so:
+- a daemon relays the call to the master (`PRTE_PMIX_RESBLK`);
+- the master passes it to the scheduler with `PMIx_Resource_block_nb()`,
+  adding `PMIX_REQUESTOR` and, for a process in one of our sessions,
+  `PMIX_SESSION_ID` and `PMIX_ALLOC_ID`. Those two are ours to say: the
+  requester's own are dropped, since a block's name is scoped to its
+  definer's session;
+- without a scheduler the call is refused `PMIX_ERR_NOT_SUPPORTED`. It is
+  never handed back to PMIx, which would only bring it here again.
+
+A query naming `PMIX_QUERY_ALLOCATION` that reaches the master before the
+DVM has first started (`prte_dvm_started`) is held, not answered: until
+then the nodes are not all known. A system controller attaches to its
+scheduler inside `pmix_server_init()`, well before the allocation is
+read, and a scheduler asking at once would be told of nodes without their
+slots. The held queries are answered when the DVM is first ready
+(`prte_pmix_server_release_early_queries()`, from `state_dvm.c`), or
+refused with `PMIX_ERR_UNREACH` if the server finalizes first.
+
+That startup attach (`PMIX_CONNECT_TO_SCHEDULER` on `PMIx_server_init()`)
+is made by PMIx, which makes the scheduler its primary server and tells us
+nothing. So `pmix_server_init()` asks `PMIx_tool_get_servers()` for the
+primary server right after, and records it as the scheduler, as the
+tool-connected upcall does for a scheduler that attaches to us later.
+Without that, the first request bound for the scheduler tried to attach
+again and was refused `PMIX_ERR_EXISTS`.
+
+`PMIX_QUERY_ALLOC_PROPERTIES` answers about one of the caller's
+reservations only. Its properties are what lets a user
+tell its allocations apart and clean them up: besides
+`PMIX_ALLOC_RELEASABLE`, `PMIX_ALLOC_SEQUENCE` and `PMIX_ALLOC_STATUS` -
+`PMIX_OPERATION_IN_PROGRESS` for an allocation a scheduler has queued and
+not granted (`PRTE_SESSION_FLAG_PENDING`, which `PMIX_QUERY_ALLOC_IDS`
+lists too and which is not releasable), `PMIX_SUCCESS` once granted -
+`PMIX_ALLOC_GRANT_TIME` where known (`session->granted`, set by `ras/slurm`
+for an extend) and `PMIX_ALLOC_SUBMIT_TIME` beside it (`session->submitted`,
+when the master received the request), the
+`PMIX_ALLOC_REQ_ID` it was requested under, the process that requested it
+(`PMIX_REQUESTOR`, from `session->requested_by`) and that process's
+`PMIX_CMD_LINE` (`session->requested_cmd`, recorded at the request since
+the requester's job may since have ended), and its owner's `PMIX_USERID`
+and `PMIX_GRPID`. Each is returned only where it is known: a tool's command
+line is whatever it sent when it connected, and may be absent.
 
 ### An unknown namespace is not always a client error
 
@@ -841,7 +990,10 @@ knowing before someone makes them symmetrical. A group is appended to
 `prte_pmix_server_globals.groups` by `grp_release_complete()` on each daemon
 that took part in constructing it, so a daemon hosting no member never
 learns of it — **including the master**. There is no authority to defer to,
-and the local list is the whole of the answer available.
+and the local list is the whole of the answer available. (The master does
+keep a record of every group it forms, `prte_grpcomm_globals.live_groups`,
+but only to refuse a construct of a taken ID - see `src/grpcomm/AGENTS.md`;
+it is not the registry queries read.)
 
 ### A proc table is sized by a span, not by a count
 
@@ -966,8 +1118,9 @@ proc half, because `->state` alone cannot be told from a node's.
 Deferral is per **key**, not per query and not per request, because the
 things a daemon must answer for *itself* can arrive in the same
 `PMIx_Query_info` as a key only the master can answer: `PMIX_HWLOC_XML_V1`
-and `_V2` export this node's topology, an unqualified `PMIX_SERVER_URI` is
-this daemon's own URI, and `PMIX_QUERY_LOCAL_PROC_TABLE` means the procs
+and `_V2` export this node's topology, `PMIX_SERVER_URI` is this daemon's
+own URI (the only one it answers - another node's is refused with
+`PMIX_ERR_NOT_SUPPORTED`), and `PMIX_QUERY_LOCAL_PROC_TABLE` means the procs
 this daemon is hosting. Relaying a whole query would answer those about
 the master.
 
@@ -1047,9 +1200,9 @@ onto PRRTE job and app attributes. Notes for extending them:
   `PMIX_WDIR` (`pmix_path_is_absolute` dereferences its argument
   immediately), and both timeout keys — `PMIX_CONVERT_TIME` indexes
   `tmp[sz-1]` without checking that the split produced anything, so a NULL
-  string faults *inside PMIx*. Any of these let a client segfault the
-  daemon it was attached to with one `PMIx_Spawn`, which is why
-  `test_xfer_job_info` now pins each of them.
+  string faults *inside PMIx*. Each of these faulted the daemon the spawn
+  request arrived at, which is why `test_xfer_job_info` now pins each of
+  them.
 - **Read a number with `PMIx_Value_get_number()`, never off a fixed union
   member.** `u16 = info->value.data.uint32` reads four bytes of a union the
   caller may have filled with two, which the truncation back to `uint16_t`
@@ -1099,6 +1252,29 @@ type is wrong - and, for an array, its element type.
 
 ## Connected assemblages (`pmix_server_connect.c`)
 
+**The endpoint entries are checked both where they enter and where they
+are used.** A connect's fence carries every `PMIX_PROC_INFO_ARRAY` and
+`PMIX_JOB_INFO_ARRAY` entry of its info (`pmix_server_connect_fn()` in
+`pmix_server_dyn.c`), and when the connect asks for data to be collected
+(`PMIX_COLLECT_DATA`, which is the caller's own directive) every
+participating daemon hands each entry to `PMIx_server_register_nspace()` as
+an update to the namespace its first element names (`connect_release()`).
+The update is marked with `PMIX_NSPACE_UPDATE` when PMIx has
+`PMIX_CAP_NSPACE_UPDATE` (`PRTE_PMIX_NSPACE_UPDATE`), and with a negative
+`nlocalprocs` when it does not. Either way the count is negative: with the
+attribute a count of zero or more is this node's new number of the job's
+processes, and a connect moves none, so `0` would take the job's
+unregistered ranks out of the count.
+Those entries are not all PMIx's: a client's connect directives reach the
+host in the same array, under whatever key the client chose. Both ends
+therefore go through `connect_endpt_check()`: a data array of info, at
+least one element, the first a `PMIX_PROCID` naming a real process (or a
+`PMIX_NSPACE`) that is a participant of this connect. The contributing
+daemon refuses the connect on an entry that fails; the releasing daemon
+drops it, since by then the connect has completed. Without the check, the
+first element was dereferenced as whatever type was expected, and an entry
+naming a non-participant was registered against that namespace.
+
 `PMIx_Connect` is not a communication operation — the fence it runs is a
 means, not the point. What it asks for is that the host **treat the
 participants as one application for fault purposes**, and the concrete
@@ -1115,13 +1291,20 @@ design:
   every proc termination in the DVM — including the procs of a node whose
   daemon has died, which is exactly when an assemblage most wants telling,
   and exactly when a record kept on that daemon would have died with it.
-- **Each participating daemon reports it**, on `PRTE_RML_TAG_CONNECTED`,
-  from the *completion* of the connect collective (`connect_release`) rather
-  than from its start — so a connect that failed is never recorded. Every
-  such daemon reports, and the master takes the first and ignores the rest:
-  there is no cheap election here that does not depend on one particular
-  daemon still being alive, and the reports are a few dozen bytes on an
-  operation that has just paid for a DVM-wide collective.
+- **The master records it where the connect's fence converges**
+  (`tree_gather_answer()` in `grpcomm`, for a fence whose purpose is
+  `PRTE_GRPCOMM_FENCE_FOR_CONNECT`), and drops it where a disconnect's does.
+  That point sees each operation complete exactly once, whichever daemons
+  host its participants, and only on success - so a connect that failed is
+  never recorded, and the record exists before any participant is released.
+  Each participating daemon used to report the outcome instead, and the
+  master took the first report; that could not tell N daemons reporting one
+  connect from one set of procs connecting N times.
+- **A record counts the connects that made it** (`refs`). Two connects over
+  the same membership - two `MPI_Comm_connect`/`accept` pairs between the
+  same jobs - are two intercommunicators the application disconnects one at
+  a time, so the first disconnect must not end the second. A disconnect
+  covering a record ends one of its connects.
 - **Termination is noticed in one place**: the `PRTE_PROC_STATE_TERMINATED`
   arm of `prte_state_base_track_procs()`, behind the `PRTE_PROC_FLAG_RECORDED`
   guard that makes it exactly once per proc. Every death reaches it, whether
@@ -1138,11 +1321,32 @@ design:
   connect expressed one way with a connect expressed the other. A disconnect
   naming a set that was never recorded must fail to find it rather than drop
   somebody else's.
-- **A record outlives one member's job.** The survivors are still connected
-  to each other and still owed an event apiece, so a record is dropped only
-  by a disconnect or when nothing named in it exists any more
-  (`prte_pmix_server_connection_purge()`, from
-  `prte_pmix_server_job_departed()`).
+- **A departure or a failure reads a collapsed copy.** Each record also keeps
+  `collapsed`: its members with every wholly listed job rewritten to
+  `A/WILDCARD` (`collapse_whole_jobs()`). Each departure merges and
+  broadcasts the memberships covering it, and a client may name a job by
+  listing its ranks (Open MPI does, from any communicator but
+  `MPI_COMM_WORLD`), so reading the collapsed copy keeps that to a handful of
+  entries per record instead of every rank.
+  Matching a connect or a disconnect still reads the members as named.
+  PRRTE grows an allocation, never a job, so a job's table is complete
+  once it is mapped, and a terminated proc is never relaunched, so "wholly
+  listed" means every proc whose termination is not yet recorded
+  (`PRTE_PROC_FLAG_RECORDED`, not the state, which the errmgr writes first):
+  the survivors of a job some procs have left collapse too. The two kinds of namespace that do gain
+  ranks later -
+  a tool's, as further tool processes attach, and the daemons', on a grow -
+  are never collapsed: their wildcard would cover ranks the list never
+  named.
+- **A record outlives one member's job, but not the last but one.** While
+  two or more of its jobs remain they are still connected to each other and
+  still owed an event apiece. Once a record that named several jobs is down
+  to one, it is dropped (`prte_pmix_server_connection_purge()`, from
+  `prte_pmix_server_job_departed()`): kept, it would announce each of that
+  job's procs to the rest of its own job, which is how a spawning parent's
+  ranks went on broadcasting their exits after the children had gone. A
+  record that only ever named one job lasts until that job has gone.
+  Otherwise a record is dropped only by a disconnect.
 
 Two things follow from that record, and they are the rest of the definition:
 
@@ -1173,6 +1377,28 @@ Two things follow from that record, and they are the rest of the definition:
   the `connected-term` help topic. `pmix_terminate_connected=0` turns it off.
   The assemblage is marked `terminating` as it goes, so the failures its own
   teardown produces do not drive it again.
+
+  **A recoverable or continuous member is spared.** PMIx terminates an
+  assemblage as one application only "in the absence of any application
+  directives", and `PRTE_JOB_RECOVERABLE`/`PRTE_JOB_CONTINUOUS` are such
+  directives: the job said it survives the loss of a process. The sweep does
+  not kill it, does not condemn anything through it, and leaves its
+  assemblage unmarked so it still hears the departures. Each job the sweep
+  does condemn has its departures held (`connection_teardown()`), so a spared
+  member hears of it once, as `<nspace>:WILDCARD`, when it ends.
+
+  **A spawned job takes its parent's error handling** (`inherit_error_handling()`
+  in `pmix_server_dyn.c`): recoverable, continuous and notify-errors, ahead of
+  the site defaults - as one choice, so a spawn that sets any of the three
+  gets none of the parent's (mixing them made notify-errors without
+  recoverable, which `prte_state_base_set_runtime_options()` refuses). Without it, a parent
+  started with `--with-ft ulfm` spawned a child that was not recoverable; the
+  child's first failure terminated the child job, and through the sweep above,
+  the parent. "Has a parent" is `prte_pmix_server_spawn_parent()`, the same
+  screen `connection_spawned()` uses. The site defaults are therefore filled in
+  (`set_default_rto`) *after* the spawn's job info is read and its parent
+  settled, not before - an explicit spawn directive wins, then the parent, then
+  the default.
 
   **That termination is transitive, and has to be.** Killing a job because a
   job it was connected to failed is itself the loss of that job, so whatever
@@ -1213,17 +1439,69 @@ request only covers a member it names, and a wildcard member is covered only
 by a wildcard.
 
 A proc in more than one assemblage — a spawned child that also connects
-explicitly — produces **one** event, addressed to the union of the
-memberships, not one per assemblage. It does, though, produce that event
-**per proc**, and each one is a DVM-wide xcast: `notify_assemblage()`
-broadcasts to every daemon and lets PMIx's custom range decide who hears
-it. That is the PMIx definition — the promise is made to each member about
-each departure — but it means an `MPI_Comm_spawn`ed job of N ranks pays N
-broadcasts as it ends, since a child is connected to its parent by default
-and running to completion is *not* a disconnect. The registry check comes
-first, so a DVM with no assemblages pays nothing at all; see
-[`docs/todo.rst`](../../../docs/todo.rst) for what a cheaper shape would
-have to preserve.
+explicitly — produces **one** announcement, addressed to the union of the
+memberships, not one per assemblage. And departures are **not announced one
+proc at a time**: each event is a DVM-wide xcast (`notify_assemblage()`
+broadcasts to every daemon and lets PMIx's custom range decide who hears it),
+and an `MPI_Comm_spawn`ed job of N ranks ends without disconnecting — a child
+is connected to its parent by default, and running to completion is *not* a
+disconnect — so one event per departure was N broadcasts per job.
+`prte_pmix_server_connection_terminated()` therefore gathers departures into
+**sets** (`prte_pmix_server_departure_t`), one per job *and* audience, and
+announces each set as one event:
+
+- **The key is the audience as well as the job.** Two ranks of one job can
+  belong to different assemblages, and an event goes to everyone in its
+  range, so folding them together would tell a member about a proc it was
+  never connected to. A spurious `PROC_TERM_WO_SYNC` is not harmless: an Open
+  MPI process built without fault tolerance aborts on one.
+- **A set is sent when the current pass of the event loop ends**
+  (`schedule_flush()`), not on a timer. A daemon reports the normal ends of
+  its procs in one `UPDATE_PROC_STATE` per job, and the master activates a
+  termination for each proc in it back to back, so an event activated by the
+  first runs after the last: one report becomes one event per audience, with
+  no added delay. Abnormal ends are reported one message each and gain
+  nothing here, which is what the next point is for.
+- **A job the master has ordered down is held for its end.** Once
+  `_terminate_job()` (through `connection_job_failed()`) or a whole-job
+  `PMIx_Job_control` kill has sent the kill, every remaining departure from
+  that job is known to be coming. They are held
+  (`prte_pmix_server_connection_teardown()`) until the job's last proc is
+  gone (`prte_pmix_server_connection_job_ended()`, from `track_procs`), and go
+  as one event.
+- **A set holding every proc of its job names the job**, as
+  `PMIX_EVENT_AFFECTED_PROC = <nspace>/WILDCARD`. A partial set goes as a
+  `PMIX_EVENT_AFFECTED_PROCS` array; repeating `PMIX_EVENT_AFFECTED_PROC`
+  would not do, because PMIx keeps only the last of them. A lone departure
+  looks exactly as it always has. The exit code travels only when every proc
+  in the set shares it.
+- **The proc whose failure brings a job down is announced by the failure,
+  not by its own termination**, from `connection_job_failed()`
+  (`find_culprit()`, reading `PRTE_JOB_ABORTED_PROC`). Its termination
+  arrives after the teardown has begun, when it would be held or silenced
+  with the rest, and the sweep's `JOB_TERM_WO_SYNC` events name the jobs it
+  kills, never the one the failure began in. Who is owed it is found before
+  the sweep, since the sweep marks what it condemns `terminating`.
+- **Every kill is ordered before anybody hears why.** `_terminate_job()`
+  kills the failed job first and calls `connection_job_failed()` after;
+  the sweep orders each condemned job killed and only then sends the
+  culprit and its `JOB_TERM_WO_SYNC` events. Kill and news travel down the
+  same daemon tree, so news sent first can arrive first - and a process
+  told its peer failed can act on it and finish the run it was to be
+  stopped from finishing (the swarm's `test_connect` "a failure in one
+  member terminates the assemblage" is the case that caught it).
+- **A condemned assemblage is told nothing more about its procs.** Once the
+  sweep has marked it `terminating`, every live member is being killed and
+  has been told why; `departure_targets()` leaves it out, so the procs coming
+  down with it announce themselves to nobody.
+
+The consumer has to read the batched forms: Open MPI's fault-tolerance
+handler did not, and needs the matching change to expand a wildcard and walk
+the array. `test_connection_departures()` in
+[`test/unit/prted/`](../../../test/unit/prted/) reads each case off the wire
+through `prte_pmix_server_connection_xcast`. The registry check comes first,
+so a DVM with no assemblages pays nothing at all; see
+[`docs/todo.rst`](../../../docs/todo.rst) for what is left of the cost.
 
 Note what this depends on: PMIx used to execute a connect or disconnect whose
 participants were **all local** without calling the host at all, which left
@@ -1248,7 +1526,8 @@ The parts that matter when editing this file:
 - **Who decides.** A request from the scheduler is a directive *to* this DVM
   and is executed here. One from anybody else is forwarded to the scheduler —
   **unless there is no scheduler**, in which case the DVM master is the
-  authority and answers for itself, gated on `prte_session_is_owned_by`. That
+  authority and answers for itself, gated on
+  `prte_pmix_server_session_permitted`. That
   decision is made in **two** places, `pass_request()` here and
   `pmix_server_sched()` in `pmix_server.c` (the relay from a peer daemon), and
   they must agree: otherwise the same request is served or refused depending
@@ -1264,13 +1543,12 @@ The parts that matter when editing this file:
   cannot (`PROVISION_*`, anything asking it to *choose* machines).
 - **Every value in the request is the caller's own, and this upcall is
   reachable by any application process or tool attached to any daemon.** It is
-  the same untrusted-input rule as `_toolconn()` and `process_job_ctrl()` under
+  the same unchecked-input rule as `_toolconn()` and `process_job_ctrl()` under
   "The relay pattern", in another place, and the strings are the fault version
   of it: `PMIX_SESSION_CTRL_ID`, `PMIX_ALLOC_ID`, `PMIX_ALLOC_REQ_ID`,
   `PMIX_ALLOC_TIME`, `PMIX_PERSONALITY` and `PMIX_NSPACE` all go on to a
-  `strdup`, a `strlen` or a parser, so a mistyped one faulted the daemon on a
-  path that needs no authorization at all (the time is read during the parse,
-  before anyone has asked who is calling). `get_string_directive()` is the one
+  `strdup`, a `strlen` or a parser, so a mistyped one faulted the daemon
+  while the request was being parsed. `get_string_directive()` is the one
   place they are read; keep it that way. `PMIX_ALLOC_INHERITANCE` is the quiet
   half of the same rule — it decides whether the session's nodes are handed
   *away* to the scheduler, so it is read with `PMIx_Value_get_number()`,
@@ -1311,10 +1589,33 @@ The parts that matter when editing this file:
   branch takes. Without it the last release runs the destructor while the
   object lock is held and the master deadlocks against itself
   (`futex_wait_queue` in `pmix_obj_update`, from `ardes`).
-- **A session created here is DETACHED by default**, unlike a reservation. A
-  reservation dies with the tool that took it; a session is named and
-  addressable and must outlive the request that created it, or its own jobs
-  would be reclaimed the moment the requesting tool exited.
+- **Who a session belongs to** is set once, at instantiation, as a user and
+  group together. The scheduler names them with `PMIX_ALLOC_UID`/`_GID`, and
+  must: an instantiation from the scheduler without them is
+  `PMIX_ERR_BAD_PARAM`. Only the scheduler (`from_scheduler()`) may name
+  them - from anyone else they are `PMIX_ERR_NO_PERMISSIONS`, since they
+  would be a request to own a session as someone else. A session made with
+  no scheduler attached is the requester's, as PMIx identified it
+  (`prte_pmix_server_requester_uid()`/`_gid()`). `PMIX_USERID` cannot carry
+  the scheduler's choice: PMIx stamps it with the caller's own identity. Nor
+  can `PMIX_REQUESTOR`, which names whom to notify, not whom the session is
+  for. The session's apps are the owner's too: `build_session_job()` puts
+  the owner on the job as `PRTE_JOB_OWNER_UID`/`_GID`, which the launch
+  path takes from a job the master built (see `src/mca/plm/base/AGENTS.md`).
+- **An allocation request says whom it is for** with the same two
+  attributes, and there the requester may name them: its own uid (root:
+  any), and any group it is in. The RAS base settles that before a module
+  sees the request (`prte_ras_base_alloc_owner()`, `src/mca/ras/AGENTS.md`).
+  Group membership is `prte_pmix_server_in_group()`, which looks the
+  user's groups up afresh - including our own user's, for which no record
+  is kept.
+- **A session created here is DETACHED by default**, unlike a reservation
+  the DVM makes for itself without a scheduler, which dies with the tool
+  that took it. A session is named and addressable and must outlive the
+  request that created it, or its own jobs would be reclaimed the moment
+  the requesting tool exited. That holds when it was made for a request
+  PRRTE passed on, too (`prte_ras_base_adopt_session()`): it follows its
+  owner only if the request asked for that.
 - **Reclaiming a session is `reclaim_session()`, and it is not a terminate.**
   It runs when the last job of an auto-completing or terminating session
   retires (`prte_pmix_server_session_job_terminated()`, called from
@@ -1384,6 +1685,44 @@ here that can fail once and be skipped forever needs the same treatment.
 
 ## Who may act on a job, or a session
 
+**The rule in one place.** A request's identity is the `PMIX_USERID` and
+`PMIX_GRPID` - and `PMIX_REQUESTOR_PID`, where the kernel reported one -
+that the PMIx server's psec layer established for the requester's
+connection and stamped into the up-call's info, replacing anything the
+requester supplied. PRRTE takes that as given and judges with it; nothing
+the requester writes (`PMIX_REQUESTOR`, a uid of its own) is identity. A
+daemon that passes a request to the master packs the info array as PMIx
+gave it, so the master reads the same values, and the RML header already
+says which daemon sent it. A request naming no user is one the DVM made of
+itself. `PMIX_ORIGIN_*` exists only for the hops where PRRTE is itself a
+tool of another PMIx server (the scheduler, an external data server): there
+the far server stamps the DVM's identity, so the requester's travels as the
+origin, and it is believed only from a relay that is the same user, root,
+or the receiving DVM's own user (`prte_pmix_server_relay_permitted()`).
+
+Every up-call, and what it is judged by:
+
+| Up-call | What is judged | Where |
+|---|---|---|
+| `spawn` | a parent outside the requester's job; placing the job on a reservation, for its owner; directives naming hosts, and preloading; files it names are read and written as its owner, in a bounded child (`prte_pmix_server_work_as`) | `interim()` (`prte_pmix_server_parent_permitted`); `plm_base_receive.c` (`session_usable`, `grow_directive`, `foreign_directive`) |
+| `allocate` | naming hosts to grow onto or activate; a release, by allocation, node or count; extending a reservation; cancelling a pending request | `prte_ras_base_modify()`, `ras_base_prepare_grow()`, `prte_ras_slurm_pending_req_permitted()` |
+| `session_control` | instantiation and extension (`prte_pmix_server_dvm_permitted`); a `user@host` in a node list, refused from anyone; naming a session's owner, which only the scheduler may do; every other directive (`prte_pmix_server_session_permitted`) | `pmix_server_session.c` (`grant_permitted`) |
+| `job_control` | each target, by its job's rule; untargeted signal and kill reach only permitted jobs; a DVM halt is root's and our user's | `pmix_server_job_ctrl.c` |
+| `query` | a job it names; job listings, resolve and allocation ids leave out what the requester may not access | `pmix_server_queries.c` |
+| `iof_pull`, `push_stdin` | the job whose output or input it is | `pmix_server_gen.c` |
+| `abort` | processes outside the caller's own job, by the owner of the caller's job | `_client_abort()` |
+| `notify_event` | the jobs an event is carried on to; a debugger release must reach only jobs the raiser may access | `pmix_server_notify.c` (`narrow_event`, `release_permitted`) |
+| `publish`, `lookup`, `unpublish` | the item's recorded publisher, its access list, and any relay's claim; an unpublish of everything takes only the requester's own items | `src/runtime/data_server/` (`prte_data_server_owns`, `prte_ds_check_requestor`) |
+| `tool_connected2` | that a user is named at all; foreign tools; the scheduler role; joining a namespace held here | `_toolconn()`, `prte_pmix_server_tool_may_join()` |
+| `direct_modex`, `monitor` | judged by PMIx where the data or the process is, with the requester's info relayed | "Who may have a job's data", below |
+| `fence_nb`, `connect`, `disconnect`, `group` | collectives each participant joins itself | - |
+| `log`, `register_events`, `deregister_events`, `client_connected2`, `client_finalized` | concern only the caller | - |
+
+The judgements themselves are PMIx's access rule - root, the DVM's own
+user, the owner, or a member of the owner's group or access list - applied
+on our side by the functions below. An up-call added to the module needs a
+row here.
+
 A job belongs to its owner, who may allow further users and groups; root and
 the user this DVM runs as may act on any job. That rule is PMIx's
 (`docs/security-plan.rst` in PMIx), and PRRTE applies exactly it: PMIx's
@@ -1441,15 +1780,20 @@ no thread-shift, and no pointer from one side into the other.
   listings and resolve leave out jobs the requester may not access).
   Monitoring needs nothing here: the relayed directives carry the
   requester's `PMIX_USERID`, and each node's PMIx applies the rule to it.
-- **Session operations** - grow, shrink, release, terminate
+- **Session operations** - pause, signal, shrink, release, terminate
   (`pmix_server_session.c`, and extending a reservation in
   `ras_base_allocate.c`) - are decided by who is asking and nothing else
   (`prte_pmix_server_session_permitted`): the scheduler (which identified
   itself when it connected - matched against the requester PMIx names,
   `req->tproc`, never a `PMIX_REQUESTOR` in the request's info), root, our
-  own user, the session's owner, or a member of the owner's group (`session->owner_gid`, from the requester job's recorded
-  gid). Which jobs use a session's *resources* - spawning onto it - is a
-  separate question, still answered by `prte_session_is_owned_by`.
+  own user, or the session's owner (`session->owner_uid` - see "Session
+  control" below for where it comes from). The owner's group may not: its
+  members may *use* the session when the group was named for it
+  (`PRTE_SESSION_FLAG_GROUP_ACCESS`; a group filled in from the requester's
+  own grants nothing - see `src/runtime/AGENTS.md`), but what it holds is
+  the owner's to give back or change. Placing a job on a session's nodes,
+  and seeing it in a query, are using it: `prte_pmix_server_session_usable`
+  and, for the job's owner, `prte_pmix_server_session_usable_uid`.
 - **Creating a session** (`PMIX_SESSION_INSTANTIATE`) is a different kind of
   request: there is no session yet to be the owner of, and the new one takes
   nodes - out of the pool, or new ones the DVM grows onto - so it changes
@@ -1464,6 +1808,34 @@ no thread-shift, and no pointer from one side into the other.
   who may signal or kill its daemons. With a scheduler attached, anyone
   else's request goes up to the scheduler and never reaches this check; the
   scheduler's answer comes back down as its own request.
+- **Extending or reducing a session** (`PMIX_SESSION_EXTEND`,
+  `PMIX_SESSION_REDUCE`) is held to the same rule as creating one, and that
+  includes the session's owner. Extend adds nodes or time, or sets the
+  limit (`PMIX_ALLOC_TIME_LIMIT`); reduce releases the nodes its
+  `PMIX_SESSION_RESOURCES` names - shrunk out of the DVM and reported
+  `PMIX_SESSION_RETURNED`, through `prte_ras_base_release_session_nodes()` -
+  takes time off, or sets the limit. Time is changed by
+  `prte_pmix_server_session_change_limit()`: added to or taken from what the
+  limit has left, or set from now, and a limit taken or set to nothing ends
+  the session on a fresh event. The two APIs do
+  different jobs: `PMIx_Allocation_request` is how a user *asks* for
+  resources - including more nodes or time for its own session - and the
+  scheduler decides; `PMIx_Session_control` instantiate and extend are how
+  the scheduler *tells* the DVM what it decided. They exist separately
+  because the DVM may never see an allocation request's answer (it goes to
+  the requester, which may be a tool the DVM knows nothing of), and because
+  a scheduler may change a session for reasons no request asked for. So an
+  extend is the scheduler's directive, or - with no scheduler - that of
+  whoever may change the DVM. The owner's own directives (pause, resume,
+  signal, terminate) are judged by `prte_pmix_server_session_permitted`.
+  Both are judged in `grant_permitted()`, before the session is looked up.
+- **A `user@host`** in a session's node list (`PMIX_ALLOC_NODE_LIST`, on the
+  request or in `PMIX_SESSION_RESOURCES`) names an account to reach the host
+  as. The DVM reaches every node as its own user and runs no daemon as
+  another, so `parse_directives()` refuses it from anyone, root included
+  (`ras-base:user-host`, `PMIX_ERR_BAD_PARAM`), as every host parser does.
+  It is seen in the list as it will be read, after
+  `prte_ras_base_parse_node_list()`, so one inside a regex counts.
 - **A spawn's `PMIX_PARENT_ID`** makes the new job the parent's: it decides
   the session the job lands in, whose allocation it draws on, and the job it
   is connected to. Naming a parent is therefore acting for the parent's job,
@@ -1481,8 +1853,9 @@ no thread-shift, and no pointer from one side into the other.
   comma-separated list of names or numbers, looked up once when the master's
   server starts (a lookup can block, which accepting a connection on the
   progress thread must not), and a name nobody has stops the DVM starting
-  (`scheduler-uid-unknown`). The caddy's `uid` defaults to 0, so the check
-  also requires that PMIx supplied one. A scheduler that departs is forgotten
+  (`scheduler-uid-unknown`). A tool connection whose info names no user is
+  refused before this, and the caddy's `uid` starts as `PRTE_INVALID_UID`,
+  never root. A scheduler that departs is forgotten
   (`prte_pmix_server_tool_departed`), so the DVM stops deferring session
   requests to it and tools may spawn into the default session again.
 
@@ -1537,7 +1910,51 @@ entries. The same applies to everything else `_toolconn()` recorded off the
 wire — an empty `PMIX_NSPACE` is one `prte_set_job_data_object()` refuses,
 and a `PMIX_CMD_LINE` that never arrived leaves a NULL that
 `PMIx_Argv_split()` turns into a NULL `argv`. `test_tool_registration` pins
-the checks that can be reached without a live PMIx server.
+all of it.
+
+**A tool's namespace is not registered with PMIx.** PRRTE knows nothing of
+a tool's job beyond what the tool sends, and the tool library sets the
+well-known values (job size, local rank, hostname) for itself. PMIx treats
+a namespace the host registers while it decides on a tool that named
+itself as a job of the host's, and refuses the tool with
+`PMIX_ERR_EXISTS`: registering the tool's own namespace there would get
+the tool refused.
+
+**A tool may not add a rank to an application job.** A tool started by one
+of a job's processes inherits the job's identity, and PMIx lets it claim a
+rank of that job, existing or not. Taking an existing rank is how a `prun`
+in a job script works and must keep working. Adding one would leave a rank
+that never retires, since a tool's departure is acted on only in a tool's
+namespace, and the job could never complete. So such an attach is refused
+with `PMIX_ERR_EXISTS` (see `src/mca/plm/AGENTS.md`, `TOOL_ATTACHED_CMD`).
+`prte_pmix_server_tool_may_join()` is the one place that decides it, together
+with the sentinel-rank screen, and both the master's own registration
+(`prte_pmix_server_register_tool()`) and its relay for a tool attached
+elsewhere call it, so both refuse the same attaches.
+
+**A tool joins a namespace we hold only as a user permitted on its job.**
+Whatever later asks who a request came from by namespace - the owner a
+spawn inherits from its requester's job, the process a data-server request
+names - takes a tool that joined a job for that job. So
+`prte_pmix_server_tool_may_join()` also takes the uid the tool's PMIx
+server established for its connection, and refuses one that
+`prte_pmix_server_job_permitted()` does not admit to the job, with
+`PMIX_ERR_EXISTS` as for a rank it may not add: a tool that took the name
+from its environment is then connected again under a namespace of its own.
+The relay on the master reads the tool's uid from the reporting daemon's
+message before deciding. A tool connection the PMIx server named no user
+for is refused outright, and `prte_pmix_server_req_t` starts with no user
+(`PRTE_INVALID_UID`) rather than root.
+
+**A tool's rank is a subscript, so it is bounded.** The proc is filed in
+`jdata->procs` at the tool's rank. That array is indexed by `int`, so a rank
+above `INT_MAX` is refused outright: `pmix_pointer_array_set_item()` would
+not take it, and a proc that was never filed is one
+`prte_state_base_track_procs()` never finds, so the tool's job never
+retired. In a tool's own namespace the rank is also how large the array
+grows, so it must be below `prte_pmix_tool_rank_limit` (default 1048576).
+In an application job the rank must already exist, which bounds it anyway.
+Both registration paths check what `set_item` returns.
 
 `lost_connection_hdlr()` in `pmix_server.c` is the other half — the
 *abnormal* departure — and it is registered at the end of
@@ -1569,18 +1986,17 @@ it is enforced here:
 **An event's info array is the generating client's own, and it reaches every
 daemon in the DVM.** PMIx hands what a process passed to `PMIx_Notify_event`
 straight to the host without inspecting what any entry holds — the same
-untrusted-input rule as `_toolconn()` and `process_job_ctrl()` under "The
-relay pattern", in a third place, and the worst-placed of the three because
-the host's answer to the event is to broadcast it. So anything in here that
-*reads* an entry must check `value.type` first:
+unchecked-input rule as `_toolconn()` and `process_job_ctrl()` under "The
+relay pattern", in a third place, and here the host's answer to the event
+is to broadcast it, so the same entries are read on every daemon. So
+anything in here that *reads* an entry must check `value.type` first:
 `prte_pmix_server_group_member_left()` took the `PMIX_GROUP_ID` off
-`value.data.string` and the departing proc off `value.data.proc`, so one
-`PMIx_Notify_event(PMIX_GROUP_LEFT, ...)` carrying either key with, say, a
-`PMIX_SIZE` value faulted every daemon at once, on the `strcmp` or on the
-`PMIX_CHECK_PROCID`. Any process attached to any daemon could send it, and
-the registry is non-empty on every daemon from the first successful
-`PMIx_Group_construct` onwards, because `grpcomm_group.c` appends the group
-everywhere.
+`value.data.string` and the departing proc off `value.data.proc` without
+checking the type, so a `PMIX_GROUP_LEFT` event carrying either key with a
+non-pointer value had that value dereferenced on each daemon, on the
+`strcmp` or on the `PMIX_CHECK_PROCID`. The registry is non-empty on every
+daemon from the first successful `PMIx_Group_construct` onwards, because
+`grpcomm_group.c` appends the group everywhere, so the lookup always ran.
 
 The identity has to be concrete as well as well-typed. `PMIX_CHECK_PROCID`
 counts an empty nspace and a wildcard rank as matching anything, so a
@@ -1652,15 +2068,47 @@ codes that has to survive grow, shrink and daemon loss.
 - **Widths on the wire.** Pack what the receiver unpacks. Handing PMIx
   the address of a `size_t` with `PMIX_INT32` reads the wrong four bytes
   on a big-endian machine.
-- **The tool listener follows the OOB's interface selection - but only
-  when it is on the network.** `pmix_server_init()` passes
-  `prte_if_include`/`prte_if_exclude` to PMIx as `PMIX_TCP_IF_INCLUDE`/
-  `PMIX_TCP_IF_EXCLUDE` when `prte_pmix_server_globals.remote_connections`
-  is set, so a DVM confined to some interfaces does not expose its tool
-  port on another. Never pass them otherwise: without remote connections
-  PMIx binds loopback and insists the list leave it one, so an include
-  list naming only real interfaces (the ordinary way to pick the DVM's
-  network) would fail the server's init.
+- **The tool listener does not follow the OOB's interface selection.**
+  The PMIx server takes connections from its own node only, on loopback.
+  Never pass `prte_if_include`/`prte_if_exclude` to it as
+  `PMIX_TCP_IF_INCLUDE`/`PMIX_TCP_IF_EXCLUDE`: PMIx insists the list leave
+  it a loopback interface, so an include list naming only real interfaces
+  (the ordinary way to pick the DVM's network) would fail the server's
+  init.
+- **Accepting other users' tools has to open a path to the socket.** A
+  PMIx that takes local connections on a unix socket makes the socket,
+  and its directory beneath the session directory, for this user alone,
+  and `mkdtemp()` made the session directory the same way - so
+  `prte_pmix_no_foreign_tools 0` on its own lets nobody in.
+  `open_to_foreign_tools()` widens exactly that path when the parameter is
+  off: `PMIX_SOCKET_MODE` lets anyone connect (PMIx then opens the
+  socket's directory to match), and the session directory gains search
+  permission but not read, so it can be passed through but not listed.
+  Every directory PRRTE makes inside it stays `0700`. Every daemon of such
+  a DVM does this, not only the master, and every daemon also tells PMIx
+  `PMIX_SERVER_ALLOW_FOREIGN_TOOLS` - without that PMIx refuses another
+  user's tool before `_toolconn()` is asked, which made a multi-user DVM
+  take other users' tools at the master alone: a `prun` in a job script,
+  attached to its own node's daemon, was refused there. A daemon running
+  as root also needs the path for the processes it starts as other users
+  (`prte_pmix_server_job_run_as`). What an attached tool may do is still
+  the master's decision, from the user PMIx established for it here. The
+  swarm's `test_requesters` and `test_run_as` are the cases that reach
+  it.
+- **A client connects as the user its job runs as, not as ours.**
+  `_client_conn()` (`pmix_server_gen.c`) compares the uid and gid PMIx
+  authenticated for a connecting client against
+  `prte_pmix_server_job_run_as()` for its job - the same answer that named
+  the user in its registration (`prte_pmix_server_register_nspace`, and
+  the restart path in odls). It used to compare against our own euid, which
+  was the same thing only while every process ran as the daemon.
+- **PMIx is told how large our module is.** `pmix_server_init()` calls
+  `PMIx_server_init2()` with `sizeof(pmix_server)`, and `configure`
+  requires `PMIX_CAP_SERVER_MODULE_SIZE`. The library takes that many
+  bytes of the module and treats every member past them as NULL, so a
+  PMIx built from newer headers than ours never reads beyond the end of
+  the structure we compiled. Add an upcall by adding it to the
+  initializer at the top of `pmix_server.c`; the size follows.
 - **Verbose output is free.** Everything here is behind
   `pmix_output_verbose(N, prte_pmix_server_globals.output, ...)`; add
   traces liberally at level 2.

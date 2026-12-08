@@ -38,9 +38,8 @@ manipulates.
 `prte_plm_base_daemon_callback()`
 ([`plm_base_launch_support.c`](../mca/plm/base/plm_base_launch_support.c)) —
 change one and you must change the other, in field order. Today it carries:
-the daemon's name, its `PMIX_PROC_URI` (RML contact info), its
-`PMIX_SERVER_URI` (the PMIx server rendezvous, for tools — see
-[`../pmix/AGENTS.md`](../pmix/AGENTS.md)), the node name, node aliases, and
+the daemon's name, its `PMIX_PROC_URI` (RML contact info), the node name,
+node aliases, and
 optionally the topology. Note that a tree-spawning parent relays a child's
 buffer by copying the payload wholesale and only *peeking* at the first two
 fields for its own use, so appending a field is safe there — but inserting
@@ -165,8 +164,8 @@ The other half of that function is worth knowing before you write anything
 that names "our" job: **an empty namespace is not a safe way to say "no
 job".** Handed to the job-control path it is packed into the daemon command
 verbatim, and `prted_comm.c` reads an empty namespace as *every* job — so
-the signal is delivered to every process in the DVM, other users' jobs
-included. Check for it explicitly.
+the signal is delivered to every process in the DVM. Check for it
+explicitly.
 
 There are two ways to arrive there with one, and both are live. In `prte.c`
 a persistent DVM has no job of its own, so `spawnednspace` is only ever set
@@ -309,7 +308,7 @@ a string in `get_prted_comm_cmd_str()`.
 | Command | Effect |
 |---------|--------|
 | `KILL_LOCAL_PROCS` | Kill the named procs, or all of them if the list is empty. |
-| `SIGNAL_LOCAL_PROCS` | Deliver a signal to the named **job**'s local procs. |
+| `SIGNAL_LOCAL_PROCS` | Deliver a signal to the local procs a list of targets names - each a job and rank, `PMIX_RANK_WILDCARD` for the whole job; an empty list is every local proc. Built by `prte_plm_base_prted_signal_targets()`; a job is marked suspended or resumed only when the whole of it was signalled. |
 | `ADD_LOCAL_PROCS` / `DVM_ADD_PROCS` | Hand the launch message to `odls.launch_local_procs`. |
 | `DEFINE_PSET` | Register a process set with the local PMIx server. |
 | `EXIT_CMD` | Orderly shutdown once our children and routing children are gone. |

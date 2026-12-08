@@ -19,6 +19,7 @@
  *                         and Technology (RIST). All rights reserved.
  * Copyright (c) 2020      IBM Corporation.  All rights reserved.
  * Copyright (c) 2021-2026 Nanook Consulting  All rights reserved.
+ * Copyright (c) 2026      Barcelona Supercomputing Center (BSC-CNS).
  * $COPYRIGHT$
  *
  * Additional copyrights may follow
@@ -64,6 +65,10 @@ typedef struct {
     bool event_active;
     prte_event_t cycle;
     bool cycle_active;
+    /* a direct-modex request waiting, on the cycle timer, for a job this
+     * daemon has not heard of yet - and how many times it has waited */
+    bool awaiting_job;
+    int job_waits;
     bool inprogress;
     bool timed_out;
     char *operation;
@@ -83,11 +88,37 @@ typedef struct {
     bool dvm_held;
     bool moncopy;  // monitor was allocated and must be released
     bool dircopy;   // directives array has been copied and must be released
+    /* the request itself named the group its allocation is for
+     * (PMIX_ALLOC_GID), rather than having the requester's own filled in
+     * (prte_ras_base_alloc_owner) - which decides whether that group's
+     * members may use the reservation (PRTE_SESSION_FLAG_GROUP_ACCESS) */
+    bool alloc_gid_named;
+    /* the request came from a PMIx client's PMIx_Allocation_request, which
+     * may be told the allocation's id as soon as its scheduler has queued
+     * the request, with the outcome to follow as the phase-two event (see
+     * ras/slurm's extend). A request the DVM makes for itself - the
+     * allocation a spawn carries - is answered only once it is granted,
+     * since its caller reads phase one as the grant. */
+    bool answer_when_queued;
+    /* the request is the allocation a spawn carries (PMIX_SPAWN_ALLOC): it
+     * is made in the name of whoever asked for the spawn, but for the job
+     * being spawned (jdata), which owns a reservation made for it and so
+     * keeps it for as long as it runs - see prte_ras_base_spawn_alloc() */
+    bool spawn_alloc;
+    /* when the master received the allocation request, zero until then:
+     * served as PMIX_ALLOC_SUBMIT_TIME (see prte_ras_base_modify) */
+    struct timeval submitted;
     uid_t uid;
     gid_t gid;
     pid_t pid;
     pmix_alloc_directive_t allocdir;
     uint32_t sessionID;
+    /* a resource-block definition being passed on to the scheduler - the
+     * request's own copies, released with it */
+    pmix_resource_block_directive_t rbdir;
+    char *block;
+    pmix_resource_unit_t *units;
+    size_t nunits;
     pmix_info_t *info;
     size_t ninfo;
     pmix_info_t *monitor;
@@ -352,6 +383,19 @@ PRTE_EXPORT extern pmix_status_t pmix_server_alloc_fn(const pmix_proc_t *client,
                                                       pmix_info_cbfunc_t cbfunc, void *cbdata);
 
 PRTE_EXPORT extern pmix_status_t
+pmix_server_resource_block_fn(const pmix_proc_t *requestor,
+                              pmix_resource_block_directive_t directive,
+                              const char *block,
+                              const pmix_resource_unit_t *units, size_t nunits,
+                              const pmix_info_t *info, size_t ninfo,
+                              pmix_op_cbfunc_t cbfunc, void *cbdata);
+
+/* Pass a resource-block definition on to the scheduler, from the master -
+ * either one a process attached to the master made, or one a daemon relayed
+ * (PRTE_PMIX_RESBLK). Answers the request when the scheduler has. */
+PRTE_EXPORT extern void prte_pmix_server_resource_block_forward(prte_pmix_server_req_t *req);
+
+PRTE_EXPORT extern pmix_status_t
 pmix_server_job_ctrl_fn(const pmix_proc_t *requestor, const pmix_proc_t targets[], size_t ntargets,
                         const pmix_info_t directives[], size_t ndirs, pmix_info_cbfunc_t cbfunc,
                         void *cbdata);
@@ -401,6 +445,13 @@ PRTE_EXPORT extern void prte_pmix_server_launch_job(prte_job_t *jdata,
  * scheduler did not instantiate. */
 PRTE_EXPORT extern void prte_pmix_server_session_complete(prte_session_t *session);
 
+/* Report to the scheduler that some of a session it instantiated has come
+ * back - the named nodes, once shrunk out of the DVM - while the session
+ * goes on (PMIX_SESSION_RETURNED). A no-op for a session the scheduler did
+ * not instantiate, or where PMIx cannot say it. */
+PRTE_EXPORT extern void prte_pmix_server_session_returned(prte_session_t *session,
+                                                          char **nodes);
+
 /* Notice from the DVM state machine that a job in the given session has
  * terminated. Records the job's termination status for the completion report
  * and, when the session was defined to run that job (or is being torn down)
@@ -437,8 +488,9 @@ PRTE_EXPORT extern void pmix_server_query_resp(int status, pmix_proc_t *sender,
                                                pmix_data_buffer_t *buffer, prte_rml_tag_t tg,
                                                void *cbdata);
 
-PRTE_EXPORT extern int prte_pmix_server_register_tool(prte_pmix_server_req_t *cd,
-                                                      pmix_op_cbfunc_t cbfunc, void *cbdata);
+PRTE_EXPORT extern int prte_pmix_server_tool_may_join(prte_job_t *jdata, pmix_rank_t rank,
+                                                      uid_t uid);
+PRTE_EXPORT extern int prte_pmix_server_register_tool(prte_pmix_server_req_t *cd);
 
 PRTE_EXPORT extern int pmix_server_cache_job_info(prte_job_t *jdata, pmix_info_t *info);
 
@@ -466,6 +518,11 @@ PRTE_EXPORT extern pmix_status_t prte_pmix_set_scheduler(void);
  * whichever of allocation, session control or tool connection needs a
  * scheduler first.  The component pushes what it knows at selection time
  * instead. */
+/* answer the queries for the allocation held until the DVM first started */
+PRTE_EXPORT void prte_pmix_server_release_early_queries(void);
+/* answer them with an error, as the DVM goes without having started */
+PRTE_EXPORT void prte_pmix_server_drop_early_queries(void);
+
 PRTE_EXPORT void prte_pmix_set_scheduler_directives(pmix_info_t *directives,
                                                     size_t ndirs);
 
@@ -503,6 +560,9 @@ PRTE_EXPORT extern void pmix_server_monitor_resp(int status, pmix_proc_t *sender
  * command carries nothing of its own - the id does not depend on anything the
  * requestor knows - so the relay packs only the common header. */
 #define PRTE_PMIX_GROUP_CTXID    2
+/* Pass a resource-block definition on to the scheduler. Carries the
+ * directive, the block's name and its units after the common header. */
+#define PRTE_PMIX_RESBLK         3
 
 PRTE_EXPORT extern pmix_status_t
 pmix_server_session_ctrl_fn(const pmix_proc_t *requestor,
@@ -522,6 +582,42 @@ PRTE_EXPORT extern void prte_pmix_server_group_member_left(pmix_status_t code,
  * "[[[[months:]days:]hours:]minutes:]seconds", scanned from the right - and
  * return it in seconds, or -1 if the string is not a well-formed time. */
 PRTE_EXPORT extern long prte_pmix_server_parse_session_time(const char *str);
+
+/* Set a session's time limit to `seconds` from now - 0 removes it - and
+ * record whether whoever set it holds the authority to (`held`): the
+ * scheduler, by session control, or a user who may change the DVM. A limit so
+ * set may be changed only by them; one a session's owner set on its own
+ * allocation request may be changed by the owner too. When the limit expires
+ * the session is terminated as PMIX_SESSION_TERMINATE would. MUST be called on
+ * the PRRTE progress thread. */
+PRTE_EXPORT void prte_pmix_server_session_set_limit(prte_session_t *session, long seconds,
+                                                    bool held);
+
+/* Extend a session's time limit by `seconds`: the extension is added to
+ * whatever time the limit has left, as an extension of an allocation in
+ * time (PMIX_ALLOC_TIME on PMIX_ALLOC_EXTEND or PMIX_SESSION_EXTEND) asks.
+ * A session with no limit has nothing to extend, and keeps none. `held` is
+ * as for prte_pmix_server_session_set_limit. MUST be called on the PRRTE
+ * progress thread. */
+PRTE_EXPORT void prte_pmix_server_session_extend_limit(prte_session_t *session, long seconds,
+                                                       bool held);
+
+/* How a request or directive changes a session's time limit: add to what it
+ * has left, take some off, or set it to a given length from now */
+typedef enum {
+    PRTE_SESSION_LIMIT_ADD,
+    PRTE_SESSION_LIMIT_TAKE,
+    PRTE_SESSION_LIMIT_SET
+} prte_session_limit_op_t;
+
+/* Change a session's time limit by `seconds`, as `op` says. Adding to or
+ * taking from a session with no limit changes nothing; setting gives it one.
+ * A limit taken or set to nothing ends the session now - on a fresh event,
+ * as its expiry would. `held` is as for prte_pmix_server_session_set_limit.
+ * MUST be called on the PRRTE progress thread. */
+PRTE_EXPORT void prte_pmix_server_session_change_limit(prte_session_t *session,
+                                                       prte_session_limit_op_t op,
+                                                       long seconds, bool held);
 
 /* Execute a session control directive against this DVM's own sessions, and
  * answer the request. Used when the directive came from the scheduler (a
@@ -555,22 +651,60 @@ PRTE_EXPORT PMIX_CLASS_DECLARATION(prte_pmix_server_pset_t);
  * left to report.
  *
  * The members are the participant array exactly as the connect named it, so
- * an entry may be a wildcard rank standing for a whole namespace. */
+ * an entry may be a wildcard rank standing for a whole namespace.  Matching
+ * a connect or a disconnect reads them.  A departure reads collapsed: the
+ * same members with every wholly listed job named by its wildcard. */
 typedef struct {
     pmix_list_item_t super;
     pmix_proc_t *members;
     size_t nmembers;
+    pmix_proc_t *collapsed;
+    size_t ncollapsed;
+    /* how many connects over exactly this membership are live - each
+     * disconnect covering it ends one */
+    unsigned refs;
     /* this assemblage is already being torn down after a member's failure,
      * so a second failure inside it must not drive the teardown again */
     bool terminating;
 } prte_pmix_server_connection_t;
 PRTE_EXPORT PMIX_CLASS_DECLARATION(prte_pmix_server_connection_t);
 
+/* Departures from one job, owed to one audience, waiting to be announced as
+ * a single event - see prte_pmix_server_connection_terminated(). */
+typedef struct {
+    pmix_list_item_t super;
+    pmix_nspace_t nspace;
+    /* the union of the memberships owed the news */
+    pmix_proc_t *targets;
+    size_t ntargets;
+    /* the procs that departed */
+    pmix_proc_t *procs;
+    size_t nprocs;
+    size_t cap;
+    /* the exit code they share, if exit_uniform */
+    int exit_code;
+    bool exit_uniform;
+    /* held for the end of a job the master ordered down, rather than sent
+     * when the current pass of the event loop is done */
+    bool held;
+} prte_pmix_server_departure_t;
+PRTE_EXPORT PMIX_CLASS_DECLARATION(prte_pmix_server_departure_t);
+
+/* Construct and destruct the registry.  Called from the server's own
+ * init/finalize, and by the unit test. */
+PRTE_EXPORT void prte_pmix_server_connection_init(void);
+PRTE_EXPORT void prte_pmix_server_connection_finalize(void);
+
+/* The broadcast every assemblage event goes out on - prte_grpcomm_xcast,
+ * exported as a pointer so the unit test can read the events. */
+PRTE_EXPORT extern int (*prte_pmix_server_connection_xcast)(prte_rml_tag_t tag,
+                                                            pmix_data_buffer_t *msg);
+
 /* Record/forget an assemblage.  Both are driven by the connect and disconnect
- * collectives as they complete on the DVM master, and both are no-ops
- * anywhere else.  Recording an assemblage that is already recorded, or
- * dropping one that is not, is not an error: the two collectives are the only
- * things that call these, and a repeat of either is harmless. */
+ * collectives as they converge on the DVM master - once per operation - and
+ * both are no-ops anywhere else.  Recording an assemblage that is already
+ * recorded counts a second connection over it, which a disconnect then ends
+ * one at a time; dropping one that is not recorded is not an error. */
 PRTE_EXPORT void prte_pmix_server_connection_record(const pmix_proc_t *members, size_t nmembers);
 PRTE_EXPORT void prte_pmix_server_connection_drop(const pmix_proc_t *members, size_t nmembers);
 
@@ -581,36 +715,47 @@ PRTE_EXPORT bool prte_pmix_server_is_connected(const pmix_proc_t *proc);
 
 /* A proc has terminated.  Tell every assemblage it belonged to, since it
  * plainly did not disconnect first.  Called once per proc from the DVM
- * master's proc-termination path. */
+ * master's proc-termination path.
+ *
+ * The news is not sent from here.  Departures from one job owed to one
+ * audience gather into a set announced as one event: when the current pass of
+ * the event loop is done, or - for a job the master has ordered down - when
+ * the job has ended. */
 PRTE_EXPORT void prte_pmix_server_connection_terminated(prte_proc_t *proc);
+
+/* The master has ordered this whole job down, so the rest of its procs are
+ * known to be going: hold their departures for the job's end, when a single
+ * event naming <nspace>/WILDCARD tells the assemblage they have all gone. */
+PRTE_EXPORT void prte_pmix_server_connection_teardown(const pmix_nspace_t nspace);
+
+/* The last proc of this job has terminated: announce what is held for it. */
+PRTE_EXPORT void prte_pmix_server_connection_job_ended(prte_job_t *jdata);
 
 /* A job has launched successfully: connect it to the process that spawned
  * it, if it was spawned by a process at all.  The PMIx definition makes that
  * the default for PMIx_Spawn; PMIX_SPAWN_CHILD_SEP opts out. */
 PRTE_EXPORT void prte_pmix_server_connection_spawned(prte_job_t *jdata);
 
-/* A failure has cost this job its life.  "Connected" means the host treats
- * the assemblage as a single application, so every other job connected to it
- * goes too - each one announced with PMIX_ERR_JOB_TERM_WO_SYNC.  Called from
- * the DVM master's error manager as it terminates the job that failed. */
+/* The job of the process that spawned this one, or NULL when there is no
+ * parent process - a launch by a daemon or a tool, a tool that asked for the
+ * job for itself, or a spawn that asked for PMIX_SPAWN_CHILD_SEP.  proxy is
+ * the process that asked for the job (PRTE_JOB_LAUNCH_PROXY, or the spawn's
+ * originator before that is recorded). */
+PRTE_EXPORT prte_job_t *prte_pmix_server_spawn_parent(prte_job_t *jdata, const pmix_proc_t *proxy);
+
+/* A failure has cost this job its life.  The proc that failed is announced
+ * at once and the rest of the job is held as for a teardown.  "Connected"
+ * means the host treats the assemblage as a single application, so every
+ * other job connected to it goes too - each one announced with
+ * PMIX_ERR_JOB_TERM_WO_SYNC, and none of their procs announced as they go.
+ * Called from the DVM master's error manager as it terminates the job that
+ * failed. */
 PRTE_EXPORT void prte_pmix_server_connection_job_failed(const pmix_nspace_t nspace);
 
 /* A job's data object is going away: forget any assemblage that has nothing
  * left in it to notify. */
 PRTE_EXPORT void prte_pmix_server_connection_purge(const pmix_nspace_t nspace);
 
-/* Report a completed connect/disconnect to the DVM master, which is where the
- * membership is held.  Called on each daemon that had a participant, from the
- * completion of the collective that carried the operation. */
-PRTE_EXPORT void prte_pmix_server_connection_report(const pmix_proc_t *members, size_t nmembers);
-PRTE_EXPORT void prte_pmix_server_connection_report_drop(const pmix_proc_t *members,
-                                                         size_t nmembers);
-
-/* Receive such a report - registered on PRTE_RML_TAG_CONNECTED by the DVM
- * master. */
-PRTE_EXPORT void prte_pmix_server_connection_recv(int status, pmix_proc_t *sender,
-                                                  pmix_data_buffer_t *buffer,
-                                                  prte_rml_tag_t tag, void *cbdata);
 
 typedef struct {
     bool initialized;
@@ -624,8 +769,21 @@ typedef struct {
     pmix_list_t notifications;
     bool pubsub_init;
     bool session_server;
+    /* the ID naming the DVM's session-level rendezvous file - the
+     * controller's computation, handed to each daemon on its command line;
+     * UINT_MAX until then. Not the session's ID */
+    unsigned int session_rndz_id;
     bool system_server;
     bool no_foreign_tools;
+    /* a tool's rank is a subscript into its job's procs array, so a rank
+     * of its own choosing must be below this */
+    unsigned int tool_rank_limit;
+    /* how long, in seconds, a direct-modex request for a namespace this
+     * daemon does not know waits for the job to appear; how many may wait
+     * at once; and how many are waiting now */
+    unsigned int dmdx_job_wait;
+    unsigned int dmdx_job_wait_max;
+    unsigned int dmdx_awaiting_job;
     /* the users, besides root and our own, a tool may run as to be accepted
      * as the scheduler: the MCA list, and what it resolved to */
     char *scheduler_uids;
@@ -646,10 +804,8 @@ typedef struct {
      * prte_pmix_set_scheduler_directives(). */
     pmix_info_t *scheduler_directives;
     size_t nscheddirs;
-    bool remote_connections;
     bool tool_support;
     bool require_pid_match;
-    bool allow_client_clones;
     pmix_proc_t scheduler;
     /* PMIx directs a tool's client-side operations at whichever attached
      * server is currently PRIMARY, and only one server may be primary at a
@@ -672,6 +828,10 @@ typedef struct {
     /* assemblages formed by PMIx_Connect - see prte_pmix_server_connection_t.
      * Populated on the DVM master only. */
     pmix_list_t connections;
+    /* departures waiting to be announced - prte_pmix_server_departure_t */
+    pmix_list_t departures;
+    /* the jobs the master has ordered down whose departures are held */
+    char **teardowns;
     /* whether a failure that terminates one job of an assemblage terminates
      * the rest of it, which is what the PMIx definition of "connected" asks
      * of a host that terminates an application when one of its processes
@@ -693,16 +853,117 @@ PRTE_EXPORT extern prte_pmix_server_globals_t prte_pmix_server_globals;
  * pmix_server_access.c and PMIx's docs/security-plan.rst. All of these run
  * on the PRRTE progress thread.
  *
- * prte_pmix_server_requester_uid: the requester's uid, as PMIx names it in
- * an up-call's info (PMIX_USERID, from the identity it connected with).
- * false when the info names none. */
+ * prte_pmix_server_requester_uid: the uid to attribute an up-call to. PMIx
+ * names the process connected to it (PMIX_USERID, from the identity it
+ * connected with) - a relay, if the request was relayed. A relay's claim
+ * about who first asked (PMIX_ORIGIN_USERID) is taken in its place only
+ * when prte_pmix_server_relay_permitted says the relay may make it.
+ * false when the info names no requester at all. */
 PRTE_EXPORT bool prte_pmix_server_requester_uid(const pmix_info_t *info, size_t ninfo, uid_t *uid);
+
+/* prte_pmix_server_requester_gid: the group of the process
+ * prte_pmix_server_requester_uid attributes the up-call to - PMIX_GRPID,
+ * or PMIX_ORIGIN_GRPID where the relay's claim is taken. PRTE_INVALID_GID
+ * when that process's group is not given. */
+PRTE_EXPORT gid_t prte_pmix_server_requester_gid(const pmix_info_t *info, size_t ninfo);
+
+/* May a process running as relay speak for one running as origin? When
+ * they are the same user - that claims nothing more than the relay has -
+ * and when the relay is root or the user this DVM runs as. */
+PRTE_EXPORT bool prte_pmix_server_relay_permitted(uid_t relay, uid_t origin);
+
+/* The session a process belongs to, if it is one of ours other than the
+ * general pool - a process of the general pool, or a tool, has none. It is
+ * what we tell the scheduler a requester runs in (PMIX_SESSION_ID) */
+PRTE_EXPORT prte_session_t *prte_pmix_server_requestor_session(const pmix_proc_t *proc);
+
+/* The most entries prte_pmix_server_relay_copy adds */
+#define PRTE_PMIX_ORIGIN_MAX 5
+
+/* True for the keys that say who made a request - the ones PMIx stamps on
+ * an up-call, and a relay's PMIX_ORIGIN_* claims */
+PRTE_EXPORT bool prte_pmix_server_is_identity_key(const char *key);
 
 /* root, or the user this DVM runs as */
 PRTE_EXPORT bool prte_pmix_server_privileged(uid_t uid);
 
+/* Does uid belong to group gid - its primary group or one the system lists
+ * it in, looked up afresh? Always true for root, which may act as any
+ * group. */
+PRTE_EXPORT bool prte_pmix_server_in_group(uid_t uid, gid_t gid);
+
 /* the user jdata belongs to - our own user when none is known */
 PRTE_EXPORT uid_t prte_pmix_server_job_owner(prte_job_t *jdata);
+
+/* May uid change what the DVM consists of: root, our own user, or the users
+ * and groups the DVM was started with (--rtos users=/groups=). The rule
+ * prte_pmix_server_dvm_permitted applies once it knows who is asking. */
+PRTE_EXPORT bool prte_pmix_server_dvm_permitted_uid(uid_t uid);
+
+/* May a requester have the DVM bring hosts in, or start daemons on hosts
+ * it holds, naming them itself? Naming hosts - directly, or in a file of
+ * them, which is read as the requester (prte_pmix_server_open_as) - is for
+ * whoever may change the DVM (prte_pmix_server_dvm_permitted_uid), the
+ * scheduler, and a request we made of ourselves. A host may not name an
+ * account to reach it as ("user@host"): every parser refuses that, from
+ * anyone, since the DVM runs no daemon as another user. */
+PRTE_EXPORT bool prte_pmix_server_grow_permitted(const pmix_proc_t *requestor,
+                                                 const pmix_info_t *info, size_t ninfo);
+PRTE_EXPORT bool prte_pmix_server_grow_permitted_uid(uid_t uid);
+
+/* Who a job owned by `owner` may be started as by a process running as
+ * `me`. PRTE_SUCCESS with *change false: as `me`, because it is ours or
+ * root's. PRTE_SUCCESS with *change true: as the owner, because `me` is
+ * root and must not lend it root's privileges. PRTE_ERR_PERM: not at all -
+ * we cannot become the owner, and must not run the job as ourselves. */
+PRTE_EXPORT int prte_pmix_server_run_as(uid_t me, uid_t owner, bool *change);
+
+/* The user and group jdata's processes run as on this daemon, and whether
+ * that means changing credentials when they are started. Our own user and
+ * group when no change is needed. PRTE_ERR_PERM when the job may not be
+ * started here at all, PRTE_ERR_NOT_FOUND when its owner's group is not
+ * known. Every PMIx registration of the job's clients names the same user,
+ * since PMIx refuses a client that connects as anyone else. */
+PRTE_EXPORT int prte_pmix_server_job_run_as(prte_job_t *jdata, uid_t *uid, gid_t *gid,
+                                            bool *change);
+
+/* Open whatever fn(arg) opens as uid and group gid, so that the kernel -
+ * not a check of ours racing the filesystem - decides what that user may
+ * reach. For the files a job or a request names that the master reads or
+ * writes on its behalf: a hostfile, a rankfile, the proctable.
+ *
+ * Who may be acted as is prte_pmix_server_run_as's rule. fn always runs
+ * in a child (pmix_util_run_as_child): one that has become that user, with
+ * its groups, when we are root acting for another, and one that is simply
+ * us when that rule comes out as ourselves. Either way the master waits
+ * for it no longer than pmix_util_runas_timeout (PMIx's pmix_runas_timeout),
+ * since a path someone named may be on a filesystem that does not answer -
+ * and that is as true of a file opened as ourselves as of one opened as
+ * the user. The child passes back the descriptor fn opened.
+ *
+ * Returns that descriptor, or -1 with errno set: EPERM when we may not act
+ * as uid at all, or do not know its group, and ETIMEDOUT when the child did
+ * not answer in time. fn is held to pmix_util_run_as's rules - no lock, no
+ * stdio, no output. Progress thread only: the groups come from our records
+ * of each user. */
+PRTE_EXPORT int prte_pmix_server_open_as(uid_t uid, gid_t gid, int (*fn)(void *arg), void *arg);
+
+/* The same, for work that is not an open: fn(arg) returns 0 if it
+ * succeeded, -1 if not, and so does this. What the work produces has to
+ * reach us through something the child inherited - a descriptor it writes
+ * to, as prte_textfile_open() does - since the child's memory is its own.
+ * Nothing it does after the open is then left for the master to wait on:
+ * a descriptor handed back is read here, with no bound. */
+PRTE_EXPORT int prte_pmix_server_work_as(uid_t uid, gid_t gid, int (*fn)(void *arg), void *arg);
+
+/* Who a file jdata names is opened as: its owner and the owner's group
+ * (PRTE_INVALID_GID when that is not known). Ourselves for a NULL jdata. */
+PRTE_EXPORT void prte_pmix_server_job_user(prte_job_t *jdata, uid_t *uid, gid_t *gid);
+
+/* Who a file an up-call's info names is opened as: the requester it names
+ * (prte_pmix_server_requester_uid), or ourselves for a request we made. */
+PRTE_EXPORT void prte_pmix_server_request_user(const pmix_info_t *info, size_t ninfo, uid_t *uid,
+                                               gid_t *gid);
 
 /* May uid act on jdata? PMIx's rule (pmix_server_access_check) over our
  * copy of the job's owner and access list and our record of the user. A
@@ -753,13 +1014,32 @@ PRTE_EXPORT int prte_pmix_server_scheduler_uids_resolve(void);
  * users prte_pmix_scheduler_uids names. */
 PRTE_EXPORT bool prte_pmix_server_scheduler_permitted(uid_t uid);
 
-/* May the requester an up-call's info names operate on session - grow,
- * shrink, release, terminate it? The scheduler, root, our own user, the
- * session's owner, or a member of the owner's group. Who is asking is all
- * that matters: which jobs use the session's resources does not. */
+/* May the requester an up-call's info names manage session - grow, shrink,
+ * release, cancel, terminate, pause or signal it? The scheduler, root, our
+ * own user, or the session's owner. The owner's group does not: it may use
+ * the session (prte_pmix_server_session_usable), but what the session holds
+ * is the owner's to give back or change. Who is asking is all that
+ * matters: which jobs use the session's resources does not. */
 PRTE_EXPORT bool prte_pmix_server_session_permitted(prte_session_t *session,
                                                     const pmix_proc_t *requestor,
                                                     const pmix_info_t *info, size_t ninfo);
+/* The same once the requester's uid is known: root, our own user, or the
+ * session's owner */
+PRTE_EXPORT bool prte_pmix_server_session_permitted_uid(prte_session_t *session, uid_t uid);
+/* May the requester use session - run jobs on it, see it and its nodes in a
+ * query? Everyone who may manage it, and the members of the owner's group
+ * when the group was named for it (PRTE_SESSION_FLAG_GROUP_ACCESS) */
+PRTE_EXPORT bool prte_pmix_server_session_usable(prte_session_t *session,
+                                                 const pmix_proc_t *requestor,
+                                                 const pmix_info_t *info, size_t ninfo);
+/* The same once the requester's uid is known */
+PRTE_EXPORT bool prte_pmix_server_session_usable_uid(prte_session_t *session, uid_t uid);
+
+/* May uid act on something owned by owner (and, where one is known, owned
+ * by the group group)? Root, our own user, the owner, or a member of the
+ * owner's group - pmix_server_access_check's rule. An unknown uid may
+ * not. */
+PRTE_EXPORT bool prte_pmix_server_user_permitted(uid_t uid, uid_t owner, gid_t group);
 
 /* Add to a job's info the further users (or, with group, groups) the
  * --rtos users= / groups= directives name - a ':'-separated list of names
@@ -774,18 +1054,30 @@ PRTE_EXPORT pmix_status_t prte_pmix_server_access_record(prte_job_t *jdata,
                                                          const pmix_info_t *info, size_t ninfo);
 PRTE_EXPORT void prte_pmix_server_access_release_job(prte_job_t *jdata);
 
-/* Mark the PMIX_USERID and PMIX_GRPID in info - the identity PMIx gave us
- * for the process that made a request - as relayed, before we pass the
- * request on through a PMIx API (to the scheduler, to another DVM). The
- * server it goes to then keeps them rather than putting ours in their
- * place, and the operation is attributed to whoever asked for it. A no-op
- * against a PMIx without PMIX_INFO_RELAYED */
-PRTE_EXPORT void prte_pmix_server_mark_relayed(pmix_info_t *info, size_t ninfo);
+/* Copy an up-call's info into dst, to pass the request on through a PMIx
+ * API (to the scheduler, to another DVM), saying whom we pass it on for.
+ * The identity PMIx stamped on the up-call, and any PMIX_ORIGIN_* claim,
+ * are not copied: the server it goes to stamps ours, and is told whom we
+ * act for in PMIX_ORIGIN_* instead - the claim we were given, if the relay
+ * that gave it may make it (prte_pmix_server_relay_permitted), and
+ * otherwise the identity PMIx gave us for the process we heard from.
+ * Nor is a PMIX_REQUESTOR: the caller adds the requestor it acts for after
+ * the copy, and the up-call's own is only its sender's claim.
+ * Everything else, a PMIX_REQUESTED_GRPID among it, is copied as is. dst
+ * must have room for nsrc + PRTE_PMIX_ORIGIN_MAX entries; returns how
+ * many were written. */
+PRTE_EXPORT size_t prte_pmix_server_relay_copy(pmix_info_t *dst, const pmix_info_t *src,
+                                               size_t nsrc);
 
 /* A user we now know - a job's owner, a tool's user: make our record of it,
  * its groups looked up, and register it with PMIx. Root and our own user
  * are skipped */
 PRTE_EXPORT void prte_pmix_server_access_user(uid_t uid);
+
+/* The groups uid belongs to, looked up afresh into our record of it, as a
+ * PMIX_UINT32 data array for PMIX_USER_GRPIDS - *out is NULL for root, our
+ * own user, or a user found in none. The caller frees it */
+PRTE_EXPORT pmix_status_t prte_pmix_server_owner_groups(uid_t uid, pmix_data_array_t **out);
 
 /* The job named nspace is ending here. If nothing else of its owner's is
  * left, drop our record of the user and deregister it from PMIx */

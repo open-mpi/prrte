@@ -74,6 +74,8 @@ void prte_iof_hnp_recv(int status, pmix_proc_t *sender, pmix_data_buffer_t *buff
     int rc;
     unsigned char *stdindata = NULL;
     pmix_iof_channel_t pchan;
+    const pmix_info_t *dirs;
+    size_t ndirs;
     prte_iof_deliver_t *p;
     prte_job_t *jdata;
     pmix_status_t prc;
@@ -186,7 +188,7 @@ void prte_iof_hnp_recv(int status, pmix_proc_t *sender, pmix_data_buffer_t *buff
             PMIX_ERROR_LOG(rc);
             goto CLEAN_RETURN;
         }
-        if (0 > numbytes) {
+        if (0 > numbytes || !prte_pmix_count_fits(buffer, (size_t) numbytes)) {
             /* corrupted message */
             PRTE_ERROR_LOG(PRTE_ERR_COMM_FAILURE);
             goto CLEAN_RETURN;
@@ -238,6 +240,11 @@ void prte_iof_hnp_recv(int status, pmix_proc_t *sender, pmix_data_buffer_t *buff
          */
         goto CLEAN_RETURN;
     }
+    if (!prte_pmix_count_fits(buffer, (size_t) numbytes)) {
+        /* corrupted message */
+        PRTE_ERROR_LOG(PRTE_ERR_COMM_FAILURE);
+        goto CLEAN_RETURN;
+    }
     p = PMIX_NEW(prte_iof_deliver_t);
     PMIX_XFER_PROCID(&p->source, &origin);
     p->bo.bytes = (char*)malloc(numbytes);
@@ -287,7 +294,8 @@ void prte_iof_hnp_recv(int status, pmix_proc_t *sender, pmix_data_buffer_t *buff
                                numbytes, sender->rank);
 
     /* output this thru our PMIx server */
-    prc = PMIx_server_IOF_deliver(&p->source, pchan, &p->bo, NULL, 0, lkcbfunc, (void*)p);
+    dirs = prte_iof_hnp_deliver_directives(&p->source, &ndirs);
+    prc = PMIx_server_IOF_deliver(&p->source, pchan, &p->bo, dirs, ndirs, lkcbfunc, (void*)p);
     if (PMIX_SUCCESS != prc) {
         PMIX_ERROR_LOG(prc);
         PMIX_RELEASE(p);
@@ -348,7 +356,7 @@ void prte_iof_hnp_stdin_recv(int status, pmix_proc_t *sender, pmix_data_buffer_t
         PMIX_ERROR_LOG(rc);
         return;
     }
-    if (0 > numbytes) {
+    if (0 > numbytes || !prte_pmix_count_fits(buffer, (size_t) numbytes)) {
         /* corrupted message */
         PRTE_ERROR_LOG(PRTE_ERR_COMM_FAILURE);
         return;

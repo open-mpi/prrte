@@ -176,6 +176,9 @@ static pmix_list_t launch_list;
 static prte_event_t launch_event;
 static char *ssh_agent_path = NULL;
 static char **ssh_agent_argv = NULL;
+/* the agent carries what it forwards unencrypted (rsh and its relatives), so
+ * it cannot be given the DVM key - see setup_launch() */
+static bool agent_unencrypted = false;
 
 /**
  * Init the module
@@ -198,8 +201,12 @@ static int ssh_init(void)
         /* automatically add -inherit and grid engine PE related flags */
         PMIx_Argv_append_nosize(&ssh_agent_argv, "-inherit");
         /* Don't use the "-noshell" flag as qrsh would have a problem
-         * swallowing a long command */
-        PMIx_Argv_append_nosize(&ssh_agent_argv, "-nostdin");
+         * swallowing a long command.
+         *
+         * The daemon's key comes down the agent's stdin (process_launch_list),
+         * so qrsh must forward it: no "-nostdin". That flag only kept qrsh
+         * from reading our own stdin, which ssh_child replaces with the key
+         * pipe anyway. */
         PMIx_Argv_append_nosize(&ssh_agent_argv, "-V");
         if (0 < pmix_output_get_verbosity(prte_plm_base_framework.framework_output)) {
             PMIx_Argv_append_nosize(&ssh_agent_argv, "-verbose");
@@ -218,15 +225,6 @@ static int ssh_init(void)
         pmix_output_verbose(1, prte_plm_base_framework.framework_output,
                             "%s plm:ssh: using \"%s\" for launching\n",
                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), ssh_agent_path);
-
-    } else if (prte_mca_plm_ssh_component.using_tmrsh) {
-        // transfer the argv across
-        ssh_agent_argv = PMIx_Argv_copy(prte_mca_plm_ssh_component.agent_argv);
-        ssh_agent_path = strdup(prte_mca_plm_ssh_component.agent_argv[0]);
-        pmix_output_verbose(1, prte_plm_base_framework.framework_output,
-                            "%s plm:ssh: using \"%s\" for launching\n",
-                            PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), ssh_agent_path);
-
 
     } else {
         /* not using qrsh or llspawn - use MCA-specified agent */
@@ -398,6 +396,18 @@ static int setup_launch(int *argcptr, char ***argvptr, char *nodename, int *node
     char *full_orted_cmd = NULL;
     char **final_argv = NULL;
     char *tmp;
+
+    /* The daemon's key goes down the agent's stdin and the agent takes it
+     * to the remote node, so the agent's channel is the key's channel: rsh
+     * sends it as plain text, and anything that can read the traffic then
+     * holds the key every daemon proves itself with.  Refuse here, once
+     * there is a daemon to launch, rather than when the agent is chosen - a
+     * DVM confined to this node never hands the agent anything. */
+    if (agent_unencrypted) {
+        prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-plm-ssh.txt", "agent-unencrypted", true,
+                       prte_process_info.nodename, ssh_agent_path);
+        return PRTE_ERR_SILENT;
+    }
 
     /* Figure out the basenames for the libdir and bindir.  This
        requires some explanation:
@@ -767,11 +777,9 @@ static int setup_launch(int *argcptr, char ***argvptr, char *nodename, int *node
 
     /* the daemon's key comes down its stdin (see process_launch_list) - the
      * one channel to it that is private to the DVM's user */
-    if (prte_oob_authenticate) {
-        pmix_argv_append(&argc, &argv, "--prtemca");
-        pmix_argv_append(&argc, &argv, "prte_dvm_key_stdin");
-        pmix_argv_append(&argc, &argv, "1");
-    }
+    pmix_argv_append(&argc, &argv, "--prtemca");
+    pmix_argv_append(&argc, &argv, "prte_dvm_key_stdin");
+    pmix_argv_append(&argc, &argv, "1");
 
     /* if we are tree-spawning, tell our child daemons the
      * uri of their parent (me) */
@@ -787,8 +795,9 @@ static int setup_launch(int *argcptr, char ***argvptr, char *nodename, int *node
 
     value = PMIx_Argv_join(argv, ' ');
     if (sysconf(_SC_ARG_MAX) < (int) strlen(value)) {
-        prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-plm-ssh.txt", "cmd-line-too-long", true, strlen(value),
-                       sysconf(_SC_ARG_MAX));
+        /* the topic prints both with %d */
+        prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-plm-ssh.txt", "cmd-line-too-long", true,
+                       (int) strlen(value), (int) sysconf(_SC_ARG_MAX));
         free(value);
         PMIx_Argv_free(argv);
         return PRTE_ERR_SILENT;
@@ -1082,19 +1091,17 @@ static void process_launch_list(int fd, short args, void *cbdata)
         /* The daemon's key travels down the stdin of the ssh we start,
          * which ssh delivers to the daemon's stdin - so the pipe is made
          * before the fork, and the key written once the child has it. */
+        /* close-on-exec, so no other child this process starts meanwhile
+         * can hold either end - dup2() onto the ssh's stdin clears it */
         keypipe[0] = keypipe[1] = -1;
-        if (prte_oob_authenticate) {
-            /* close-on-exec, so no other child this process starts meanwhile
-             * can hold either end - dup2() onto the ssh's stdin clears it */
-            if (0 != pipe(keypipe)) {
-                PRTE_ERROR_LOG(PRTE_ERR_SYS_LIMITS_PIPES);
-                prte_wait_cb_cancel(caddy->daemon);
-                PMIX_RELEASE(caddy);
-                continue;
-            }
-            (void) pmix_fd_set_cloexec(keypipe[0]);
-            (void) pmix_fd_set_cloexec(keypipe[1]);
+        if (0 != pipe(keypipe)) {
+            PRTE_ERROR_LOG(PRTE_ERR_SYS_LIMITS_PIPES);
+            prte_wait_cb_cancel(caddy->daemon);
+            PMIX_RELEASE(caddy);
+            continue;
         }
+        (void) pmix_fd_set_cloexec(keypipe[0]);
+        (void) pmix_fd_set_cloexec(keypipe[1]);
 
         /* fork a child to exec the ssh/ssh session */
         pid = fork();
@@ -1210,7 +1217,7 @@ static void launch_daemons(int fd, short args, void *cbdata)
     prte_job_t *daemons;
     prte_state_caddy_t *state = (prte_state_caddy_t *) cbdata;
     prte_plm_ssh_caddy_t *caddy;
-    char *username, *nname;
+    char *nname;
     int port, *portptr;
     PRTE_HIDE_UNUSED_PARAMS(fd, args);
 
@@ -1264,9 +1271,17 @@ static void launch_daemons(int fd, short args, void *cbdata)
     PMIX_OUTPUT_VERBOSE((1, prte_plm_base_framework.framework_output, "%s plm:ssh: launching vm",
                          PRTE_NAME_PRINT(PRTE_PROC_MY_NAME)));
 
-    if ((0 < pmix_output_get_verbosity(prte_plm_base_framework.framework_output)
-         || prte_leave_session_attached)
-        && prte_mca_plm_ssh_component.num_concurrent < map->num_new_daemons) {
+    /* The sessions are held open by exactly the options that make
+     * setup_launch() withhold --daemonize from the daemon - --debug-daemons,
+     * --debug-daemons-file and --leave-session-attached - so those are what
+     * this tests.  Testing only the last let --debug-daemons walk into the
+     * deadlock described below; and plm verbosity, which this also used to
+     * test, holds nothing open: a daemonized prted puts its stdio on
+     * /dev/null and its ssh session closes, so a verbose launch was refused
+     * for no reason. */
+    if ((prte_debug_daemons_flag || prte_debug_daemons_file_flag ||
+         prte_leave_session_attached) &&
+        prte_mca_plm_ssh_component.num_concurrent < map->num_new_daemons) {
         /**
          * If we are in '--debug-daemons' we keep the ssh connection
          * alive for the span of the run. If we use this option
@@ -1280,9 +1295,9 @@ static void launch_daemons(int fd, short args, void *cbdata)
          * As we cannot run in this situation, pretty print the error
          * and return an error code.
          */
+        /* the help says everything: no error log after it */
         prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-plm-ssh.txt", "deadlock-params", true,
                        prte_mca_plm_ssh_component.num_concurrent, map->num_new_daemons);
-        PRTE_ERROR_LOG(PRTE_ERR_FATAL);
         rc = PRTE_ERR_SILENT;
         goto cleanup;
     }
@@ -1301,8 +1316,9 @@ static void launch_daemons(int fd, short args, void *cbdata)
         pmix_prefix = NULL;
     }
 
-    /* every host - and any user name given with it - goes on the launch
-     * agent's command line, so check them all before launching any */
+    /* every host goes on the launch agent's command line, so check them all
+     * before launching any. No account goes with it: the DVM reaches every
+     * node as its own user, and the parsers refuse a host that names one */
     for (nnode = 0; nnode < map->nodes->size; nnode++) {
         if (NULL == (nd = (prte_node_t *) pmix_pointer_array_get_item(map->nodes, nnode))) {
             continue;
@@ -1311,16 +1327,6 @@ static void launch_daemons(int fd, short args, void *cbdata)
             (NULL != nd->rawname && !host_arg_ok(nd->rawname))) {
             rc = PRTE_ERR_SILENT;
             goto cleanup;
-        }
-        username = NULL;
-        if (prte_get_attribute(&nd->attributes, PRTE_NODE_USERNAME, (void **) &username,
-                               PMIX_STRING)) {
-            if (!host_arg_ok(username)) {
-                free(username);
-                rc = PRTE_ERR_SILENT;
-                goto cleanup;
-            }
-            free(username);
         }
     }
 
@@ -1409,14 +1415,7 @@ static void launch_daemons(int fd, short args, void *cbdata)
         } else {
             nname = node->rawname;
         }
-        username = NULL;
-        if (prte_get_attribute(&node->attributes, PRTE_NODE_USERNAME, (void **) &username,
-                               PMIX_STRING)) {
-            pmix_asprintf(&argv[node_name_index1], "%s@%s", username, nname);
-            free(username);
-        } else {
-            argv[node_name_index1] = strdup(nname);
-        }
+        argv[node_name_index1] = strdup(nname);
 
         /* pass the vpid */
         rc = prte_util_convert_vpid_to_string(&var, node->daemon->name.rank);
@@ -1477,7 +1476,15 @@ cleanup:
     PMIx_Argv_free(argv);
     free(prefix_dir);
     free(pmix_prefix);
-    PRTE_ACTIVATE_JOB_STATE(state->jdata, PRTE_JOB_STATE_FAILED_TO_START);
+    /* Every path here is taken before a single daemon has been started -
+     * the forks happen later, in process_launch_list(), and a daemon that
+     * fails there is reported by ssh_wait_daemon().  So this is a job that
+     * never launched, not one whose daemons failed to start: errmgr/dvm
+     * answers FAILED_TO_START with the "failed-daemon-launch" checklist,
+     * which here would follow - and bury - the reason already given, such
+     * as a --host outside the allocation that setup_virtual_machine()
+     * refused. */
+    PRTE_ACTIVATE_JOB_STATE(state->jdata, PRTE_JOB_STATE_NEVER_LAUNCHED);
     PMIX_RELEASE(state);
 }
 
@@ -1617,6 +1624,7 @@ static int launch_agent_setup(const char *agent, char *path)
     }
 
     bname = pmix_basename(ssh_agent_argv[0]);
+    agent_unencrypted = (NULL != bname && (0 == strcmp(bname, "rsh") || 0 == strcmp(bname, "remsh")));
     if (NULL != bname && 0 == strcmp(bname, "ssh")) {
         /* "--xterm" is a directive of a job, not of the DVM, so it cannot
          * be what decides X11 forwarding for daemons that may be launched

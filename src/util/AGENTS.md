@@ -28,17 +28,18 @@ linked into `libprrte`. There are no MCA components here.
 | **Names** | `name_fns.[ch]` | Rendering and parsing of `pmix_proc_t`/`pmix_nspace_t`, and `prte_util_compare_name_fields()`. |
 | **Node specifications** | [`hostfile/`](hostfile/AGENTS.md), [`dash_host/`](dash_host/AGENTS.md) | The two ways a user names machines. Each has its own AGENTS.md. |
 | **Rankfile** | [`rankfile/`](rankfile/AGENTS.md) | Reading the per-rank placement file. Here rather than in `rmaps/rank_file` because parsing a file the user wrote is not a mapping policy. |
-| **Line-oriented files** | `textfile.[ch]` | One logical line at a time, comments stripped and fields split, for the two parsers above. What replaced PRRTE's flex scanners. Lines are read with `pmix_getline()`, as is every other line-oriented file in PRRTE: it returns a line of any length, and its `failed` flag tells a read error or a NUL byte from the end of the file. Do not use a fixed `fgets()` buffer, which hands a long line back in pieces, the next piece read as a line of its own. |
+| **Line-oriented files** | `textfile.[ch]` | One logical line at a time, comments stripped and fields split, for the hostfile and rankfile parsers above and the `rmaps/seq` sequence file. `prte_textfile_open()` takes only a regular file, and decides that on the descriptor it opened, non-blocking, rather than by a `stat()` of the path ahead of the open, so the answer is about the file actually read; these files are read on the DVM master's progress thread, which must not block. It takes the user and group to open the file as - the owner of the job that named it (`prte_pmix_server_job_user()`), the requester of an allocation that did (`prte_pmix_server_request_user()`), or our own user for the DVM's own configuration - and the `open()` and the **whole read** are made as that user, in a child (`prte_pmix_server_work_as()`): one that has become the user when the master is root acting for another, and one that is simply us otherwise - but always a child, because the master waits for it no longer than PMIx's `pmix_runas_timeout`, and a path on a filesystem that has stopped answering stalls an open or a read made as ourselves exactly as surely. The child copies the file into a `tmpfile()` of the master's, after a status byte saying what it found (regular, not regular, too large, a read error), and the master reads only that copy. A child that did not finish is `limit` `PRTE_TEXTFILE_LIMIT_TIME`, reported by `prte_textfile_report_limit()` like the size limits. So a file the user could not read is not read for it, and no file costs the master more than the timeout. Read any new file a spawn can name through it, as the job's owner; never pass our own user for a file someone else named. `prte_output_file_write_as()` is the same for a file the master writes for a job (the proctable): the master writes the content into a `tmpfile()`, and a child acting as the owner opens the target with `prte_output_file_open()`'s checks and copies it there. Neither hands a descriptor on the user's file back to the master: anything read or written on one here would be waited on with no bound. What replaced PRRTE's flex scanners. Lines are read whole - never with a fixed `fgets()` buffer, which hands a long line back in pieces, the next piece read as a line of its own - and `failed` tells a read error or a NUL byte from the end of the file. **What a file may hold is bounded**: `PRTE_TEXTFILE_MAX_BYTES` (64 MiB) for the file, checked on the descriptor at the open and again as it is read, and `PRTE_TEXTFILE_MAX_LINE` (1 MiB) for a line, stopped where it is met so no line is ever held whole. These files are named by whoever starts a job and read on the master's progress thread, so one file must not cost the DVM an unbounded time or amount of memory. A file past either sets `failed` and `limit`, and a caller reports it with `prte_textfile_report_limit()` before falling back to its own read-error message. A reader with a syntax of its own (`ras/hosts`) takes raw lines with `prte_textfile_getline()`, under the same limits - not `pmix_getline()` on `tf.fp`, which has none. |
 | **Nidmap** | `nidmap.[ch]` | The compressed node-name/daemon-vpid map the HNP ships to every daemon. |
 | **Errors and states** | `error.[ch]`, `error_strings.[ch]` | `prte_strerror()`, `PRTE_ERROR_LOG()`, and the four state→name renderers. |
 | **Process info** | `proc_info.[ch]` | The `prte_process_info` global: hostname and its aliases, uid/gid, session-dir paths, proc type. |
 | **Output files** | `prte_output_file.[ch]` | A file a tool writes at a path the user gave (`--report-pid`, the proctable): written afresh only if it is a regular file of the user's own with one link, never through a symlink at the name, and removed only if it is still the file written. The stack-trace file applies the same rule inline, because it is opened in a signal handler. |
 | **Session directories** | `session_dir.[ch]` | Construction and teardown of the `$TMPDIR/<prefix>.<pid>/<jobid>/<rank>` tree. |
 | **Tool option values** | `prte_cmd_line.[ch]` | Value interpreters more than one tool needs (`--pid`, `--app`, the daemon umask), and the vocabularies of the directive-valued options - see "Directive vocabularies" below. See [`src/tools/AGENTS.md`](../tools/AGENTS.md). |
-| **Bootstrap** | `prte_bootstrap.[ch]` | Reading `prte.conf` for a launcher-less DVM. |
-| **DVM key** | `prte_dvm_key.[ch]`, `prte_hmac.[ch]` | The per-DVM key daemons prove they hold before the OOB treats them as daemons, how each launcher delivers it, and the SHA-256/HMAC that proof is made with. See "The DVM key" below. |
-| **Process plumbing** | `daemon_init.c`, `sys_limits.[ch]`, `stacktrace.[ch]`, `ethtool.[ch]` | Daemonizing, `setrlimit`, the crash handler, and the Linux interface-speed ioctl. |
-| **Help delivery** | `prte_show_help.[ch]` | `prte_show_help()` — a drop-in for `pmix_show_help()` that works on a **daemon**. See below. |
+| **Configuration files** | `prte_config_file.[ch]` | `prte_open_config_file()`: open a file whose contents decide how this process behaves - bootstrap's `prte.conf` and its `DVMNodes` file, the file naming a data server - only if nobody could have put it there but root, the user we run as, our groups, and those who could already have changed the code we run. Not a symlink, a regular file with one name, owned by root, us or a *code owner* - the owner of the file holding the libprrte we have mapped (the executable, in a static build) or of a directory above it, found from `/proc/self/maps` on Linux and an absolute `dladdr()` name and its `realpath()` elsewhere, never from `prte_install_dirs`, whose values follow the environment, and nobody at all when it cannot be found - writable by nobody else but a group we are in, in a directory owned by one of those held to the same rule unless it is sticky; run as root, no group write at all. That is PMIx's rule for a parameter file (`pmix_util_keyval_parse()`), plus the refusal of links. The file's tests are made on the descriptor opened, non-blocking. `*why` names the test that failed, for the caller's message. |
+| **Bootstrap** | `prte_bootstrap.[ch]` | Reading `prte.conf` for a launcher-less DVM. It and a `DVMNodes=file:` list are opened with `prte_open_config_file()`; a refusal stops the daemon (`bootstrap-file-refused`). |
+| **DVM key** | `prte_dvm_key.[ch]`, `prte_hmac.[ch]`, `prte_poly1305.[ch]` | The per-DVM key daemons prove they hold before the OOB treats them as daemons, how each launcher delivers it, and the SHA-256/HMAC that proof is made with. See "The DVM key" below. |
+| **Process plumbing** | `daemon_init.c`, `sys_limits.[ch]`, `stacktrace.[ch]` | Daemonizing, `setrlimit`, and the crash handler. |
+| **Help delivery** | `prte_show_help.[ch]` | `prte_show_help()` — a drop-in for `pmix_show_help()` that works on a **daemon**, and delivers a message about a request only to the tool that made it. See below. |
 | **Generated** | `prte_show_help_content.c`, `prte-convert-help.py` | Every `help-*.txt` in the tree, compiled in. **Never edit the generated file.** |
 
 ---
@@ -164,9 +165,9 @@ control-flow signal, not a failure.
 
 ## Session directories
 
-One tree per process, named for the **tool's own** session prefix and pid:
-`$TMPDIR/<sessdir_prefix>.<pid>/` for the top level, then `<local-jobid>/`,
-then `<rank>/`. Each tool has its own prefix (`prte`, `prterun`, `prted`), and
+One tree per process, named for the **tool's own** session prefix:
+`$TMPDIR/<sessdir_prefix>.XXXXXX/` for the top level (made by `mkdtemp()`, with
+an empty `node.<nodename>` file in it), then `<local-jobid>/`, then `<rank>/`. Each tool has its own prefix (`prte`, `prterun`, `prted`), and
 each holds a PMIx server rendezvous file — which is why a stale directory from
 a dead DVM makes the *next* `prun` report "multiple possible servers ...
 connection handles have been read from files named `pmix.*`" instead of
@@ -174,28 +175,43 @@ finding the live DVM. Anything that leaves a session directory behind is a
 bug, and `contrib/dockerswarm/run-tests.sh` clears all three prefixes between
 cases for exactly this reason.
 
-**The ownership check lives here, not in PMIx.** The top-level name is
-predictable by anyone on the node and sits under a world-writable root, so
-another user can create it first. `pmix_os_dirpath_create()` answers
-`PMIX_ERR_EXISTS` for such a directory and deliberately does not ask who owns
-it — its generic callers hand it `/tmp` itself and shared user-named output
-directories. `_check_owner()` therefore refuses any directory PRRTE composes
-(top, job, rank) that is not owned by our euid or is group/other-writable,
-inspecting it through an `O_NOFOLLOW` descriptor. It never examines
-`tmpdir_base`: that was handed to us, and on macOS it is reached through the
-root-owned `/tmp` symlink.
+**The top-level directory is always made, never found.**
+`prte_session_dir_create()` (`_claim_dir()`) takes the stem
+`<tmpdir>/<prefix>` and makes `<stem>.XXXXXX` with `mkdtemp()`: atomically,
+mode 0700, under a name no other process has - on this node or, over a file
+system shared between nodes, any other. So any number of instances of each
+tool run at once whatever their pids or pid namespaces, and a directory
+already in the tmpdir, whoever owns it, is never taken over. Nothing looks a
+session directory up by name - it is passed to PMIx (`PMIX_SERVER_TMPDIR`,
+`PMIX_TMPDIR`) and everywhere else by value, and PMIx finds rendezvous files
+by searching subdirectories. The prefix is kept, so cleanup by prefix
+(`/tmp/prte.*`, as `contrib/dockerswarm` does) still catches it. `prun`'s own
+session directory is made the same way.
 
-**A top-level name that is taken is not a reason to stop.** For the top
-directory, and for `prun`'s own session directory, `prte_session_dir_create()`
-(`_claim_dir()`) uses the name only if it is free or holds a directory of ours
-that passes that check; otherwise it creates `<name>.XXXXXX` with `mkdtemp()`
-and hands that name back in its place. Nothing looks a session directory up
-by name - it is passed to PMIx (`PMIX_SERVER_TMPDIR`, `PMIX_TMPDIR`) and
-everywhere else by value, and PMIx finds rendezvous files by searching
-subdirectories - so the only effect is that startup succeeds. The prefix is
-kept, so cleanup by prefix (`/tmp/prte.*`, as `contrib/dockerswarm` does)
-still catches it. The job and rank directories need none of this: they are
-made inside a directory that is ours and closed to everyone else. A job whose directory is refused must also forget
+**The node marker.** Inside the top-level directory `_claim_dir()` puts an
+empty file, `node.<nodename>` (`_node_marker()`, with any `/` made `_`), so a
+directory found later on a shared file system can be traced to its node. At
+finalize `_check_file()` keeps it, and `_drop_marker()` removes it only when
+nothing else is left - so a directory kept for its `output-*` files still
+says where it came from.
+
+**The ownership check is for the job and rank directories.** They are made
+inside the top-level directory, which no one else can write to, and
+`_check_owner()` still refuses one not owned by our euid or group/other
+writable, inspecting it through an `O_NOFOLLOW` descriptor - cheap, and it
+keeps the rule should a directory ever be composed elsewhere.
+
+**A job whose processes run as its owner has directories that are the
+owner's.** A root daemon starts a job owned by a different user as that user
+(`prte_pmix_server_job_run_as`, see `src/mca/odls/AGENTS.md`), and those
+processes are handed their job and rank directories as `PMIX_NSDIR` and
+`PMIX_PROCDIR` - where an MPI library keeps its shared-memory files. So
+`_check_owner()` is told the user and group the job runs as: a directory
+we just made is given to them through the descriptor it checked
+(`fchown`), still `0700`, and one already theirs is accepted. The
+top-level directory stays ours; `open_to_foreign_tools()` gives it search
+permission only.
+A job whose directory is refused must also forget
 the path (`jdata->session_dir = NULL`), because finalize recursively destroys
 whatever that names. Verifying the foreign-owner refusal needs a second uid,
 so it was checked in the dockerswarm image as root planting the name for the
@@ -219,7 +235,7 @@ equal to the master's:
 
 - **The pool slot travels on the wire because it is the node's identity.**
   It is the `PMIX_NODEID` a daemon hands its local clients, and the subscript
-  the `PMIX_SERVER_URI` query resolves a nodeid through. It is *not* the
+  a `PMIX_NODEID` qualifier on a query resolves through. It is *not* the
   position in the packed list: the sender skips nodes that have no daemon, so
   after a shrink the packed sequence is compacted while the pool is not, and
   a receiver that used the packed position renamed one node's entry into
@@ -292,16 +308,26 @@ Each launcher has its own channel: `plm/ssh` the ssh's stdin (read by
 `prte_dvm_key_from_fd` before the prted daemonizes, since daemonizing replaces
 stdin), `plm/slurm`/`lsf`/`pals` the launcher's environment
 (`prte_dvm_key_setenv`, scrubbed from an `env` array with
-`prte_dvm_key_scrub_array` before it is freed), and a bootstrapped DVM the
+`prte_dvm_key_scrub_array` before it is freed), `plm/tm` a pipe to its TM
+helper, which adds it to the environment `tm_spawn()` hands each prted and
+puts it nowhere else, and a bootstrapped DVM the
 `DVMKeyFile` named in `prte.conf`. A new launcher must pick a channel of the
 same kind, or its daemons are no longer the only processes that can join.
 
-`prte_hmac.[ch]` - SHA-256 and HMAC-SHA256, checked against the FIPS 180-4
-and RFC 4231 vectors in `test/unit/util` - is generic code, and the rule below
-says generic code belongs in PMIx. It is here for now because PRRTE must not
-wait on a PMIx release to authenticate its own daemons; if PMIx grows the same
-primitives, use them and delete these. Compare a received proof with
-`prte_secure_equal`, never `memcmp`.
+`prte_poly1305.[ch]` - Poly1305 (RFC 8439), checked against that RFC's
+vectors in `test/unit/util` - is the authenticator for the OOB's per-message
+tags; a Poly1305 key must never tag two
+messages, so its caller derives one per message - `prte_oob_tcp_msg_tag()` in
+`src/rml/oob/oob_tcp_connection.c`, from the connection's direction key and
+the message's sequence number.
+
+`prte_hmac.[ch]` - SHA-256 and HMAC-SHA256, checked against the FIPS 180-4 and
+RFC 4231 vectors in `test/unit/util` - is generic code (so is
+`prte_poly1305.[ch]`), and the rule below says generic code belongs in PMIx.
+It is here for now because PRRTE must not wait on a PMIx release to
+authenticate its own daemons; if PMIx grows the same primitives, use them and
+delete these. Compare a received proof with `prte_secure_equal`, never
+`memcmp`.
 
 ## `prte_process_info`
 
@@ -316,6 +342,41 @@ to the same `prte_node_t` the daemon reports itself as.
 `prte_keep_fqdn_hostnames` and `prte_strip_prefix` are MCA parameters read
 here, and the stripping has to happen *here* so the names exchanged through
 the modex match the names found locally.
+
+### A host name takes its final form where it enters
+
+Unless `prte_keep_fqdn_hostnames` is set, PRRTE knows a host by its name
+without its domain. **That is decided once, at the point a name enters the
+system, by `prte_hostname_strip_domain()`** - and nothing after that point
+deals with domains at all: every comparison is between names already in the
+same form, so `prte_check_host_is_local()`, `prte_node_match()` and the node
+index stay plain string comparisons. The entry points are:
+
+| Where a name enters | Who strips it |
+|---------------------|---------------|
+| our own hostname | `prte_setup_hostname()` (the qualified name is kept as an alias) |
+| an allocation, from any `ras` component | `prte_ras_base_node_insert()`, over the whole list **before** it compares any name |
+| a hostfile, including a rankfile read as one | `hostfile_parse_host()` |
+| `--host` (adding, filtering, and `compute_slots`) | `dash_host.c` |
+| a rankfile | `prte_util_parse_rankfile()` |
+| `--add-hostfile` | `ras/hosts`' own reader, for its lookup |
+| a request's or command line's node list that is only looked up (`--display topo/cpus`, a release, `--activate`) | `ras_base_match_given()` in `ras_base_allocate.c` |
+| a query's `PMIX_HOSTNAME` qualifier | `pmix_server_queries.c`, on its own copy |
+| an LSF affinity file | `rmaps/lsf` |
+
+Where a name is kept, the form it was written in stays on the node as an
+alias and as `rawname`, which is what `plm/ssh` launches to - the short name
+is not necessarily resolvable. A name that goes back to a resource manager
+(the node lists `ras/slurm` hands to `salloc`/`scontrol`) is passed as the
+RM wrote it, not stripped.
+
+Moving the stripping to one place downstream instead - `node_insert`, which
+the hostfile and `--host` *filters* never reach, and which stripped only
+after its comparisons - is how a node file naming the HNP's node
+`n01.cluster.org` on a host calling itself `n01` came to start a second
+daemon beside the HNP, and a hostfile naming `n02.cluster.org` came to
+select nothing from an allocation that held `n02`. A new way for host names
+to come in needs its own entry in that table.
 
 ---
 
@@ -339,9 +400,10 @@ Not unit-testable, and deliberately left to the live smoke test: most of
 `session_dir` (it creates directories under the real `$TMPDIR`), `stacktrace`
 (installs signal handlers), `daemon_init` (forks), and `nidmap` (needs a
 populated DVM). The exception is claiming a top-level directory
-(`prte_session_dir_create()`), which takes the path it is given, so
+(`prte_session_dir_create()`), which takes the stem it is given, so
 `test/unit/util/test_session_dir.c` drives it inside a scratch directory:
-a free name, our own directory, and each kind of name it must pass over.
+the directory and its marker, a second instance, a directory already at the
+stem, the marker at finalize with and without a kept file, and the failures.
 A directory owned by another user needs a second uid, so that case is in
 `contrib/dockerswarm`'s `test_util` phase, which can make one as root.
 
@@ -354,8 +416,8 @@ elastic grow/shrink/grow case in `contrib/dockerswarm/run-tests.sh`.
 
 ## Directive vocabularies
 
-`--map-by`, `--rank-by`, `--bind-to`, `--output`, `--display` and `--rtos`
-take values that are a small language of their own -
+`--map-by`, `--rank-by`, `--bind-to`, `--membind`, `--output`, `--display`
+and `--rtos` take values that are a small language of their own -
 `package:span:pe=2`, `tag,file=out:nocopy` - and each set of words a user
 chooses from is one `pmix_cli_choice_t` table in `prte_cmd_line.c`, with an
 enum of tags beside it in `prte_cmd_line.h`. Two rules:
@@ -436,20 +498,21 @@ submitted — command-line parsing, startup failures, daemon launch — and
 those pass `PRTE_PROC_MY_NAME->nspace`, which *is* that job. It is a
 global reachable from anywhere, so no call site is unable to answer.
 
-A message that stems from a particular job names it, through
-`PRTE_JOB_NSPACE(jdata)`: all of `rmaps`, because a mapping failure is a
-failure to map one job; the binding-policy parsing in `src/hwloc` for the
-same reason; spawn, allocation, file pre-positioning, the `odls` binding
-and launch paths, and the `state`/`errmgr` reports of a job ending.
-
-**Use the macro, not `jdata->nspace`.** Policy parsing takes NULL for
-"set the DVM-wide default rather than this job's value" and branches on
-it, so a bare dereference at those sites is a crash on the error path —
-the one path nobody exercises. `PRTE_JOB_NSPACE()`
-([`src/runtime/prte_globals.h`](../runtime/prte_globals.h)) answers our
-own job for a NULL. Where the job object is *gone* rather than absent —
-`prte_state_base_orphaned_proc()` exists precisely for that case — pass
-the proc's own `nspace`; the report is still about that job.
+A message that stems from a particular job says so with
+`prte_show_help_job(jdata, ...)`: all of `rmaps`, because a mapping
+failure is a failure to map one job; the binding-policy parsing in
+`src/hwloc` for the same reason; spawn, allocation, file pre-positioning,
+the `odls` binding and launch paths, and the `state`/`errmgr` reports of a
+job ending. It takes NULL for "the DVM's own" - policy parsing passes NULL
+to set the DVM-wide default rather than one job's value, and branches on
+it - so there is no dereference to get wrong on the error path. Pass the
+job, not its namespace: a spawn whose request is still being parsed has no
+namespace yet, and is not in the registry the namespace would be looked up
+in (see "Who a message is for", below). Where the job object is *gone*
+rather than absent - `prte_state_base_orphaned_proc()` exists precisely
+for that case - `prte_show_help()` with the proc's own `nspace` is all
+there is; the report is still about that job, and it goes to everyone,
+since there is no longer anything to say who asked for it.
 
 **The whole tree is converted** — every one of the ~420 call sites that
 used to say `pmix_show_help(` now says `prte_show_help(`, so a plain
@@ -465,9 +528,86 @@ functions with different signatures; `prte_show_help()` is built on top
 of them. `pmix_show_help_norender()` takes the nspace too — that is how
 the job reaches PMIx's suppression.)
 
-`prte-convert-help.py` recognizes both spellings when it scans for help
-citations, so converting a call site does not remove it from the
-help-file cross-check.
+`prte-convert-help.py` recognizes every spelling - the PMIx one and the
+`prte_show_help*()` variants below, each with its file and topic in their
+own positions - when it scans for help citations and counts arguments, so
+converting a call site does not remove it from the help-file cross-check.
+A new variant has to be added there too, or every topic it shows is
+reported as unused and the build stops.
+
+### Who a message is for
+
+On the master, `prte_show_help()` is logged as the PMIx server's own
+output, and PMIx sends the server's own output to **every tool connected
+to the DVM** - each one is registered for it when it connects. That is
+right for a message about the DVM, and wrong for one about a request: a
+hostfile that would not parse, quoting the line it stopped at, is the
+business of the tool that named the file, not of every other user's
+`prun`. So a message about a request carries `PMIX_LOG_TARGET`, and PMIx
+delivers it only to the tools it names - to nobody else, and not cached
+for a later connection; when none of them is connected any more it goes to
+the master's own stream.
+
+The target is **the tool at the top of the request**, found on the master
+from its own data (`top_requester()`):
+
+- a job's requester is its `PRTE_JOB_LAUNCH_PROXY` - or, while a spawn's
+  request is still being parsed and the proxy is not yet set, its
+  `originator`;
+- when that is a process of another job - an application that spawned
+  this one - that job's requester is taken, and so on up to the tool that
+  started the tree (bounded, so two jobs that name each other cannot spin
+  it);
+- a tool's own job is that tool, and our own namespace is the DVM - under
+  `prterun`, the HNP *is* the tool, so its messages stay on its terminal;
+- a requester with no job here - neither a connected tool nor one of our
+  jobs - made its request through the scheduler, so the message goes to the
+  scheduler with `PMIX_REQUESTOR` naming whom it is for. Without a
+  scheduler it is targeted at the requester itself, which, not being
+  connected, sends it to the master's stream.
+
+A job with no requester at all - the DVM's own daemon job - is the DVM,
+and its messages still go to everyone.
+
+The call says which request it was:
+
+| Call | Use it for |
+|------|-----------|
+| `prte_show_help(nspace, ...)` | The DVM itself (`PRTE_PROC_MY_NAME->nspace`), or a registered job by namespace - the job's requester is looked up from it. |
+| `prte_show_help_job(jdata, ...)` | A job's request, including one still being parsed. NULL is the DVM. |
+| `prte_show_help_proc(requester, ...)` | A request with no job: an allocation, a session, a publish - `&req->tproc`, `&ctl->requestor`. |
+| `prte_show_help_procs(procs, n, ...)` | A collective - a fence, a group - whose members may come from several jobs and so several tools. Each is told. |
+| `prte_show_help_info(req, nreq, ...)` | Code handed a *requester info array* rather than the request (below). NULL, 0 is the DVM. |
+
+On a `prted`, the relay to the master carries which of these it was and
+the job or procs it named, and the master resolves the target from its own
+data - a daemon does not know which tools are connected. Each form scopes
+duplicate suppression to the job the request is about, or to the
+requester's own: two tools that make the same mistake are each told.
+
+#### The requester info array
+
+The leaf parsers - `prte_util_add_hostfile_nodes()`,
+`prte_util_filter_hostfile_nodes()`, the three `dash_host` entry points,
+`prte_util_parse_rankfile()`, `prte_textfile_report_limit()`, and the ras
+and rmaps readers built on them - act *for* a request without holding it.
+They take one `const pmix_info_t *req, size_t nreq` describing whoever
+named the file or list: `PMIX_USERID` and `PMIX_GRPID`, whose permissions
+a file is opened with (read back by `prte_requester_ids()`, which answers
+our own for an array that names none or names them with the wrong type);
+`PMIX_NSPACE`, the job the request is about, for duplicate suppression;
+and the `PMIX_LOG_TARGET` (and any `PMIX_REQUESTOR`) its messages go to.
+Build it with `prte_requester_info_job(jdata, ...)` - the owner
+`prte_pmix_server_job_user()` names, and the job's requester - or
+`prte_requester_info_proc(requester, uid, gid, ...)`, and release it with
+`PMIX_INFO_FREE`. `NULL, 0` is the DVM's own configuration: read as our
+own user, and its messages go to everyone. This replaces the `uid, gid`
+pair those functions used to take, so "who asked" is one argument that
+answers both questions.
+
+The routing is checked in `test/unit/runtime/test_runtime.c`
+(`test_show_help_target`); the delivery, in PMIx's
+`test/unit/iof_log_target.c`.
 
 ---
 
@@ -475,16 +615,14 @@ help-file cross-check.
 
 `prte_show_help_content.c` is built by `prte-convert-help.py` from **every**
 `help-*.txt` in the tree — including `help-prte-util.txt` here and the ones
-in `dash_host/` and `hostfile/`. The Make rule depends only on the converter
-script, so an ordinary `make` will **not** pick up a change to help text:
-
-```sh
-rm src/util/prte_show_help_content.*
-make
-```
-
-This is a top-level golden rule; it is repeated here because three of the
-tree's `help-*.txt` files live under this directory.
+in `dash_host/` and `hostfile/`. In a git clone (`PRTE_DEVEL_BUILD`) the
+Make rule depends on `FORCE`, so every `make` re-runs the converter, which
+writes the file only when its content changes. **Keep that comparison** —
+without it every `make` recompiles the file and relinks. A tarball ships
+the generated file and keeps the old rule, which depends only on the
+converter; there, `rm src/util/prte_show_help_content.c && make` picks up a
+help-text edit. `make clean` removes the file only in a developer build,
+so it never deletes the copy a tarball ships.
 
 `prte-convert-help.py --check-only` (run by `make check`, and by the
 generation rule under `--purge`) checks the calls against the help files:
