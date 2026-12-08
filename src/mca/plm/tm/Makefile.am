@@ -48,7 +48,7 @@ mcacomponentdir = $(prtelibdir)
 mcacomponent_LTLIBRARIES = $(component)
 prte_mca_plm_tm_la_SOURCES = $(component_sources)
 prte_mca_plm_tm_la_LDFLAGS = -module -avoid-version
-prte_mca_plm_tm_la_LIBADD = $(top_builddir)/src/libprrte.la
+prte_mca_plm_tm_la_LIBADD = $(top_builddir)/src/lib@PRTE_BINARY_PREFIX@prrte.la
 
 noinst_LTLIBRARIES = $(lib)
 libprtemca_plm_tm_la_SOURCES = $(lib_sources)
@@ -62,7 +62,7 @@ libprtemca_plm_tm_la_LDFLAGS = -module -avoid-version
 # Nothing else may be linked into it: configure's LIBS carries PMIx,
 # libevent and hwloc, and automake appends LIBS to every link in this
 # Makefile, so it is emptied here. The component loses nothing by that:
-# what it needs comes from libprrte.la.
+# what it needs comes from lib PRTE_BINARY_PREFIX prrte.la.
 LIBS =
 prtelibexecdir = $(libexecdir)/prte
 prtelibexec_PROGRAMS = prte_tm_spawn
