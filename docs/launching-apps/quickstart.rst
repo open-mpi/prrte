@@ -69,10 +69,10 @@ Using ``prun`` with a running DVM
 ---------------------------------
 
 ``prun`` and ``pterm`` do not start a DVM; they attach to one that
-:ref:`prte(1) <man1-prte>` started. Each attaches to the DVM daemon on
+:ref:`prte(1) <man1-ompi-prte>` started. Each attaches to the DVM daemon on
 the node where it runs: on the node where ``prte`` was started that is
 the DVM controller itself, and on any other node of the DVM it is the
-:ref:`prted(1) <man1-prted>` daemon there, which passes the request on to
+:ref:`prted(1) <man1-ompi-prted>` daemon there, which passes the request on to
 the controller. Either way a job submitted with ``prun`` runs across the
 whole DVM and its output comes back to ``prun``, and ``pterm`` shuts the
 whole DVM down.
