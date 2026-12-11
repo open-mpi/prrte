@@ -148,7 +148,8 @@ with a comment saying so at each site.
 `prte` (and `prterun`) always runs as a session-level PMIx server
 (`prte.c` sets `PRTE_MCA_pmix_session_server`), and so does each of its
 daemons. PMIx names a session server's rendezvous file by an ID -
-`pmix.<host>.session.<id>` - given as `PMIX_SESSION_RNDZ_ID`, else
+`<host>/session/<id>` in its user's `pmix-user` directory - given as
+`PMIX_SESSION_RNDZ_ID`, else
 `PMIX_SESSION_ID`, and refuses `PMIX_SERVER_SESSION_SUPPORT` without
 either. `pmix_server_init()` always passes `PMIX_SESSION_RNDZ_ID` (when
 the PMIx defines it), never its own value as `PMIX_SESSION_ID`: that is
@@ -180,6 +181,31 @@ the scheduler's ID of the session, which clients and tools read.
 A tool told no target takes its user's only session server on the node,
 and fails listing them when there are several (PMIx's `too-many-sessions`);
 `--dvm-uri`, `--pid` or `--namespace` pick one.
+
+**Two daemons of one DVM on one node share these names, so one of them
+must not claim them.** PMIx's files by session ID and by namespace
+(`<host>/session/<id>`, `<host>/ns/<nspace>`) name the DVM on
+a node, not a daemon, and every daemon has the same ID and namespace. The
+one configuration that puts two on a node is `ras_base_launch_orted_on_hn`:
+a daemon (rank 1) runs beside the HNP and hosts every application proc
+there, since the HNP is then `NO_USE_LOCAL`. That daemon is the one a tool
+on that node must find, so `pmix_server_init()` gives the HNP
+`PMIX_SERVER_RNDZ_DEFER`, and the HNP writes only its file by pid - plus
+`pmix.sys.<host>` when it is the system server, a role only the HNP holds.
+The HNP is still reachable there by `--pid`, and a tool reaching rank 1
+is relayed to it like any tool attached to a non-master daemon.
+
+- The decision has to be made at `PMIx_server_init`, which in the HNP runs
+  well before the `ras` framework is opened, which is why
+  `ras_base_launch_orted_on_hn` is registered in `prte_register_params()`
+  rather than by `ras`.
+- Until rank 1 has started, nothing on the HNP's node answers to the
+  namespace or the session.
+- Without a PMIx that has `PMIX_CAP_RNDZ_DEFER` (`PRTE_PMIX_RNDZ_DEFER` 0),
+  the HNP claims the names as before and rank 1 fails its
+  `PMIx_server_init` on them (`rndz-name-held`). Declining tool or session
+  support on the daemons instead is no fix: tools connect to non-master
+  daemons as a matter of course.
 
 ## `prte_pmix_server_req_t` — the universal tracker
 
@@ -716,6 +742,27 @@ for a rank (a duplicate in its rank list puts that list permanently past
 involving the namespace hangs). An older PMIx refuses the second
 registration as `PMIX_ERR_DUPLICATE_KEY`; one with `PMIX_UPDATED` updates
 the rank in place and returns that instead. Both are success here.
+
+**The exception is a job grown in place** (`PMIX_SPAWN_ADD_TO_NSPACE`). The
+daemon registers the namespace again, on purpose, once the new procs are
+merged into the job (odls sets `PRTE_JOB_NSPACE_UPDATE` for that call), and
+tells PMIx so with `PMIX_NSPACE_UPDATE`: the job-level data is replaced, and
+the job's clients are sent the new values. Two things are different about
+that registration:
+
+- `nlocalprocs` counts the job's local children **still running**, not
+  `num_local_procs`. PMIx compares it with the ranks it holds, and those are
+  the live ones - a count above that makes room for ranks that will never
+  register, and every collective over the namespace waits for them.
+- A local proc that has already terminated is not registered again (the
+  client loop passes over every proc at or past
+  `PRTE_PROC_STATE_UNTERMINATED`): it would be counted live again in PMIx's
+  local rank list.
+
+The running ones are re-registered, which comes back as one of the two
+statuses the loop already treats as success. This needs a PMIx that has
+`PMIX_NSPACE_UPDATE`; without it (`PRTE_PMIX_NSPACE_UPDATE` is 0) the spawn
+directive is refused in `interim()` and not advertised.
 
 **None of this is the lazy-procdata derivation.** That answers a request for
 a *per-proc* placement key (`prte_pmix_server_derivable_key()` — rank,
@@ -1626,6 +1673,51 @@ The parts that matter when editing this file:
   `prte_ras_base_teardown_reservation` never shrinks the master's own daemon
   out of the DVM — a single-node DVM whose whole allocation is one session
   would otherwise terminate itself when that session ended.
+- **Until the scheduler has its answer, the session is not reclaimed.** A
+  session instantiated with a job is `PRTE_SESSION_FLAG_LAUNCHING` from the
+  launch until `instantiate_spawn_cb()` answers the instantiation. Meanwhile
+  `prte_pmix_server_session_job_terminated()` records the job's end but does
+  not reclaim the session, since the scheduler would hear the session was
+  complete before it heard the session existed. `instantiate_spawn_cb()`
+  reclaims the session itself, after answering, if the job has gone by then.
+  If the launch failed, the answer *is* the report: the scheduler takes the
+  resources back on hearing it. So no `PMIX_SESSION_COMPLETE` follows the
+  refusal, and with `PRTE_SESSION_FLAG_AUTO_COMPLETE` cleared the failed
+  job's later retirement does not reclaim the session again. Where the
+  disposition gives the nodes back to the scheduler, the refusal also has to
+  wait for them: the scheduler may grant them again the moment it is
+  refused, while they are still being shrunk out. So the request is parked on
+  `pending_refusals`, `PRTE_SESSION_FLAG_SCHEDULER` is left set, and the
+  teardown's completion report - made once the shrink campaign is done, as
+  for any session - finds it there (`answer_refusal()` in
+  `prte_pmix_server_session_complete()`) and gives the refusal in its place.
+  Otherwise the flag is cleared and the refusal given at once. A failure
+  before the launch is answered at once, at the end of
+  `session_instantiate()`: nothing has grown, so nothing is shrunk.
+- **The disposition is in force from the instantiation.** A scheduler that
+  was asked for one passes `PMIX_ALLOC_INHERITANCE` on the
+  `PMIX_SESSION_INSTANTIATE` directive, and `session_instantiate()` sets it
+  then. It has to: a session made to run a job may end - by the job
+  finishing, or failing to start - before the request PRRTE passed on is
+  answered, and so before `prte_ras_base_adopt_session()` would set it.
+- **A session's job whose requester is not connected here is a batch job.**
+  A scheduler may be asked for an allocation and its job directly, by a tool
+  that never connected to this DVM. `build_session_job()` tells by looking the
+  requester up: every job of ours and every tool connected to any of our
+  daemons has a job object on the master, where instantiation runs, and
+  the scheduler's own connection does not. A batch job gets no stdin
+  (`stdin_target` is `PMIX_RANK_INVALID`, so a process reading it sees end
+  of file rather than waiting forever on a pipe nobody writes to), and its
+  output goes to files: where the request's `PMIX_SESSION_JOB` said
+  (`PMIX_OUTPUT_TO_FILE`/`_DIRECTORY`), or else to the stem
+  `prte_pmix_batch_output` names (default `prte`), giving PMIx's usual
+  `<stem>.<nspace>.<rank>.out`/`.err`. A relative name is taken against the
+  job's working directory, or its owner's home if it has none, because the
+  daemons that open the files have working directories of their own. Not
+  copied to the terminal unless the request asked (`OUTPUT_NOCOPY`).
+  `PRTE_JOB_FLAG_FORWARD_OUTPUT` stays set: it is what collects the output
+  at all, for files as for a tool; without it the apps' output goes to
+  `/dev/null`. An empty `prte_pmix_batch_output` turns the default off.
 - **The completion report is accumulated, not gathered.** `PMIX_SESSION_COMPLETE`
   must carry every job's termination status, and the job objects do not survive
   to the end of the session — so each one is recorded on `session->results` as

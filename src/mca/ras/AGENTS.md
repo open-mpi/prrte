@@ -938,7 +938,22 @@ Elastic shrink is a two-phase collective: `PMIX_ALLOC_RELEASE` records a
 `prte_shrink_campaign_t`, xcasts the shrink command with a completion
 callback (`shrink_xcast_complete` → thread-shifted
 `shrink_campaign_complete`), which does a single batch routing-tree
-repair and per-target HNP teardown. Outside `prte_elastic_mode` a release
+repair and per-target HNP teardown.
+
+**The teardown accounts the node out of every job that used it.**
+`release_node_procs()` kills the procs still running there, and then takes
+*every* application proc off the node - the ones that had already finished
+too - through `prte_state_base_recover_resources()`, which also drops the
+node from a job's map once that job has nothing left on it. A finished proc
+normally stays on its node until its whole job ends, because its daemon
+reports the job's procs together; once the node has left the DVM that is
+wrong. The job's map is what a daemon joining later is told about the job
+(the catch-up in `src/util/nidmap.c`), so a daemon started on the same node
+again took the finished proc for its own and registered it as a local client
+of a job with no local procs there - its PMIx server then never answered a
+`PMIx_Get` about that job (#2980) - and the proc's slot stayed counted
+against the node. The ranks stay in their jobs; `prte_job_pack` carries a job
+with an unplaced rank (see `src/runtime/data_type_support/AGENTS.md`). Outside `prte_elastic_mode` a release
 that would remove a daemon is refused (see "Only an elastic DVM changes
 size" above).
 
@@ -998,11 +1013,12 @@ deviation*.)
 | `scheduler_owned` | Does an external RM own our allocation? Copied from the selected module. |
 | `total_slots_alloc` | Sum of `slots` across the pool. |
 | `multiplier` | `ras_base_multiplier` — fabricate N daemons/node to simulate scale (default 1). |
-| `launch_orted_on_hn` | `ras_base_launch_orted_on_hn` — run a daemon on the head node. |
+| `launch_orted_on_hn` | `ras_base_launch_orted_on_hn` — run a daemon on the head node, which hosts the procs there. Registered in `prte_register_params()`, not here: the HNP reads it at `pmix_server_init()`, before `ras` opens, to leave that daemon the node's PMIx rendezvous names (see `src/prted/pmix/AGENTS.md`). |
 | `allocation_established` | Latched true once the first allocation completes; drives the reuse guard. |
 
 MCA params: `prte_ras_base_multiplier`,
-`prte_ras_base_launch_orted_on_hn` (framework), plus per-component params
+`prte_ras_base_launch_orted_on_hn` (framework, registered with the runtime's
+own parameters - see above), plus per-component params
 documented in each component's guide.
 
 ---

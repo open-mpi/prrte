@@ -281,6 +281,9 @@ static char *prte_attrs_spawn[] = {"PMIX_PERSONALITY",
                                    "PMIX_ALLOC_REQ_ID",
                                    "PMIX_SPAWN_TARGET",
                                    "PMIX_SPAWN_ALLOC",
+#if defined(PMIX_SPAWN_ADD_TO_NSPACE) && PRTE_PMIX_NSPACE_UPDATE
+                                   "PMIX_SPAWN_ADD_TO_NSPACE",
+#endif
                                    /* debugger support */
                                    "PMIX_DEBUG_STOP_ON_EXEC",
                                    "PMIX_DEBUG_STOP_IN_INIT",
@@ -596,6 +599,20 @@ void pmix_server_register_params(void)
                                       "runs as",
                                       PMIX_MCA_BASE_VAR_TYPE_STRING,
                                       &prte_pmix_server_globals.scheduler_uids);
+
+    /* where a batch job's output goes by default - see setup_batch_job()
+     * in pmix_server_session.c */
+    prte_pmix_server_globals.batch_output = "prte";
+    (void) pmix_mca_base_var_register("prte", "pmix", NULL, "batch_output",
+                                      "Where the output of a batch job goes when its request "
+                                      "names no place: a scheduler-instantiated session's job "
+                                      "whose requester is not connected to this DVM. A file "
+                                      "stem, relative to the job's working directory (its "
+                                      "owner's home directory if it has none) unless absolute; "
+                                      "each process writes <stem>.<namespace>.<rank>.out and "
+                                      ".err. Empty for no default (default: prte)",
+                                      PMIX_MCA_BASE_VAR_TYPE_STRING,
+                                      &prte_pmix_server_globals.batch_output);
 
     /* whether or not to generate device distances */
     (void) pmix_mca_base_var_register("prte", "pmix", NULL, "generate_distances",
@@ -1151,6 +1168,26 @@ int pmix_server_init(void)
         }
 #endif
     }
+
+#if PRTE_PMIX_RNDZ_DEFER
+    /* With ras_base_launch_orted_on_hn, a daemon of ours (rank 1) runs on
+     * this node and hosts every application proc here: the HNP takes none
+     * (NO_USE_LOCAL). That daemon is the one a tool on this node naming
+     * the DVM's namespace or session is to reach, and the two of us cannot
+     * both hold the node's rendezvous files by those names - so the HNP
+     * leaves them to it, and is found here by its pid alone (and as the
+     * system server, if it is one) */
+    if (PRTE_PROC_IS_MASTER && prte_ras_base.launch_orted_on_hn &&
+        prte_pmix_server_globals.tool_support) {
+        flag = true;
+        PMIX_INFO_LIST_ADD(prc, ilist, PMIX_SERVER_RNDZ_DEFER, &flag, PMIX_BOOL);
+        if (PMIX_SUCCESS != prc) {
+            PMIX_INFO_LIST_RELEASE(ilist);
+            rc = prte_pmix_convert_status(prc);
+            return rc;
+        }
+    }
+#endif
 
     if (PRTE_PROC_IS_MASTER) {
         // mark ourselves as a gateway server

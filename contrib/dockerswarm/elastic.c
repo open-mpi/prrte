@@ -69,6 +69,23 @@
  *   --child-sep <true|false>
  *                   PMIX_ALLOC_CHILD_SEP (new only): whether the allocation
  *                   outlives this tool
+ *   --inherit <none|child|default|child-default>
+ *                   PMIX_ALLOC_INHERITANCE (new only): what becomes of the
+ *                   allocation's nodes when it ends. "none" and "child"
+ *                   give them back to whoever granted them - under a
+ *                   scheduler, the DVM shrinks off them - where the
+ *                   default leaves them in the DVM's general pool
+ *   --pull-output   with --with-job: once granted, ask for the job's
+ *                   output and print each line as "IOF <line>" on stdout,
+ *                   as a launcher that stays to watch its job would. A
+ *                   tool can do that only if it is connected to the DVM
+ *                   that runs the job
+ *   --with-job      the command after "--" is a job for the allocation
+ *                   itself (new only): it goes on the request as
+ *                   PMIX_SESSION_APP, one proc, rather than being spawned
+ *                   into the allocation once it is granted. The allocation
+ *                   then lasts as long as that job. It runs in this
+ *                   tool's working directory
  *   --cancel-after-grant
  *                   once phase two reports the grow done, cancel the request
  *                   by its own req-id from this same job. There is nothing
@@ -181,6 +198,9 @@ static pmix_proc_t myproc;
 /* PMIX_ALLOC_ID of the reservation the grow created - the handle a later
  * spawn needs in order to target those nodes */
 static char alloc_id[PMIX_MAX_KEYLEN + 1];
+/* the namespace of the job a new allocation was asked for with, from the
+ * answer - what --pull-output asks for the output of */
+static char job_nspace[PMIX_MAX_NSLEN + 1];
 
 /* this host's clock at a step; comparable to PMIX_ALLOC_GRANT_TIME and
  * PMIX_ALLOC_SUBMIT_TIME where the nodes share a clock */
@@ -220,6 +240,11 @@ static void alloc_cb(pmix_status_t status, pmix_info_t *info, size_t ninfo,
                  * caller can grep for */
                 fprintf(stderr, ">>> ALLOC_ID %s\n", alloc_id);
             }
+            if (PMIX_CHECK_KEY(&info[n], PMIX_NSPACE) &&
+                NULL != info[n].value.data.string) {
+                snprintf(job_nspace, sizeof(job_nspace), "%s",
+                         info[n].value.data.string);
+            }
         } else {
             fprintf(stderr, "      info[%zu] key=%s\n", n, info[n].key);
         }
@@ -228,6 +253,19 @@ static void alloc_cb(pmix_status_t status, pmix_info_t *info, size_t ninfo,
         release_fn(release_cbdata);
     }
     lock_wake(l, status);
+}
+
+/* --pull-output: a line of the job's output */
+static void iof_cb(size_t iofhdlr, pmix_iof_channel_t channel,
+                   pmix_proc_t *source, pmix_byte_object_t *payload,
+                   pmix_info_t info[], size_t ninfo)
+{
+    (void) iofhdlr; (void) channel; (void) source; (void) info; (void) ninfo;
+
+    if (NULL != payload && NULL != payload->bytes && 0 < payload->size) {
+        fprintf(stdout, "IOF %.*s", (int) payload->size, payload->bytes);
+        fflush(stdout);
+    }
 }
 
 /* phase two: the directed completion event */
@@ -477,7 +515,11 @@ static void usage(const char *me) {
             "--time <spec> how long a new or extended allocation may run;\n"
             "\"-\" as an extend's nodes asks for none. --leave makes spawnalloc\n"
             "leave as soon as its job is running. --child-sep <true|false> says\n"
-            "whether a new allocation outlives this tool.\n", me);
+            "whether a new allocation outlives this tool, and --inherit <none|\n"
+            "child|default|child-default> what becomes of its nodes when it\n"
+            "ends. --with-job puts the\n"
+            "command after \"--\" on a new request, as the job it is for;\n"
+            "--pull-output then prints that job's output, as \"IOF <line>\".\n", me);
 }
 
 int main(int argc, char **argv) {
@@ -503,9 +545,13 @@ int main(int argc, char **argv) {
     const char *ext_alloc_id = NULL;
     const char *alloc_time = NULL;
     int child_sep = -1;         /* new: PMIX_ALLOC_CHILD_SEP, if given */
+    int inherit = -1;           /* new: PMIX_ALLOC_INHERITANCE, if given */
     const char *time_limit = NULL;
     long hold_secs = 0;
     bool leave = false;         /* spawnalloc: do not wait for the job */
+    bool with_job = false;      /* new: the command is the request's job */
+    bool pull_output = false;   /* ...and print its output once granted */
+    pmix_app_t *japp = NULL;
     const char *wait_env = getenv("ELASTIC_WAIT_SECS");
     int rcexit = 0, i;
 
@@ -546,6 +592,29 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "--child-sep takes true or false\n");
                 return 1;
             }
+        } else if (0 == strcmp(argv[i], "--inherit") && i + 1 < argc) {
+            ++i;
+#if defined(PMIX_ALLOC_INHERITANCE)
+            if (0 == strcmp(argv[i], "none")) {
+                inherit = PMIX_ALLOC_INHERIT_NONE;
+            } else if (0 == strcmp(argv[i], "child")) {
+                inherit = PMIX_ALLOC_INHERIT_CHILD;
+            } else if (0 == strcmp(argv[i], "default")) {
+                inherit = PMIX_ALLOC_INHERIT_DEFAULT;
+            } else if (0 == strcmp(argv[i], "child-default")) {
+                inherit = PMIX_ALLOC_INHERIT_CHILD_DEFAULT;
+            } else {
+                fprintf(stderr, "--inherit takes none, child, default or child-default\n");
+                return 1;
+            }
+#else
+            fprintf(stderr, "--inherit: this PMIx has no PMIX_ALLOC_INHERITANCE\n");
+            return 1;
+#endif
+        } else if (0 == strcmp(argv[i], "--with-job")) {
+            with_job = true;
+        } else if (0 == strcmp(argv[i], "--pull-output")) {
+            pull_output = true;
         } else if (0 == strcmp(argv[i], "--leave")) {
             leave = true;
         } else if (0 == strcmp(argv[i], "--alloc-dir") && i + 1 < argc) {
@@ -638,6 +707,18 @@ int main(int argc, char **argv) {
     }
     if (0 <= child_sep && 0 != strcmp(op, "new")) {
         fprintf(stderr, "--child-sep goes only with new\n");
+        return 1;
+    }
+    if (0 <= inherit && 0 != strcmp(op, "new")) {
+        fprintf(stderr, "--inherit goes only with new\n");
+        return 1;
+    }
+    if (with_job && (0 != strcmp(op, "new") || NULL == spawn_cmd)) {
+        fprintf(stderr, "--with-job goes only with new, and needs \"-- <cmd>\"\n");
+        return 1;
+    }
+    if (pull_output && !with_job) {
+        fprintf(stderr, "--pull-output goes only with --with-job\n");
         return 1;
     }
     if (leave && 0 != strcmp(op, "spawnalloc")) {
@@ -747,7 +828,7 @@ int main(int argc, char **argv) {
 
         ninfo = (none ? 0 : 1) + (NULL != rel_nodes ? 1 : 0) + (NULL != ext_alloc_id ? 1 : 0) +
                 (NULL != alloc_time ? 1 : 0) + (NULL != time_limit ? 1 : 0) +
-                (0 <= child_sep ? 1 : 0) + 1;
+                (0 <= child_sep ? 1 : 0) + (0 <= inherit ? 1 : 0) + (with_job ? 1 : 0) + 1;
         PMIX_INFO_CREATE(info, ninfo);
         if (0 == strcmp(op, "release-id")) {
             PMIX_INFO_LOAD(&info[k++], PMIX_ALLOC_ID, arg, PMIX_STRING);
@@ -771,6 +852,37 @@ int main(int argc, char **argv) {
             bool sep = (1 == child_sep);
 
             PMIX_INFO_LOAD(&info[k++], PMIX_ALLOC_CHILD_SEP, &sep, PMIX_BOOL);
+        }
+#if defined(PMIX_ALLOC_INHERITANCE)
+        if (0 <= inherit) {
+            pmix_alloc_inheritance_t ih = (pmix_alloc_inheritance_t) inherit;
+
+            PMIX_INFO_LOAD(&info[k++], PMIX_ALLOC_INHERITANCE, &ih, PMIX_ALLOC_INHERIT);
+        }
+#endif
+        if (with_job) {
+            pmix_data_array_t jarray;
+            int j;
+
+            PMIX_APP_CREATE(japp, 1);
+            japp->cmd = strdup(spawn_cmd[0]);
+            for (j = 0; NULL != spawn_cmd[j]; j++) {
+                PMIx_Argv_append_nosize(&japp->argv, spawn_cmd[j]);
+            }
+            japp->maxprocs = 1;
+            /* where it runs, as prun says: the job may not be run by
+             * anything that knows this tool's directory */
+            {
+                char cwd[4096];
+
+                if (NULL != getcwd(cwd, sizeof(cwd))) {
+                    japp->cwd = strdup(cwd);
+                }
+            }
+            jarray.type = PMIX_APP;
+            jarray.size = 1;
+            jarray.array = japp;
+            PMIX_INFO_LOAD(&info[k++], PMIX_SESSION_APP, &jarray, PMIX_DATA_ARRAY);
         }
 #if defined(PMIX_ALLOC_TIME_LIMIT)
         if (NULL != time_limit) {
@@ -843,14 +955,28 @@ int main(int argc, char **argv) {
         }
     }
 
+    if (NULL != japp) {
+        PMIX_APP_FREE(japp, 1);
+    }
+
     /* only meaningful once the DVM actually reflects the new nodes */
-    if (NULL != spawn_cmd) {
+    if (NULL != spawn_cmd && !with_job) {
         if (PMIX_DVM_IS_READY == complete_lock.status) {
             rcexit = spawn_into_reservation(spawn_cmd);
         } else {
             fprintf(stderr, ">>> skipping spawn: the grow did not complete\n");
             rcexit = 1;
         }
+    }
+
+    if (pull_output && '\0' != job_nspace[0]) {
+        pmix_proc_t jproc;
+
+        PMIX_LOAD_PROCID(&jproc, job_nspace, PMIX_RANK_WILDCARD);
+        rc = PMIx_IOF_pull(&jproc, 1, NULL, 0,
+                           PMIX_FWD_STDOUT_CHANNEL | PMIX_FWD_STDERR_CHANNEL,
+                           iof_cb, NULL, NULL);
+        fprintf(stderr, ">>> PULL %s: %s\n", job_nspace, PMIx_Error_string(rc));
     }
 
     if (0 < hold_secs) {

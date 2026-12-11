@@ -28,6 +28,7 @@
 
 #include <errno.h>
 #include <limits.h>
+#include <pwd.h>
 #include <time.h>
 #include <signal.h>
 #include <string.h>
@@ -44,6 +45,7 @@
 #include "src/runtime/prte_globals.h"
 #include "src/runtime/prte_wait.h"
 #include "src/util/name_fns.h"
+#include "src/util/pmix_os_path.h"
 #include "src/util/pmix_show_help.h"
 #include "src/util/prte_show_help.h"
 
@@ -875,6 +877,19 @@ static bool returns_to_scheduler(prte_session_t *session)
     return false;
 }
 
+/* True if none of the session's jobs is left */
+static bool session_drained(prte_session_t *session)
+{
+    int k;
+
+    for (k = 0; k < session->jobs->size; k++) {
+        if (NULL != pmix_pointer_array_get_item(session->jobs, k)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 /* Reclaim a session whose jobs have all retired: give up its hold on its
  * nodes and, if the scheduler instantiated it, tell the scheduler it is done.
  * Runs on the PRRTE progress thread. */
@@ -1066,6 +1081,98 @@ static pmix_status_t session_reduce(prte_session_t *session, prte_sessctrl_t *ct
 
 /*****   INSTANTIATION   *****/
 
+/* Make a path the request gave, or the site default, absolute. A batch job's
+ * output files are opened by the daemons where its processes run, whose own
+ * working directory is nothing to do with the job, so a relative name is
+ * taken against the job's: its first app's working directory, or else its
+ * owner's home, which is where the job itself would start. */
+static pmix_status_t batch_output_path(prte_job_t *jdata, prte_session_t *session,
+                                       const char *name, char **path)
+{
+    prte_app_context_t *app;
+    struct passwd pwd, *pwp = NULL;
+    char pwbuf[4096];
+    const char *base = NULL;
+
+    *path = NULL;
+    if ('/' == name[0]) {
+        *path = strdup(name);
+        return (NULL == *path) ? PMIX_ERR_NOMEM : PMIX_SUCCESS;
+    }
+    app = (prte_app_context_t *) pmix_pointer_array_get_item(jdata->apps, 0);
+    if (NULL != app && NULL != app->cwd && '/' == app->cwd[0]) {
+        base = app->cwd;
+    } else if (0 == getpwuid_r(session->owner_uid, &pwd, pwbuf, sizeof(pwbuf), &pwp) &&
+               NULL != pwp && NULL != pwp->pw_dir && '/' == pwp->pw_dir[0]) {
+        base = pwp->pw_dir;
+    } else {
+        return PMIX_ERR_NOT_FOUND;
+    }
+    *path = pmix_os_path(false, base, name, NULL);
+    return (NULL == *path) ? PMIX_ERR_NOMEM : PMIX_SUCCESS;
+}
+
+/* A job whose requester is not connected to us is a batch job. The request
+ * reached the scheduler some other way - straight from a tool that never
+ * connected to this DVM - so there is nobody to forward the job's output to
+ * and no stdin to give it. Its output
+ * goes to files: where the request said, or where prte_pmix_batch_output
+ * says. The originator stays the requester, for who asked, not for where
+ * output goes. */
+static pmix_status_t setup_batch_job(prte_job_t *jdata, prte_session_t *session)
+{
+    prte_attribute_key_t key;
+    char *name = NULL, *path = NULL;
+    pmix_status_t rc;
+
+    /* nothing will ever write to its stdin, so a process reading it would
+     * wait for the life of the job */
+    jdata->stdin_target = PMIX_RANK_INVALID;
+
+    if (prte_get_attribute(&jdata->attributes, PRTE_JOB_OUTPUT_TO_FILE, (void **) &name,
+                           PMIX_STRING) && NULL != name) {
+        key = PRTE_JOB_OUTPUT_TO_FILE;
+    } else if (prte_get_attribute(&jdata->attributes, PRTE_JOB_OUTPUT_TO_DIRECTORY,
+                                  (void **) &name, PMIX_STRING) && NULL != name) {
+        key = PRTE_JOB_OUTPUT_TO_DIRECTORY;
+    } else if (NULL != prte_pmix_server_globals.batch_output &&
+               '\0' != prte_pmix_server_globals.batch_output[0]) {
+        key = PRTE_JOB_OUTPUT_TO_FILE;
+        name = strdup(prte_pmix_server_globals.batch_output);
+        if (NULL == name) {
+            return PMIX_ERR_NOMEM;
+        }
+    } else {
+        /* the site wants no default: the output goes wherever this DVM
+         * puts the output of a job nobody is attached to */
+        return PMIX_SUCCESS;
+    }
+
+    rc = batch_output_path(jdata, session, name, &path);
+    if (PMIX_SUCCESS != rc) {
+        pmix_output_verbose(2, prte_pmix_server_globals.output,
+                            "%s session ctrl: no place to write the output of session %u's "
+                            "job \"%s\": %s",
+                            PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), session->session_id, name,
+                            PMIx_Error_string(rc));
+        free(name);
+        return rc;
+    }
+    free(name);
+    prte_set_attribute(&jdata->attributes, key, PRTE_ATTR_GLOBAL, path, PMIX_STRING);
+    free(path);
+
+    /* "copy" would send it to the terminal of a tool that is not there.
+     * The request may still ask for it, and then it goes wherever this DVM
+     * puts output nobody is attached to. */
+    if (PRTE_ATTR_NOT_SET == prte_get_bool_attribute(&jdata->attributes,
+                                                     PRTE_JOB_OUTPUT_NOCOPY)) {
+        prte_set_bool_attribute(&jdata->attributes, PRTE_JOB_OUTPUT_NOCOPY,
+                                PRTE_ATTR_GLOBAL, true);
+    }
+    return PMIX_SUCCESS;
+}
+
 /* Build the job described by the request's PMIX_SESSION_APP/PMIX_SESSION_JOB
  * directives. Mirrors interim() in pmix_server_dyn.c, and in the same order:
  * the apps have to exist before the personality's default runtime options can
@@ -1179,7 +1286,19 @@ static prte_job_t *build_session_job(prte_sessctrl_t *ctl, prte_session_t *sessi
         prte_set_attribute(&jdata->attributes, PRTE_JOB_OWNER_GID, PRTE_ATTR_GLOBAL,
                            &id, PMIX_UINT32);
     }
+    /* collect the apps' output - what forwards it to a tool, and equally
+     * what writes it to a batch job's files */
     PRTE_FLAG_SET(jdata, PRTE_JOB_FLAG_FORWARD_OUTPUT);
+
+    if (NULL == prte_get_job_data_object(ctl->requestor.nspace)) {
+        /* the requester is neither a job of ours nor a tool connected to
+         * us - every such tool has a job object here, on the master - so
+         * the job is a batch job */
+        *status = setup_batch_job(jdata, session);
+        if (PMIX_SUCCESS != *status) {
+            goto error;
+        }
+    }
 
     return jdata;
 
@@ -1312,6 +1431,59 @@ static void answer_request(prte_pmix_server_req_t *req, pmix_status_t status)
     PMIX_RELEASE(req);
 }
 
+/* An instantiation refused once the session's nodes have gone back to the
+ * scheduler. The scheduler takes a refused session's resources back the
+ * moment it hears the refusal, and may grant them again at once - so where
+ * returning them means shrinking them out of the DVM, the refusal has to
+ * wait until they are out, as a completion report does. Kept here, rather
+ * than on the session, because the answer is a request of this layer's. */
+typedef struct {
+    pmix_list_item_t super;
+    prte_session_t *session;        /* retained */
+    prte_pmix_server_req_t *req;    /* answered with status */
+    pmix_status_t status;
+} prte_sessctrl_refusal_t;
+
+static void refusal_con(prte_sessctrl_refusal_t *p)
+{
+    p->session = NULL;
+    p->req = NULL;
+    p->status = PMIX_SUCCESS;
+}
+static void refusal_des(prte_sessctrl_refusal_t *p)
+{
+    if (NULL != p->session) {
+        PMIX_RELEASE(p->session);
+    }
+}
+static PMIX_CLASS_INSTANCE(prte_sessctrl_refusal_t, pmix_list_item_t,
+                           refusal_con, refusal_des);
+
+static pmix_list_t pending_refusals = PMIX_LIST_STATIC_INIT(pending_refusals);
+
+/* If the session's end is the refusal of its instantiation, give that
+ * refusal now, and say so: the scheduler was never told the session
+ * existed, so there is no completion to report */
+static bool answer_refusal(prte_session_t *session)
+{
+    prte_sessctrl_refusal_t *rf;
+
+    PMIX_LIST_FOREACH(rf, &pending_refusals, prte_sessctrl_refusal_t) {
+        if (rf->session == session) {
+            pmix_list_remove_item(&pending_refusals, &rf->super);
+            pmix_output_verbose(2, prte_pmix_server_globals.output,
+                                "%s session ctrl: session %u has given back its nodes - "
+                                "refusing its instantiation: %s",
+                                PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), session->session_id,
+                                PMIx_Error_string(rf->status));
+            answer_request(rf->req, rf->status);
+            PMIX_RELEASE(rf);
+            return true;
+        }
+    }
+    return false;
+}
+
 /* Completion of the job launched by a session instantiation. Runs on the
  * PRRTE progress thread (pmix_server_launch_resp is an RML receive). */
 static void instantiate_spawn_cb(pmix_status_t status, pmix_nspace_t nspace,
@@ -1322,6 +1494,9 @@ static void instantiate_spawn_cb(pmix_status_t status, pmix_nspace_t nspace,
     prte_sessctrl_t ctl;
 
     session = prte_get_session_object(req->sessionID);
+    if (NULL != session) {
+        session->flags &= ~PRTE_SESSION_FLAG_LAUNCHING;
+    }
 
     if (PMIX_SUCCESS != status) {
         pmix_output_verbose(2, prte_pmix_server_globals.output,
@@ -1329,10 +1504,36 @@ static void instantiate_spawn_cb(pmix_status_t status, pmix_nspace_t nspace,
                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), req->sessionID,
                             PMIx_Error_string(status));
         /* the session exists only to run this job, so give the resources back
-         * rather than leave them held by a session that will never run */
-        if (NULL != session) {
-            reclaim_session(session);
+         * rather than leave them held by a session that will never run.
+         * The scheduler is told of the failure in our answer, and takes the
+         * session's resources back on hearing it - so, as when an
+         * instantiation fails before it launches anything, this is no session
+         * of its to report complete. Nor is it reclaimed a second time when
+         * the job that failed retires. */
+        if (NULL == session) {
+            answer_request(req, status);
+            return;
         }
+        session->flags &= ~PRTE_SESSION_FLAG_AUTO_COMPLETE;
+        if (returns_to_scheduler(session)) {
+            /* Its nodes go back to the scheduler, which means shrinking them
+             * out of the DVM - and the scheduler, hearing the refusal, would
+             * grant them again before they were out. So the refusal goes
+             * where the completion report would have gone: the teardown
+             * gives it once the nodes have left, in place of the report
+             * (prte_pmix_server_session_complete). */
+            prte_sessctrl_refusal_t *rf = PMIX_NEW(prte_sessctrl_refusal_t);
+
+            PMIX_RETAIN(session);
+            rf->session = session;
+            rf->req = req;
+            rf->status = status;
+            pmix_list_append(&pending_refusals, &rf->super);
+            reclaim_session(session);
+            return;
+        }
+        session->flags &= ~PRTE_SESSION_FLAG_SCHEDULER;
+        reclaim_session(session);
         answer_request(req, status);
         return;
     }
@@ -1345,6 +1546,16 @@ static void instantiate_spawn_cb(pmix_status_t status, pmix_nspace_t nspace,
     sessctrl_destruct(&ctl);
 
     answer_request(req, PMIX_SUCCESS);
+
+    /* A job that ran its course before this answer could be given was not
+     * allowed to end the session (prte_pmix_server_session_job_terminated):
+     * the scheduler would have been told it was complete before it was told
+     * it existed. Now that it has been, end it. */
+    if (NULL != session &&
+        (session->flags & (PRTE_SESSION_FLAG_AUTO_COMPLETE | PRTE_SESSION_FLAG_TERMINATING)) &&
+        session_drained(session)) {
+        reclaim_session(session);
+    }
 }
 
 /* Instantiate a new session: create it, give it its resources, and start
@@ -1524,6 +1735,7 @@ static pmix_status_t session_instantiate(prte_pmix_server_req_t *req,
         }
         req->key = strdup(ctl->ctrl_id);
     }
+    session->flags |= PRTE_SESSION_FLAG_LAUNCHING;
     prte_pmix_server_launch_job(jdata, instantiate_spawn_cb, req);
     return PMIX_OPERATION_IN_PROGRESS;
 
@@ -1862,6 +2074,12 @@ void prte_pmix_server_session_complete(prte_session_t *session)
     /* report it exactly once */
     session->flags &= ~PRTE_SESSION_FLAG_SCHEDULER;
 
+    /* a session whose job never started ends in the refusal of its
+     * instantiation, held until now (instantiate_spawn_cb) */
+    if (answer_refusal(session)) {
+        return;
+    }
+
     rc = prte_pmix_set_scheduler();
     if (PMIX_SUCCESS != rc) {
         pmix_output_verbose(2, prte_pmix_server_globals.output,
@@ -1999,7 +2217,6 @@ void prte_pmix_server_session_job_terminated(prte_session_t *session,
     pmix_data_array_t darray;
     pmix_info_t jinfo[2];
     pmix_status_t jstatus;
-    int k;
 
     if (NULL == session || session == prte_default_session || NULL == jdata) {
         return;
@@ -2035,10 +2252,15 @@ void prte_pmix_server_session_job_terminated(prte_session_t *session,
                             PRTE_SESSION_FLAG_TERMINATING))) {
         return;
     }
-    for (k = 0; k < session->jobs->size; k++) {
-        if (NULL != pmix_pointer_array_get_item(session->jobs, k)) {
-            return;     /* still running */
-        }
+    /* ...but not before the scheduler has had its answer to the
+     * instantiation. Whether the job launched or not, that answer comes from
+     * instantiate_spawn_cb, which ends the session itself if its job is gone
+     * by then */
+    if (session->flags & PRTE_SESSION_FLAG_LAUNCHING) {
+        return;
+    }
+    if (!session_drained(session)) {
+        return;     /* still running */
     }
 
     reclaim_session(session);
