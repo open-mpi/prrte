@@ -347,8 +347,10 @@ void prte_plm_base_mapping_complete(int fd, short args, void *cbdata)
 
     PMIX_ACQUIRE_OBJECT(caddy);
 
-    /* move the state machine along */
-    caddy->jdata->state = PRTE_JOB_STATE_MAP_COMPLETE;
+    /* move the state machine along - a job being grown stays running */
+    if (!prte_plm_base_job_growing(caddy->jdata)) {
+        caddy->jdata->state = PRTE_JOB_STATE_MAP_COMPLETE;
+    }
     PRTE_ACTIVATE_JOB_STATE(caddy->jdata, PRTE_JOB_STATE_SYSTEM_PREP);
 
     /* cleanup */
@@ -832,6 +834,14 @@ void prte_plm_base_setup_job(int fd, short args, void *cbdata)
     /* update job state */
     caddy->jdata->state = caddy->job_state;
 
+    /* A request to add procs to a running job is not a job: this is where
+     * it leaves the launch path, to be served by the job it names. */
+    if (prte_get_attribute(&caddy->jdata->attributes, PRTE_JOB_ADD_TO_NSPACE, NULL, PMIX_STRING)) {
+        prte_plm_base_job_grow_start(caddy->jdata);
+        PMIX_RELEASE(caddy);
+        return;
+    }
+
     /* Start by ensuring the job has a name.  A job that entered the DVM
      * through the PLM command processor was named the moment it was
      * unpacked, so this is a no-op for it; a job that reached INIT by some
@@ -940,8 +950,10 @@ void prte_plm_base_complete_setup(int fd, short args, void *cbdata)
         PMIX_RELEASE(caddy);
         return;
     }
-    /* update job state */
-    caddy->jdata->state = caddy->job_state;
+    /* update job state - a job being grown stays running */
+    if (!prte_plm_base_job_growing(caddy->jdata)) {
+        caddy->jdata->state = caddy->job_state;
+    }
 
     /* convenience */
     jdata = caddy->jdata;
@@ -972,8 +984,18 @@ void prte_plm_base_launch_apps(int fd, short args, void *cbdata)
         PMIX_RELEASE(caddy);
         return;
     }
-    /* update job state */
-    caddy->jdata->state = caddy->job_state;
+    if (prte_plm_base_job_growing(jdata)) {
+        /* a job that began to end while it was being grown is not grown -
+         * the errmgr hands the failure back to the grow */
+        if (prte_plm_base_job_grow_abandoned(jdata)) {
+            PRTE_ACTIVATE_JOB_STATE(jdata, PRTE_JOB_STATE_NEVER_LAUNCHED);
+            PMIX_RELEASE(caddy);
+            return;
+        }
+    } else {
+        /* update job state - a job being grown stays running */
+        caddy->jdata->state = caddy->job_state;
+    }
 
     /* if a shrink campaign is active, hold this job until all targeted
      * daemons have departed the DVM to avoid sending launch data to a dying
@@ -1567,6 +1589,14 @@ void prte_plm_base_post_launch(int fd, short args, void *cbdata)
         caddy->jdata->state = caddy->job_state;
     }
 
+    /* the job went RUNNING again because procs were added to it: answer
+     * whoever asked for them, and nothing else here applies - the job's own
+     * launch was dealt with when it first got here */
+    if (prte_plm_base_job_grow_launched(jdata)) {
+        PMIX_RELEASE(caddy);
+        return;
+    }
+
     /* complete wiring up the iof */
     PMIX_OUTPUT_VERBOSE((5, prte_plm_base_framework.framework_output,
                          "%s plm:base:launch wiring up iof for job %s",
@@ -2007,28 +2037,18 @@ void prte_plm_base_daemon_callback(int status, pmix_proc_t *sender, pmix_data_bu
             prted_failed_launch = true;
             goto CLEANUP;
         }
-        /* A returning daemon (the bootstrap unheal path): its node rebooted and
-         * it is reporting in again after we recorded it COMM_FAILED and
-         * decremented num_daemons on its death. Restore the count so the nidmap
-         * span [0, num_daemons) and every daemon-count-derived computation are
-         * correct again -- otherwise the launch nidmap encodes a shorter span
-         * than the live daemon set and re-poisons the returned daemon (it decodes
-         * its own rank, or a peer beyond the truncated span, as a dead hole).
-         * Only a daemon that had actually failed reaches this: a first launch or
-         * a grow target is not COMM_FAILED here, so formation and grow are
-         * unaffected, and once set RUNNING below a duplicate report cannot
-         * double-count. Gated on bootstrap, the only mode a daemon can return in. */
-        if (prte_bootstrap_setup && PRTE_PROC_STATE_COMM_FAILED == daemon->state) {
-            ++prte_process_info.num_daemons;
-        }
-        daemon->state = PRTE_PROC_STATE_RUNNING;
-        /* record that this daemon is alive */
-        PRTE_FLAG_SET(daemon, PRTE_PROC_FLAG_ALIVE);
-        /* unload its contact info */
+        /* unload its contact info.  A daemon with none - an empty string,
+         * which may unpack as NULL - is not one we can talk to */
         PMIX_VALUE_CONSTRUCT(&cnctinfo);
         cnctinfo.type = PMIX_STRING;
         idx = 1;
         ret = PMIx_Data_unpack(NULL, buffer, &cnctinfo.data.string, &idx, PMIX_STRING);
+        if (PMIX_SUCCESS == ret &&
+            (NULL == cnctinfo.data.string || '\0' == cnctinfo.data.string[0])) {
+            free(cnctinfo.data.string);
+            cnctinfo.data.string = NULL;
+            ret = PMIX_ERR_BAD_PARAM;
+        }
         if (PMIX_SUCCESS != ret) {
             PMIX_ERROR_LOG(ret);
             prted_failed_launch = true;
@@ -2053,6 +2073,11 @@ void prte_plm_base_daemon_callback(int status, pmix_proc_t *sender, pmix_data_bu
         /* unpack the node name */
         idx = 1;
         ret = PMIx_Data_unpack(NULL, buffer, &nodename, &idx, PMIX_STRING);
+        if (PMIX_SUCCESS == ret && (NULL == nodename || '\0' == nodename[0])) {
+            /* the node is renamed to this below, and an empty name - which
+             * may unpack as NULL - names nothing */
+            ret = PMIX_ERR_BAD_PARAM;
+        }
         if (PMIX_SUCCESS != ret) {
             PMIX_ERROR_LOG(ret);
             prted_failed_launch = true;
@@ -2172,7 +2197,11 @@ void prte_plm_base_daemon_callback(int status, pmix_proc_t *sender, pmix_data_bu
                 goto CLEANUP;
             }
             if (compressed) {
-                /* decompress the data */
+                /* decompress the data.  A refusal need not write bo at all -
+                 * PMIx returns false untouched on an empty or truncated
+                 * input - so it must be constructed before it can be
+                 * destructed */
+                PMIX_BYTE_OBJECT_CONSTRUCT(&bo);
                 if (PMIx_Data_decompress((uint8_t *) pbo.bytes, pbo.size,
                                          (uint8_t **) &bo.bytes, &bo.size)) {
                     /* the data has been uncompressed */
@@ -2207,6 +2236,14 @@ void prte_plm_base_daemon_callback(int status, pmix_proc_t *sender, pmix_data_bu
             /* unpack the topology information */
             idx = 1;
             ret = PMIx_Data_unpack(NULL, data, &ptopo, &idx, PMIX_TOPO);
+            if (PMIX_SUCCESS == ret && NULL == ptopo.topology) {
+                /* PMIx unpacks an empty topology string as success with no
+                 * topology, and everything below hands it to hwloc */
+                if (NULL != ptopo.source) {
+                    free(ptopo.source);
+                }
+                ret = PMIX_ERR_BAD_PARAM;
+            }
             if (PMIX_SUCCESS != ret) {
                 PMIX_ERROR_LOG(ret);
                 prted_failed_launch = true;
@@ -2357,6 +2394,28 @@ void prte_plm_base_daemon_callback(int status, pmix_proc_t *sender, pmix_data_bu
                 prte_hwloc_base_setup_summary(t->topo);
             }
         }
+
+        /* The whole report has been read, so the daemon is up.  Only now:
+         * a report that fails part way through must not leave a daemon marked
+         * alive - nor, below, restored to the daemon count.
+         *
+         * A returning daemon (the bootstrap unheal path): its node rebooted and
+         * it is reporting in again after we recorded it COMM_FAILED and
+         * decremented num_daemons on its death. Restore the count so the nidmap
+         * span [0, num_daemons) and every daemon-count-derived computation are
+         * correct again -- otherwise the launch nidmap encodes a shorter span
+         * than the live daemon set and re-poisons the returned daemon (it decodes
+         * its own rank, or a peer beyond the truncated span, as a dead hole).
+         * Only a daemon that had actually failed reaches this: a first launch or
+         * a grow target is not COMM_FAILED here, so formation and grow are
+         * unaffected, and once set RUNNING a duplicate report cannot
+         * double-count. Gated on bootstrap, the only mode a daemon can return in. */
+        if (prte_bootstrap_setup && PRTE_PROC_STATE_COMM_FAILED == daemon->state) {
+            ++prte_process_info.num_daemons;
+        }
+        daemon->state = PRTE_PROC_STATE_RUNNING;
+        /* record that this daemon is alive */
+        PRTE_FLAG_SET(daemon, PRTE_PROC_FLAG_ALIVE);
 
         // mark as completed
         jdatorted->num_reported++;

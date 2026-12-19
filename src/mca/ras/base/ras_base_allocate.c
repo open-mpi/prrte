@@ -1140,14 +1140,21 @@ pmix_status_t prte_ras_base_alloc_owner(prte_pmix_server_req_t *req)
     pmix_info_t *xfer;
     size_t n, nadd;
     pmix_status_t rc;
+    bool add_host;
 
-    if ((PMIX_ALLOC_NEW != req->allocdir && PMIX_ALLOC_EXTEND != req->allocdir) ||
-        ras_base_is_add_host(req)) {
+    if (PMIX_ALLOC_NEW != req->allocdir && PMIX_ALLOC_EXTEND != req->allocdir) {
         return PMIX_SUCCESS;
     }
     rc = ras_base_get_alloc_owner(req->info, req->ninfo, &uid, &have_uid, &gid, &have_gid);
     if (PMIX_SUCCESS != rc) {
         return rc;
+    }
+    /* hosts added to the DVM are no one's allocation, so nothing is filled
+     * in for one - but whom it names, if it names anyone, is judged as for
+     * any other request */
+    add_host = ras_base_is_add_host(req);
+    if (add_host && !have_uid && !have_gid) {
+        return PMIX_SUCCESS;
     }
     /* whether a reservation made for it is shared with its group - only if
      * the group was asked for (PRTE_SESSION_FLAG_GROUP_ACCESS) */
@@ -1180,7 +1187,7 @@ pmix_status_t prte_ras_base_alloc_owner(prte_pmix_server_req_t *req)
     /* the component, and any scheduler behind it, is always told whom the
      * allocation is for - the requester, unless it said otherwise */
     nadd = (have_uid ? 0 : 1) + (have_gid ? 0 : 1);
-    if (0 == nadd) {
+    if (0 == nadd || add_host) {
         return PMIX_SUCCESS;
     }
     if (!have_gid && PRTE_INVALID_GID == rgid) {
@@ -1360,13 +1367,21 @@ void prte_ras_base_modify(int fd, short args, void *cbdata)
      * judged here unless a scheduler is to decide it. A host naming an
      * account to reach it as is refused from anyone, and before a scheduler
      * is asked: the DVM runs no daemon as another user, so it would only
-     * refuse the grant once the scheduler had made it. */
+     * refuse the grant once the scheduler had made it.
+     *
+     * A NEW or EXTEND that a resource manager grants in the DVM's own name -
+     * every scheduler-owned module but ras/pmix, which hands the request to
+     * a scheduler along with who asked - is judged by the same rule whether
+     * or not it names hosts: the nodes it is served with join the DVM, and
+     * the allocation is the DVM's, not the requester's. */
     {
-        bool files, user, named, activate = false;
+        bool files, user, named, as_dvm, activate = false;
 
 #if defined(PMIX_ALLOC_ACTIVATE)
         activate = (PMIX_ALLOC_ACTIVATE == req->allocdir);
 #endif
+        as_dvm = (PMIX_ALLOC_NEW == req->allocdir || PMIX_ALLOC_EXTEND == req->allocdir) &&
+                 prte_ras_base.scheduler_owned && !ras_base_scheduler_decides();
         named = ras_base_names_hosts(req, &files, &user);
         if (user) {
             prte_show_help_proc(&req->tproc, "help-ras-base.txt",
@@ -1375,12 +1390,13 @@ void prte_ras_base_modify(int fd, short args, void *cbdata)
             req->pstatus = PMIX_ERR_BAD_PARAM;
             goto respond;
         }
-        if (named && (activate || !ras_base_scheduler_decides()) &&
+        if (((named && (activate || !ras_base_scheduler_decides())) || as_dvm) &&
             !prte_pmix_server_grow_permitted(&req->tproc, req->info, req->ninfo)) {
             prte_show_help_proc(&req->tproc, "help-ras-base.txt",
                                 "ras-base:grow-not-permitted", true,
                                 PMIx_Alloc_directive_string(req->allocdir),
-                                files ? "a file of hosts" : "hosts");
+                                named ? (files ? "a file of hosts" : "hosts")
+                                      : "an allocation the DVM is to be granted");
             req->pstatus = PMIX_ERR_NO_PERMISSIONS;
             goto respond;
         }
@@ -1395,6 +1411,36 @@ void prte_ras_base_modify(int fd, short args, void *cbdata)
             prte_show_help_proc(&req->tproc, "help-ras-base.txt",
                                 "ras-base:release-not-permitted", true, what);
             req->pstatus = PMIX_ERR_NO_PERMISSIONS;
+            goto respond;
+        }
+    }
+
+    /* A request names its allocation, the nodes it means, and the user and
+     * group it is for, once: the paths after this - and the scheduler the
+     * request is passed to - read whichever entry they look for first or
+     * last, and must all read the same one */
+    {
+        static const char *const once[] = {PMIX_ALLOC_ID, PMIX_ALLOC_NODE_LIST,
+                                           PMIX_ALLOC_UID, PMIX_ALLOC_GID, NULL};
+        const char *repeated = NULL;
+        size_t k, count;
+
+        for (k = 0; NULL == repeated && NULL != once[k]; k++) {
+            count = 0;
+            for (size_t n = 0; n < req->ninfo; n++) {
+                if (PMIx_Check_key(req->info[n].key, once[k])) {
+                    ++count;
+                }
+            }
+            if (1 < count) {
+                repeated = once[k];
+            }
+        }
+        if (NULL != repeated) {
+            prte_show_help_proc(&req->tproc, "help-ras-base.txt",
+                                "ras-base:key-repeated", true,
+                                PMIx_Alloc_directive_string(req->allocdir), repeated);
+            req->pstatus = PMIX_ERR_BAD_PARAM;
             goto respond;
         }
     }
@@ -1589,10 +1635,26 @@ void prte_ras_base_shrink_complete(prte_shrink_campaign_t *campaign)
  * A node lists procs that exited earlier until their whole job terminates, so
  * without the RECORDED test the release of an idle node would abort a healthy
  * job.  Runs before prte_plm_base_reset_dvm_node(), which can drop the map's
- * last reference to the node. */
+ * last reference to the node.
+ *
+ * Then every application proc the node still lists - the ones just killed
+ * and the ones that finished earlier alike - is taken off it, and the node
+ * out of each job's map once the job has nothing left there
+ * (prte_state_base_recover_resources).  Keeping a finished proc on the node
+ * until its job ends is right while the node is in the DVM, because its
+ * daemon reports the job's procs in one message when they are all done.  It
+ * is wrong once the node leaves: the job's map would still place the proc
+ * there, and every daemon that later joins is told of the job through that
+ * map - so a daemon started on the same node again took the proc for its own
+ * and registered it as a local client of a job it had been told has none
+ * there, and with no daemon on the node at all the job could not be read
+ * back.  The slot the proc held would also stay counted against the node.
+ * Recovery is idempotent, so the errmgr's own recovery of a killed proc in a
+ * recoverable job finds nothing left to do. */
 static void release_node_procs(prte_node_t *node)
 {
     prte_proc_t *proc;
+    prte_job_t *jdata;
     int i;
 
     if (NULL == node || NULL == node->procs) {
@@ -1620,6 +1682,26 @@ static void release_node_procs(prte_node_t *node)
                              PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
                              PRTE_NAME_PRINT(&proc->name), node->name));
         PRTE_ACTIVATE_PROC_STATE(&proc->name, PRTE_PROC_STATE_KILLED_BY_RELEASE);
+    }
+
+    for (i = 0; i < node->procs->size; i++) {
+        proc = (prte_proc_t *) pmix_pointer_array_get_item(node->procs, i);
+        if (NULL == proc) {
+            continue;
+        }
+        if (PMIX_CHECK_NSPACE(proc->name.nspace, PRTE_PROC_MY_NAME->nspace)) {
+            continue;
+        }
+        jdata = prte_get_job_data_object(proc->name.nspace);
+        if (NULL == jdata) {
+            continue;
+        }
+        PMIX_OUTPUT_VERBOSE((2, prte_ras_base_framework.framework_output,
+                             "%s ras:base:shrink recovering proc %s from node %s",
+                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
+                             PRTE_NAME_PRINT(&proc->name), node->name));
+        /* may release proc: it is not touched again */
+        prte_state_base_recover_resources(jdata, proc);
     }
 }
 
@@ -3886,7 +3968,7 @@ int prte_ras_base_add_hosts(prte_job_t *jdata)
         PMIx_Argv_free(addhosts);
     }
     /* add this request to our local request tracker array */
-    req->local_index = pmix_pointer_array_add(&prte_pmix_server_globals.local_reqs, req);
+    prte_pmix_server_req_track(req, PRTE_PMIX_SERVER_REQ_LOCAL);
 
     // pass this to the RAS framework for handling
     prte_event_set(prte_event_base, &req->ev, -1, PRTE_EV_WRITE, prte_ras_base_modify, req);
@@ -4072,7 +4154,7 @@ int prte_ras_base_spawn_alloc(prte_job_t *jdata, bool *posted)
     req->jdata = jdata;
     req->cbdata = jdata;
     req->infocbfunc = spawn_alloc_complete;
-    req->local_index = pmix_pointer_array_add(&prte_pmix_server_globals.local_reqs, req);
+    prte_pmix_server_req_track(req, PRTE_PMIX_SERVER_REQ_LOCAL);
 
     /* Note what is NOT done here: the job is not parked in the cache and the
      * DVM is not marked un-ready.  The request itself is what holds the job
@@ -4171,7 +4253,7 @@ int prte_ras_base_release_spawn_alloc(prte_job_t *jdata, const char *alloc_id)
     req->jdata = jdata;
     req->cbdata = jdata;
     req->infocbfunc = spawn_alloc_release_complete;
-    req->local_index = pmix_pointer_array_add(&prte_pmix_server_globals.local_reqs, req);
+    prte_pmix_server_req_track(req, PRTE_PMIX_SERVER_REQ_LOCAL);
 
     prte_event_set(prte_event_base, &req->ev, -1, PRTE_EV_WRITE, prte_ras_base_modify, req);
     PMIX_POST_OBJECT(req);

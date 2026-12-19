@@ -113,8 +113,12 @@ gid_t prte_pmix_server_requester_gid(const pmix_info_t *info, size_t ninfo)
         }
     }
     /* the group of whichever process prte_pmix_server_requester_uid
-     * attributes the request to - so the two always describe one process */
-    if (have_id && have_origin && prte_pmix_server_relay_permitted((uid_t) id, (uid_t) origin)) {
+     * attributes the request to - so the two always describe one process.
+     * A relay that may speak only for itself is its own uid, and its group
+     * the one PMIx established for it: naming its own uid as the origin
+     * claims nothing, but it could name any group */
+    if (have_id && have_origin && prte_pmix_server_privileged((uid_t) id) &&
+        prte_pmix_server_relay_permitted((uid_t) id, (uid_t) origin)) {
         return have_ogid ? (gid_t) ogid : PRTE_INVALID_GID;
     }
     return have_gid ? (gid_t) gid : PRTE_INVALID_GID;
@@ -552,16 +556,62 @@ bool prte_pmix_server_request_permitted(const pmix_proc_t *requestor, const pmix
 bool prte_pmix_server_parent_permitted(const pmix_proc_t *requestor, const pmix_info_t *info,
                                        size_t ninfo, const pmix_proc_t *parent)
 {
+    uid_t uid;
+
     /* naming a process of one's own job as the parent is naming oneself */
     if (NULL != requestor && !PMIX_NSPACE_INVALID(parent->nspace) &&
         PMIX_CHECK_NSPACE(parent->nspace, requestor->nspace)) {
         return true;
     }
-    /* anything else is acting for the parent's job - and a job not known
-     * here is one we cannot judge, which the request_permitted rule refuses
-     * to all but root, our own user and ourselves */
-    return prte_pmix_server_request_permitted(requestor, info, ninfo,
-                                              prte_get_job_data_object(parent->nspace));
+    /* the DVM itself - the only one that names a parent other than the
+     * requester (prte_pmix_xfer_job_info) */
+    if (NULL != requestor && PMIX_CHECK_PROCID_STRICT(requestor, PRTE_PROC_MY_NAME)) {
+        return true;
+    }
+    /* anything else makes the job the parent's, and run as the parent
+     * job's owner - so it is for that owner, root and our own user. A job
+     * not known here is one we cannot judge, which admits only the last
+     * two */
+    if (!prte_pmix_server_requester_uid(info, ninfo, &uid)) {
+        return false;
+    }
+    return prte_pmix_server_job_owner_permitted(uid, prte_get_job_data_object(parent->nspace));
+}
+
+/* May a user act as a job's owner - take one of its ranks, or be the parent
+ * of a job of its? The owner, root and our own user. A job's access list
+ * grants access to the job, which is a different thing: what is done as the
+ * job is done with its owner's identity, and on a root DVM as its owner. */
+bool prte_pmix_server_job_owner_permitted(uid_t uid, prte_job_t *jdata)
+{
+    if (prte_pmix_server_privileged(uid)) {
+        return true;
+    }
+    if (NULL == jdata || PRTE_INVALID_UID == uid) {
+        return false;
+    }
+    return (uid == prte_pmix_server_job_owner(jdata));
+}
+
+/* The scheduler's name, and only its own: the scheduler connects to the
+ * master alone (_toolconn() refuses the role at any other daemon), and the
+ * master refuses every other connection that claims its namespace, at the
+ * master or relayed by another daemon, and every relayed request made in
+ * that namespace (pmix_server_sched). So on the master a requester of that
+ * name is the scheduler's own connection. Compared strictly: an empty
+ * namespace or a wildcard rank is a wildcard to PMIX_CHECK_PROCID, and
+ * there may be no scheduler at all. */
+bool prte_pmix_server_scheduler_nspace(const char *nspace)
+{
+    return (NULL != nspace &&
+            !PMIX_NSPACE_INVALID(prte_pmix_server_globals.scheduler.nspace) &&
+            PMIX_CHECK_NSPACE_STRICT(prte_pmix_server_globals.scheduler.nspace, nspace));
+}
+
+bool prte_pmix_server_is_scheduler(const pmix_proc_t *proc)
+{
+    return (NULL != proc && prte_pmix_server_scheduler_nspace(proc->nspace) &&
+            proc->rank == prte_pmix_server_globals.scheduler.rank);
 }
 
 bool prte_pmix_server_dvm_permitted(const pmix_proc_t *requestor, const pmix_info_t *info,
@@ -569,11 +619,8 @@ bool prte_pmix_server_dvm_permitted(const pmix_proc_t *requestor, const pmix_inf
 {
     uid_t uid;
 
-    /* the scheduler - only if there IS one: an empty nspace is
-     * PMIX_CHECK_PROCID's wildcard */
-    if (NULL != requestor &&
-        !PMIX_NSPACE_INVALID(prte_pmix_server_globals.scheduler.nspace) &&
-        PMIX_CHECK_PROCID(&prte_pmix_server_globals.scheduler, requestor)) {
+    /* the scheduler - see prte_pmix_server_is_scheduler */
+    if (prte_pmix_server_is_scheduler(requestor)) {
         return true;
     }
     if (!prte_pmix_server_requester_uid(info, ninfo, &uid)) {
@@ -618,11 +665,8 @@ bool prte_pmix_server_grow_permitted(const pmix_proc_t *requestor, const pmix_in
 {
     uid_t uid;
 
-    /* the scheduler - only if there IS one: an empty nspace is
-     * PMIX_CHECK_PROCID's wildcard */
-    if (NULL != requestor &&
-        !PMIX_NSPACE_INVALID(prte_pmix_server_globals.scheduler.nspace) &&
-        PMIX_CHECK_PROCID(&prte_pmix_server_globals.scheduler, requestor)) {
+    /* the scheduler - see prte_pmix_server_is_scheduler */
+    if (prte_pmix_server_is_scheduler(requestor)) {
         return true;
     }
     if (!prte_pmix_server_requester_uid(info, ninfo, &uid)) {
@@ -784,11 +828,8 @@ static bool session_requester_permitted(prte_session_t *session, const pmix_proc
     }
     /* the scheduler manages every session - it said so when it connected,
      * and requestor is who PMIx says is asking, not a PMIX_REQUESTOR the
-     * request names for itself. Only if there IS one: an empty nspace is
-     * PMIX_CHECK_NSPACE's wildcard */
-    if (NULL != requestor &&
-        !PMIX_NSPACE_INVALID(prte_pmix_server_globals.scheduler.nspace) &&
-        PMIX_CHECK_PROCID(&prte_pmix_server_globals.scheduler, requestor)) {
+     * request names for itself */
+    if (prte_pmix_server_is_scheduler(requestor)) {
         return true;
     }
     if (!prte_pmix_server_requester_uid(info, ninfo, &uid)) {

@@ -242,6 +242,19 @@ AC_DEFUN([PRTE_CHECK_PMIX],[
                        [$prte_pmix_have_group_ft],
                        [Whether PMIx supports the group fault-tolerance feature set, including the PMIX_GROUP_CANCEL host operation])
 
+    # --dvm-user passes PMIX_SERVER_UID, which a PMIx without it cannot
+    # honor: there the option is still accepted on the command line, and
+    # refused with an error saying why
+    AC_MSG_CHECKING([for PMIx support of naming the server's user])
+    PRTE_CHECK_PMIX_CAP([SERVER_UID],
+                        [AC_MSG_RESULT([yes])
+                         prte_pmix_have_server_uid=1],
+                        [AC_MSG_RESULT([no])
+                         prte_pmix_have_server_uid=0])
+    AC_DEFINE_UNQUOTED([PRTE_PMIX_HAVE_SERVER_UID],
+                       [$prte_pmix_have_server_uid],
+                       [Whether PMIx supports PMIX_SERVER_UID, the user a tool requires its server to run as])
+
     # Who may act on a job or a session is decided from the requester's
     # identity, which PMIx names on every up-call, and by PMIx's own access
     # rule - so both are required. Every PMIx release at or above the
@@ -432,24 +445,6 @@ AC_DEFUN([PRTE_CHECK_PMIX],[
                        [$prte_pmix_iof_deliver_local],
                        [Whether PMIx honors PMIX_IOF_LOCAL_OUTPUT on an IOF delivery])
 
-    dnl The iof has always had the shape of XON/XOFF back-pressure on stdin -
-    dnl a daemon whose stdin sink passes PRTE_IOF_MAX_INPUT_BUFFERS tells the
-    dnl HNP so - but the HNP could not act on it.  Stdin originates in a PMIx
-    dnl server's read of its own stdin or in a tool's PMIx_IOF_push, and until
-    dnl PMIx grew PMIx_server_IOF_flow_control there was no way to stop either
-    dnl at the source: a refusal anywhere would have dropped bytes rather than
-    dnl slowed the producer.  Without this the HNP consumes the message and
-    dnl the daemon's sink simply queues, bounded only by iof_base_output_limit.
-    AC_MSG_CHECKING([for PMIx IOF stdin flow control])
-    PRTE_CHECK_PMIX_CAP([IOF_FLOW_CONTROL],
-                        [AC_MSG_RESULT([yes])
-                         prte_pmix_iof_flow_control=1],
-                        [AC_MSG_RESULT([no])
-                         prte_pmix_iof_flow_control=0])
-    AC_DEFINE_UNQUOTED([PRTE_PMIX_IOF_FLOW_CONTROL],
-                       [$prte_pmix_iof_flow_control],
-                       [Whether PMIx supports PMIx_server_IOF_flow_control])
-
     dnl A daemon retires each of its clients with the PMIx server as the
     dnl client terminates. Against a PMIx that does not take a deregistered
     dnl client out of its job's collectives, doing that before the server has
@@ -465,6 +460,21 @@ AC_DEFUN([PRTE_CHECK_PMIX],[
     AC_DEFINE_UNQUOTED([PRTE_PMIX_DEREG_DEPARTS],
                        [$prte_pmix_dereg_departs],
                        [Whether PMIx_server_deregister_client takes the rank out of its job's collectives])
+
+    dnl PMIX_SERVER_RNDZ_DEFER: a server told it shares its node with another
+    dnl server of its namespace leaves the rendezvous files by namespace and
+    dnl session to that one. The HNP needs it when ras_base_launch_orted_on_hn
+    dnl puts a daemon beside it; without it that daemon cannot start there,
+    dnl finding the names held.
+    AC_MSG_CHECKING([for PMIx rendezvous-file deferral])
+    PRTE_CHECK_PMIX_CAP([RNDZ_DEFER],
+                        [AC_MSG_RESULT([yes])
+                         prte_pmix_rndz_defer=1],
+                        [AC_MSG_RESULT([no])
+                         prte_pmix_rndz_defer=0])
+    AC_DEFINE_UNQUOTED([PRTE_PMIX_RNDZ_DEFER],
+                       [$prte_pmix_rndz_defer],
+                       [Whether PMIx_server_init takes PMIX_SERVER_RNDZ_DEFER])
 
     dnl PMIx_server_register_nspace takes PMIX_NSPACE_UPDATE set true as an
     dnl update to a namespace it already holds. Without the capability, an

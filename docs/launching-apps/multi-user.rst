@@ -10,6 +10,21 @@ other users' tools connect, to the daemon on any node of the DVM::
 
    prte --prtemca prte_pmix_no_foreign_tools 0 ...
 
+Each user's tool must also agree to connect to it. A tool connects only
+to a DVM run by its own user, or by a user the site names in PMIx's
+``ptl_base_server_access`` parameter, and never to one run by root,
+unless it is told to. A user tells ``prun``, ``pterm`` and ``prterun
+--dvm`` with ``--dvm-user``, naming the user the DVM runs as::
+
+   prun --dvm-user root -n 4 ./a.out
+
+Without it, a tool that reaches a DVM run by root refuses it, and says
+that the server runs as uid 0. A program that is itself a PMIx tool
+asks the same thing by giving ``PMIX_SERVER_UID`` to
+``PMIx_tool_init``. A site whose shared DVM always runs as root can
+instead name root for all its users, with ``users=root`` in
+``ptl_base_server_access``, so that no one has to ask.
+
 What a tool of another user may then do - signal a job, read its output,
 query it - is decided by the job's owner and its access list (see the
 ``users=`` and ``groups=`` runtime options, ``prterun --help
@@ -90,6 +105,33 @@ command line, in a hostfile, a rankfile, a hostfile of hosts to add, or
 the node list of an allocation or session; such a request is refused,
 whoever makes it. A host name may contain only letters, digits, ``.``,
 ``-`` and ``_``.
+
+Who may add processes to a job
+------------------------------
+
+``PMIx_Spawn`` with ``PMIX_SPAWN_ADD_TO_NSPACE`` adds processes to a job
+that is running instead of starting a new one. The request need not come
+from the job itself: a tool started by the job's owner - a workflow
+manager, or a controller resizing an elastic application - may add
+processes to the job just as ``prun`` asks for a job to be started. The
+request is accepted from:
+
+* a process of the job itself;
+* any process or tool running as the user the job belongs to; and
+* root and the DVM's own user, as for the DVM's other privileged
+  requests.
+
+Anyone else is refused with ``PMIX_ERR_NO_PERMISSIONS``, and the job is
+left as it was. A tool of another user can make the request
+at all only where the DVM accepts other users' tools (see above).
+
+The job must be an application job whose processes have all been started
+and that has not begun to terminate; otherwise the request is refused with
+``PMIX_ERR_NOT_FOUND``. The added processes join the job's session and are
+placed, ranked and bound as the job's own were, unless the request gives
+directives of its own (``PMIX_MAPBY``, ``PMIX_RANKBY``, ``PMIX_BINDTO``,
+``PMIX_PPR``), which apply to the added processes only. ``PMIx_Spawn``
+returns the job's own namespace once all of them are running.
 
 Whom an allocation is for
 -------------------------

@@ -173,6 +173,7 @@ static void peer_cons(prte_oob_tcp_peer_t *peer)
     PMIX_CONSTRUCT(&peer->addrs, pmix_list_t);
     peer->active_addr = NULL;
     peer->state = MCA_OOB_TCP_UNCONNECTED;
+    peer->epoch = 0;
     peer->established = false;
     peer->ever_connected = false;
     peer->num_retries = 0;
@@ -180,6 +181,7 @@ static void peer_cons(prte_oob_tcp_peer_t *peer)
     PMIX_CONSTRUCT(&peer->send_queue, pmix_list_t);
     peer->send_msg = NULL;
     peer->recv_msg = NULL;
+    peer->reasm = NULL;
     peer->send_ev_active = false;
     peer->recv_ev_active = false;
     memset(&peer->hshake, 0, sizeof(peer->hshake));
@@ -215,6 +217,7 @@ static void peer_des(prte_oob_tcp_peer_t *peer)
         PMIX_RELEASE(peer->send_msg);
     }
     PMIX_LIST_DESTRUCT(&peer->send_queue);
+    prte_oob_tcp_recv_reset(peer);
     prte_oob_tcp_handshake_clear(&peer->hshake);
     prte_secure_zero(&peer->msgauth, sizeof(peer->msgauth));
     PMIX_DESTRUCT(&peer->lock);

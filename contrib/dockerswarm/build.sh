@@ -536,13 +536,25 @@ build_linux() {
                 PMIX_PREFIX=/opt/prte/pmix
                 echo ">>>> PMIx commit: $(git -C "$pmix_srcdir" log -1 \
                         --format="%h %cs %s" 2>/dev/null || echo "(no git metadata)")"
-                # a managed checkout is reset --hard on every run, which can
-                # leave configure older than what it is generated from
+                # A managed checkout is reset --hard on every run, which can
+                # leave configure older than what it is generated from.  A
+                # timestamp on configure.ac is not enough to tell: autogen.pl
+                # also lists the MCA components it finds, so a commit that
+                # adds one (ptl/usock in PMIx) needs autogen while touching no
+                # configure.ac, and configure then refuses a component it was
+                # never told exists.  So autogen again whenever the commit
+                # changes, recorded outside the tree a reset would touch.
+                pmix_head=$(git -C "$pmix_srcdir" rev-parse HEAD 2>/dev/null || true)
+                pmix_stamp=/opt/prte/.pmix-autogen-head
                 if [ -w "$pmix_srcdir" ] && \
                    { [ ! -x "$pmix_srcdir/configure" ] || \
-                     [ "$pmix_srcdir/configure.ac" -nt "$pmix_srcdir/configure" ]; }; then
+                     [ "$pmix_srcdir/configure.ac" -nt "$pmix_srcdir/configure" ] || \
+                     { [ "$pmix_srcdir" = /opt/prte/pmix-src ] && \
+                       [ "$(cat "$pmix_stamp" 2>/dev/null)" != "$pmix_head" ]; }; }; then
                     echo ">>>> autogen.pl in $pmix_srcdir"
-                    ( cd "$pmix_srcdir" && ./autogen.pl )
+                    rm -f "$pmix_stamp"
+                    ( cd "$pmix_srcdir" && ./autogen.pl ) || exit 2
+                    [ "$pmix_srcdir" = /opt/prte/pmix-src ] && echo "$pmix_head" > "$pmix_stamp"
                 fi
                 mkdir -p /opt/prte/vpath-linux-pmix && cd /opt/prte/vpath-linux-pmix
                 pmix_args="--prefix=$PMIX_PREFIX"
@@ -838,6 +850,16 @@ build_linux() {
             echo ">>>> dynamic (PMIx_Spawn) test client"
             gcc ${asan_cflags:-} -O0 -g -o /opt/prte/prte/bin/dynamic \
                 /prrte-src/examples/dynamic.c -I/prrte-src/examples \
+                -I"$PMIX_PREFIX/include" -L"$PMIX_PREFIX/lib" -Wl,-rpath,"$PMIX_PREFIX/lib" -lpmix
+
+            # spawn_grow: the PMIx_Spawn example that adds processes to the
+            # running job of the process asking (PMIX_SPAWN_ADD_TO_NSPACE).
+            # The added processes have to be able to land on nodes the job
+            # did not use before, and the answer has to reach a requester on
+            # a node other than the master -- neither exists on one host.
+            echo ">>>> spawn_grow (grow a running job) test client"
+            gcc ${asan_cflags:-} -O0 -g -o /opt/prte/prte/bin/spawn_grow \
+                /prrte-src/examples/spawn_grow.c -I/prrte-src/examples \
                 -I"$PMIX_PREFIX/include" -L"$PMIX_PREFIX/lib" -Wl,-rpath,"$PMIX_PREFIX/lib" -lpmix
 
             # sessionctrl: the PMIx_Session_control example shipped in this

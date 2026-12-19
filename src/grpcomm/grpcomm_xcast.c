@@ -31,6 +31,7 @@
 #include "src/prted/pmix/pmix_server_internal.h"
 #include "src/mca/errmgr/errmgr.h"
 #include "src/rml/rml.h"
+#include "src/rml/oob/oob.h"
 #include "src/mca/state/state.h"
 #include "src/util/name_fns.h"
 #include "src/util/nidmap.h"
@@ -124,6 +125,16 @@ typedef struct {
     size_t nexpected;
     // # children confirmed completed
     size_t nreported;
+    /* The daemons whose ack this round still awaits: those it was forwarded
+     * to, or polled for an ack, since the round began (awaited_add), less
+     * those that have acked (awaited_take).  An ack counts only from one of
+     * them, and only once - the round's id alone says nothing of who sent
+     * it.  Not "our children now": a grow can move a child under a new
+     * daemon without opening a round, and its ack for an op sent before the
+     * grow is still owed to us. */
+    pmix_rank_t *awaited;
+    size_t nawaited;
+    size_t awaited_size;
     // track which acks are valid by order of faults reported from HNP
     pmix_rank_t ack_id_up;
     pmix_rank_t ack_id_down;
@@ -175,6 +186,10 @@ static void finish_op(op_t *op);
 static void drive_completions(void);
 // Give up on this op's exchange and get the payload the tree way
 static void tree_whole_forward(op_t *op);
+/* Whose ack the op's current round awaits - see op_t.awaited */
+static void awaited_clear(op_t *op);
+static void awaited_add(op_t *op, pmix_rank_t rank);
+static bool awaited_take(op_t *op, pmix_rank_t rank);
 /* Who this daemon relays to, and who relays to it, in a given tree - see the
  * definitions for why the two trees answer differently. */
 static void topo_children(prte_grpcomm_topology_t topo, pmix_rank_t **children,
@@ -209,6 +224,195 @@ static int pack_msg     (pmix_data_buffer_t* buffer, op_t* op);
 static int unpack_msg   (pmix_data_buffer_t* buffer, op_t* op);
 static int pack_bool    (pmix_data_buffer_t* buffer, bool* boolean);
 static int unpack_bool  (pmix_data_buffer_t* buffer, bool* boolean);
+
+/* Compressed in pieces.
+ *
+ * PMIx compresses into a blob whose length prefix is four bytes, and refuses
+ * an input of 4 GiB or more; and a receiver refuses a blob claiming more than
+ * its pcompress_base_max_size.  So the payload is compressed a piece at a
+ * time, each piece no larger than the smaller of PIECE_MAX and that limit -
+ * read from PMIx here, so the two agree - and what travels is a piece list:
+ *
+ *     uint64  the payload's length
+ *     uint32  the number of pieces
+ *     per piece: bool  whether it is compressed
+ *                byte object  its bytes, compressed or as they were
+ *
+ * A piece that does not shrink travels as it was.  If none shrinks the list
+ * is not made at all, and the payload travels whole, as before.  The deflate
+ * window is 32 KB, so a 64 MiB piece costs nothing in ratio against one
+ * pass. */
+#define PIECE_MAX ((size_t) 64 * 1024 * 1024)
+size_t prte_grpcomm_xcast_piece_size = 0;
+
+static size_t piece_size(void)
+{
+    size_t *limit = NULL;
+    int idx;
+
+    if (0 < prte_grpcomm_xcast_piece_size) {
+        return prte_grpcomm_xcast_piece_size;
+    }
+    idx = pmix_mca_base_var_find("pmix", "pcompress", "base", "max_size");
+    if (0 <= idx && PMIX_SUCCESS == pmix_mca_base_var_get_value(idx, &limit, NULL, NULL) &&
+        NULL != limit && 0 < *limit && *limit < PIECE_MAX) {
+        return *limit;
+    }
+    return PIECE_MAX;
+}
+
+bool prte_grpcomm_xcast_compress(const uint8_t *raw, size_t len, pmix_byte_object_t *out)
+{
+    pmix_data_buffer_t list;
+    pmix_byte_object_t bo;
+    size_t piece = piece_size(), off, n;
+    uint64_t total = (uint64_t) len;
+    uint32_t npieces;
+    bool any = false, zipped;
+    pmix_status_t rc;
+
+    if (0 == len || UINT32_MAX < (len + piece - 1) / piece) {
+        return false;
+    }
+    npieces = (uint32_t) ((len + piece - 1) / piece);
+    PMIX_DATA_BUFFER_CONSTRUCT(&list);
+    rc = PMIx_Data_pack(NULL, &list, &total, 1, PMIX_UINT64);
+    if (PMIX_SUCCESS == rc) {
+        rc = PMIx_Data_pack(NULL, &list, &npieces, 1, PMIX_UINT32);
+    }
+    for (off = 0; PMIX_SUCCESS == rc && off < len; off += n) {
+        n = (len - off < piece) ? len - off : piece;
+        PMIX_BYTE_OBJECT_CONSTRUCT(&bo);
+        zipped = PMIx_Data_compress(raw + off, n, (uint8_t **) &bo.bytes, &bo.size);
+        if (zipped) {
+            any = true;
+        } else {
+            /* as it was - pointed at, not copied, and not freed below */
+            bo.bytes = (char *) (raw + off);
+            bo.size = n;
+        }
+        rc = PMIx_Data_pack(NULL, &list, &zipped, 1, PMIX_BOOL);
+        if (PMIX_SUCCESS == rc) {
+            rc = PMIx_Data_pack(NULL, &list, &bo, 1, PMIX_BYTE_OBJECT);
+        }
+        if (zipped) {
+            PMIX_BYTE_OBJECT_DESTRUCT(&bo);
+        }
+    }
+    if (PMIX_SUCCESS != rc || !any) {
+        if (PMIX_SUCCESS != rc) {
+            PMIX_ERROR_LOG(rc);
+        }
+        PMIX_DATA_BUFFER_DESTRUCT(&list);
+        return false;
+    }
+    rc = PMIx_Data_unload(&list, out);
+    PMIX_DATA_BUFFER_DESTRUCT(&list);
+    if (PMIX_SUCCESS != rc) {
+        PMIX_ERROR_LOG(rc);
+        return false;
+    }
+    return true;
+}
+
+int prte_grpcomm_xcast_decompress(const pmix_byte_object_t *in, pmix_byte_object_t *out)
+{
+    pmix_data_buffer_t list;
+    pmix_byte_object_t bo, piece;
+    uint64_t total;
+    uint32_t npieces, i;
+    size_t off = 0, room = 0, limit;
+    int32_t cnt;
+    bool zipped;
+    char *dest = NULL, *grown;
+    pmix_status_t rc;
+    int ret = PRTE_ERR_UNPACK_FAILURE;
+
+    /* read the list in place: it is not ours to free */
+    PMIX_DATA_BUFFER_CONSTRUCT(&list);
+    list.base_ptr = in->bytes;
+    list.unpack_ptr = in->bytes;
+    list.pack_ptr = in->bytes + in->size;
+    list.bytes_allocated = list.bytes_used = in->size;
+
+    cnt = 1;
+    rc = PMIx_Data_unpack(NULL, &list, &total, &cnt, PMIX_UINT64);
+    if (PMIX_SUCCESS == rc) {
+        cnt = 1;
+        rc = PMIx_Data_unpack(NULL, &list, &npieces, &cnt, PMIX_UINT32);
+    }
+    /* The length must be one the pieces can make up: each holds at most a
+     * piece of the sender's size, which is at most PIECE_MAX, and a packed
+     * piece takes at least three bytes - its flag, a length PMIx packs in as
+     * little as one, and a byte of data, since an empty piece is refused -
+     * so the list cannot hold more pieces than a third of its bytes.  It must also be one this daemon would unpack, if it has a
+     * limit.  None of that is a promise the pieces keep, so the payload is
+     * not allocated at its declared length: it grows as pieces arrive. */
+    limit = prte_oob_tcp_msg_limit();
+    if (PMIX_SUCCESS != rc || 0 == total || 0 == npieces || npieces > in->size / 3 ||
+        total > (uint64_t) npieces * PIECE_MAX || total > (uint64_t) SIZE_MAX ||
+        (0 < limit && total > (uint64_t) limit)) {
+        goto done;
+    }
+    for (i = 0; i < npieces; i++) {
+        cnt = 1;
+        rc = PMIx_Data_unpack(NULL, &list, &zipped, &cnt, PMIX_BOOL);
+        if (PMIX_SUCCESS != rc) {
+            goto done;
+        }
+        PMIX_BYTE_OBJECT_CONSTRUCT(&bo);
+        cnt = 1;
+        rc = PMIx_Data_unpack(NULL, &list, &bo, &cnt, PMIX_BYTE_OBJECT);
+        if (PMIX_SUCCESS != rc) {
+            PMIX_BYTE_OBJECT_DESTRUCT(&bo);
+            goto done;
+        }
+        if (zipped) {
+            PMIX_BYTE_OBJECT_CONSTRUCT(&piece);
+            if (!PMIx_Data_decompress((uint8_t *) bo.bytes, bo.size, (uint8_t **) &piece.bytes,
+                                      &piece.size)) {
+                PMIX_BYTE_OBJECT_DESTRUCT(&bo);
+                goto done;
+            }
+            PMIX_BYTE_OBJECT_DESTRUCT(&bo);
+            bo = piece;
+        }
+        if (0 == bo.size || PIECE_MAX < bo.size || bo.size > (size_t) total - off) {
+            PMIX_BYTE_OBJECT_DESTRUCT(&bo);
+            goto done;
+        }
+        if (bo.size > room - off) {
+            /* double what has arrived, never past the declared length */
+            room = (off + bo.size > (size_t) total / 2) ? (size_t) total
+                                                        : 2 * (off + bo.size);
+            grown = (char *) realloc(dest, room);
+            if (NULL == grown) {
+                PMIX_BYTE_OBJECT_DESTRUCT(&bo);
+                ret = PRTE_ERR_OUT_OF_RESOURCE;
+                goto done;
+            }
+            dest = grown;
+        }
+        memcpy(dest + off, bo.bytes, bo.size);
+        off += bo.size;
+        PMIX_BYTE_OBJECT_DESTRUCT(&bo);
+    }
+    if (off == (size_t) total) {
+        out->bytes = dest;
+        out->size = off;
+        dest = NULL;
+        ret = PRTE_SUCCESS;
+    }
+
+done:
+    free(dest);
+    list.base_ptr = NULL;
+    list.unpack_ptr = NULL;
+    list.pack_ptr = NULL;
+    list.bytes_allocated = list.bytes_used = 0;
+    PMIX_DATA_BUFFER_DESTRUCT(&list);
+    return ret;
+}
 
 int prte_grpcomm_xcast(prte_rml_tag_t tag, pmix_data_buffer_t *msg){
     return prte_grpcomm_xcast_nb(tag, msg, NULL, NULL);
@@ -322,9 +526,8 @@ int prte_grpcomm_xcast_topo(prte_rml_tag_t tag, pmix_data_buffer_t *msg,
             gettimeofday(&t0, NULL);
         }
 
-        op->msg_compressed = (bool) PMIx_Data_compress(
-            (uint8_t*) msg->base_ptr, msg->bytes_used,
-            (uint8_t**) &op->msg.bytes, &op->msg.size
+        op->msg_compressed = prte_grpcomm_xcast_compress(
+            (const uint8_t*) msg->base_ptr, msg->bytes_used, &op->msg
         );
 
         if (prte_grpcomm_globals.enable_timing) {
@@ -375,6 +578,26 @@ int prte_grpcomm_xcast_topo(prte_rml_tag_t tag, pmix_data_buffer_t *msg,
         PMIx_Data_buffer_destruct(&msg_copy);
     }
 
+    /* A broadcast larger than the message limit is refused here, once,
+     * before anything is sent. The transport would refuse it on every hop -
+     * but not at the originator, whose own copy is delivered without
+     * crossing the transport and would be refused only by PMIx's unpack,
+     * after the fact. Refused here, the caller hears of it: a fence's
+     * controller fails the fence to its participants. The limit is checked
+     * against the payload as it will travel; the few bytes of framing
+     * around it are not counted. */
+    {
+        size_t limit = prte_oob_tcp_msg_limit();
+
+        if (0 < limit && op->msg.size > limit) {
+            prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-oob-tcp.txt", "msg-too-big", true,
+                           PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), "every daemon (a broadcast)",
+                           (unsigned long) op->msg.size, (unsigned long) limit);
+            PMIX_RELEASE(op);
+            return PRTE_ERR_VALUE_OUT_OF_BOUNDS;
+        }
+    }
+
     /* must push this into the event library to ensure we can
      * access framework-global data safely */
 
@@ -383,6 +606,61 @@ int prte_grpcomm_xcast_topo(prte_rml_tag_t tag, pmix_data_buffer_t *msg,
     prte_event_active(&op->ev, PRTE_EV_WRITE, 1);
 
     return PRTE_SUCCESS;
+}
+
+/* Whether the master broadcasts what `sender` relayed to it for `tag`.
+ *
+ * Every broadcast starts as a relay to the master - its own included, since
+ * begin_xcast() sends each one to PRTE_PROC_MY_HNP - and the master numbers
+ * it and sends it down the tree, where each daemon delivers it to `tag` as a
+ * message from itself.  So it is here, and only here, that who asked for a
+ * broadcast can be told apart.
+ *
+ * The master broadcasts its own to any tag.  Another daemon of this DVM, and
+ * a live one, originates only three kinds: a job-control command a local tool
+ * asked for (pmix_server_job_ctrl.c, to PRTE_RML_TAG_DAEMON), a monitor
+ * request (pmix_server_monitor.c) and an event notification
+ * (pmix_server_notify.c, pmix_server_connect.c).  The rest - wireup, the
+ * fault and revival notices, launch, file staging, IOF and the collective
+ * releases - only the master sends. */
+static bool relay_permitted(const pmix_proc_t *sender, prte_rml_tag_t msg_tag)
+{
+    if (PMIX_CHECK_PROCID_STRICT(sender, PRTE_PROC_MY_NAME)) {
+        return true;
+    }
+    if (!prte_grpcomm_live_daemon(sender)) {
+        return false;
+    }
+    return PRTE_RML_TAG_DAEMON == msg_tag || PRTE_RML_TAG_MONITOR_REQUEST == msg_tag ||
+           PRTE_RML_TAG_NOTIFICATION == msg_tag;
+}
+
+/* The tag a relay is for, read without consuming it: it follows the ack id,
+ * and unpacking only moves the buffer's read pointer, so putting the pointer
+ * back leaves the buffer as it was - with no copy of a payload that can be a
+ * whole fence's modex. */
+static bool peek_relay_tag(pmix_data_buffer_t *buffer, prte_rml_tag_t *msg_tag)
+{
+    char *mark = buffer->unpack_ptr;
+    pmix_rank_t ack_id;
+    int32_t cnt = 1;
+    bool ok;
+
+    ok = PMIX_SUCCESS == PMIx_Data_unpack(NULL, buffer, &ack_id, &cnt, PMIX_PROC_RANK);
+    cnt = 1;
+    ok = ok && PMIX_SUCCESS == PMIx_Data_unpack(NULL, buffer, msg_tag, &cnt, PRTE_RML_TAG);
+    buffer->unpack_ptr = mark;
+    return ok;
+}
+
+/* A forward or relay that cannot be read ends the DVM.  The broadcast it
+ * carries is lost to this daemon's whole subtree, and nothing will send it
+ * again: every later op retires behind it, so the stream cannot be recovered.
+ * An ack or a poll that cannot be read is only logged and dropped, as one
+ * lost with its sender would be. */
+static void forward_unreadable(void)
+{
+    PRTE_ACTIVATE_JOB_STATE(NULL, PRTE_JOB_STATE_FORCED_EXIT);
 }
 
 void prte_grpcomm_xcast_recv(
@@ -398,7 +676,10 @@ void prte_grpcomm_xcast_recv(
     signature_t sig;
     uint32_t sender_version;
     pmix_rank_t sender_span;
-    if(PMIX_SUCCESS != unpack_sig(buffer, &sig)) return;
+    if(PMIX_SUCCESS != unpack_sig(buffer, &sig)) {
+        forward_unreadable();
+        return;
+    }
     {
         /* treated like every other field of the forward - a broadcast that
          * cannot be read is lost to this daemon's whole subtree, and dropping
@@ -408,11 +689,14 @@ void prte_grpcomm_xcast_recv(
                                   &cnt, PMIX_UINT32);
         if (PMIX_SUCCESS != rc) {
             PMIX_ERROR_LOG(rc);
-            PRTE_ACTIVATE_JOB_STATE(NULL, PRTE_JOB_STATE_FORCED_EXIT);
+            forward_unreadable();
             return;
         }
     }
-    if(PMIX_SUCCESS != unpack_span(buffer, &sender_span)) return;
+    if(PMIX_SUCCESS != unpack_span(buffer, &sender_span)) {
+        forward_unreadable();
+        return;
+    }
 
     /* Ignore messages from old parents - but "parent" is a question about the
      * tree this broadcast is travelling, which is why the signature has to be
@@ -469,9 +753,23 @@ void prte_grpcomm_xcast_recv(
     bool late_joiner = !PRTE_PROC_IS_MASTER && (0 == TREE_OF(sig).op_id_inited);
 
     if(PRTE_PROC_IS_MASTER){
+        prte_rml_tag_t msg_tag;
+
         if(sig.op_id){
             // If I'm HNP, I expect sender has not assigned a global ID
             PRTE_ERROR_LOG( PRTE_ERR_DUPLICATE_MSG );
+            return;
+        }
+        /* Before it is numbered: the ids of a tree are retired strictly in
+         * order, so one handed to a relay that is then refused would hold up
+         * every broadcast after it.  A relay whose tag cannot be read is left
+         * to the unpack below, which reports it as it reports any other. */
+        if (peek_relay_tag(buffer, &msg_tag) && !relay_permitted(sender, msg_tag)) {
+            pmix_output_verbose(1, prte_grpcomm_globals.output,
+                                "%s grpcomm:xcast broadcast to tag %u relayed by %s refused: "
+                                "not a live daemon, or a tag only the master sends to",
+                                PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), (unsigned) msg_tag,
+                                PRTE_NAME_PRINT(sender));
             return;
         }
         sig.op_id = ++TREE_OF(sig).op_id_inited;
@@ -533,7 +831,10 @@ void prte_grpcomm_xcast_recv(
         sig.op_id <= TREE_OF(sig).op_id_completed;
 
     pmix_rank_t ack_id;
-    if(PMIX_SUCCESS != unpack_ack_id(buffer, &ack_id)) return;
+    if(PMIX_SUCCESS != unpack_ack_id(buffer, &ack_id)) {
+        forward_unreadable();
+        return;
+    }
 
     if(complete) {
         send_ack_to(&sig, ack_id, sender->rank);
@@ -561,6 +862,7 @@ void prte_grpcomm_xcast_recv(
         if(PMIX_SUCCESS != unpack_msg(buffer, op)){
             pmix_list_remove_item(&XCAST.ops, &op->super);
             PMIX_RELEASE(op);
+            forward_unreadable();
             return;
         }
     }
@@ -729,6 +1031,17 @@ void prte_grpcomm_xcast_ack(
         }
     } else {
         if(NULL == op || op->ack_id_down != ack_id) return;
+        /* from a daemon this round sent the op to or polled, once */
+        if (!PMIX_CHECK_NSPACE_STRICT(sender->nspace, PRTE_PROC_MY_NAME->nspace) ||
+            !awaited_take(op, sender->rank)) {
+            pmix_output_verbose(1, prte_grpcomm_globals.output,
+                                "%s grpcomm:xcast ack for op %lu on tree %d from %s, "
+                                "which this round does not await - ignored",
+                                PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
+                                (unsigned long) sig.op_id, (int) sig.topology,
+                                PRTE_NAME_PRINT(sender));
+            return;
+        }
         op->nreported++;
         if(op->nreported == op->nexpected){
             /* The subtree has reported. */
@@ -804,6 +1117,7 @@ static void release_tree_fault(op_t* op)
     /* we cannot tell a surviving child's ack from a dead one's, so nothing
      * counted before this point can be trusted - start a fresh round */
     op->ack_id_down++;
+    awaited_clear(op);
     op->replay_pending_parent = false;
     /* the news we were held for */
     op->awaiting_news = false;
@@ -937,6 +1251,12 @@ void prte_grpcomm_xcast_fault_handler(
                 op->nreported > 0 || status->promoted || status->demoted;
             if(new_ack_round) op->ack_id_down++;
             op->nreported = 0;
+            /* Nothing has been counted this round - a count would have opened
+             * a new one - so it awaits every child we have now: those replayed
+             * to or polled below, and those left alone, which still owe the
+             * ack of the forward they already hold.  A promoted daemon awaits
+             * nobody until its parent's replay has it forward again. */
+            awaited_clear(op);
 
             // If promoted, we can't begin replays yet b/c we don't know if our
             // new children have completed the same ops we have. We could end up
@@ -950,7 +1270,9 @@ void prte_grpcomm_xcast_fault_handler(
             for(size_t i = 0; i < prte_rml_base.children.size; i++){
                 if(PMIX_RANK_INVALID == children[i]){
                     continue;
-                } else if(children[i] != prev_children[i] || status->demoted){
+                }
+                awaited_add(op, children[i]);
+                if(children[i] != prev_children[i] || status->demoted){
                     // When demoted, we don't know if an old child that followed
                     // us believed for some short window to have had a different
                     // parent, which could have caused them to discard the
@@ -1198,13 +1520,14 @@ static void finish_op(op_t* op) {
             return rc;                                                 \
         }                                                              \
     }
+/* Reports and returns; what an unreadable message means is the caller's
+ * call - see forward_unreadable() */
 #define DIRECT_XCAST_UNPACK(buf, ptr, type)                            \
     {                                                                  \
         int32_t _count = 1;                                            \
         int rc = PMIx_Data_unpack(NULL, buf, ptr, &_count, type);      \
         if (PMIX_SUCCESS != rc) {                                      \
             PMIX_ERROR_LOG(rc);                                        \
-            PRTE_ACTIVATE_JOB_STATE(NULL, PRTE_JOB_STATE_FORCED_EXIT); \
             return rc;                                                 \
         }                                                              \
     }
@@ -1598,6 +1921,7 @@ static void forward_op(op_t* op){
     op->replay_pending_parent = false;
     op->nexpected = topo_n_children(op->sig.topology);
     op->nreported = 0;
+    awaited_clear(op);
 
     if (forward_should_delay(op->sig.topology)) {
         xcast_delay_caddy_t *dc = (xcast_delay_caddy_t *) calloc(1, sizeof(*dc));
@@ -1690,6 +2014,12 @@ static void forward_lost(int status, pmix_proc_t *peer,
         PRTE_ERROR_NAME(status)
     ));
 
+    /* Only a daemon this round still awaits takes a place in its count: a
+     * send of an earlier round, failing late, says nothing about this one,
+     * and one that has acked already was counted */
+    if (NULL != peer && !awaited_take(op, peer->rank)) {
+        return;
+    }
     if (0 < op->nexpected) {
         op->nexpected--;
     }
@@ -1778,6 +2108,7 @@ static void forward_payload_to(op_t* op, prte_rml_payload_t* payload,
          * the payload is still the caller's to release */
         return;
     }
+    awaited_add(op, dest);
 }
 
 static void forward_op_to(op_t* op, pmix_rank_t dest){
@@ -1899,10 +2230,7 @@ static void process_msg(op_t* op){
     pmix_data_buffer_t *msg = PMIx_Data_buffer_create();
     if(op->msg_compressed){
         pmix_byte_object_t decomp_msg = PMIX_BYTE_OBJECT_STATIC_INIT;
-        bool success = PMIx_Data_decompress(
-            (uint8_t* ) op->msg.bytes, op->msg.size,
-            (uint8_t**) &decomp_msg.bytes, &decomp_msg.size
-        );
+        bool success = (PRTE_SUCCESS == prte_grpcomm_xcast_decompress(&op->msg, &decomp_msg));
         if(!success){
             prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-prte-runtime.txt", "failed-to-uncompress",
                            true, prte_process_info.nodename);
@@ -1942,6 +2270,52 @@ static void process_msg(op_t* op){
     return;
 }
 
+static void awaited_clear(op_t *op)
+{
+    op->nawaited = 0;
+}
+
+/* A round awaits as many daemons as this one has children, so a few dozen
+ * at most: a list is all it takes. */
+static void awaited_add(op_t *op, pmix_rank_t rank)
+{
+    size_t i;
+
+    for (i = 0; i < op->nawaited; i++) {
+        if (rank == op->awaited[i]) {
+            return;
+        }
+    }
+    if (op->nawaited == op->awaited_size) {
+        size_t size = (0 == op->awaited_size) ? 8 : 2 * op->awaited_size;
+        pmix_rank_t *grown = (pmix_rank_t *) realloc(op->awaited, size * sizeof(pmix_rank_t));
+
+        if (NULL == grown) {
+            /* an ack this round cannot take would never complete the op */
+            PRTE_ERROR_LOG(PRTE_ERR_OUT_OF_RESOURCE);
+            PRTE_ACTIVATE_JOB_STATE(NULL, PRTE_JOB_STATE_FORCED_EXIT);
+            return;
+        }
+        op->awaited = grown;
+        op->awaited_size = size;
+    }
+    op->awaited[op->nawaited++] = rank;
+}
+
+/* Whether the round awaited this daemon's ack - and if so, it no longer does */
+static bool awaited_take(op_t *op, pmix_rank_t rank)
+{
+    size_t i;
+
+    for (i = 0; i < op->nawaited; i++) {
+        if (rank == op->awaited[i]) {
+            op->awaited[i] = op->awaited[--op->nawaited];
+            return true;
+        }
+    }
+    return false;
+}
+
 static void op_con(op_t* p)
 {
     /* Every field, because PMIX_NEW mallocs without zeroing - a member left
@@ -1958,6 +2332,9 @@ static void op_con(op_t* p)
     p->awaiting_news = false;
 
     p->nreported = 0;
+    p->awaited = NULL;
+    p->nawaited = 0;
+    p->awaited_size = 0;
     /* "not yet computed" - forward_op() sets the real count. Deliberately the
      * largest value rather than zero, so an op that has not been forwarded can
      * never satisfy op_ready() and retire without having been sent anywhere */
@@ -1975,6 +2352,7 @@ static void op_con(op_t* p)
 static void op_des(op_t* p)
 {
     PMIX_BYTE_OBJECT_DESTRUCT(&p->msg);
+    free(p->awaited);
 }
 PMIX_CLASS_INSTANCE(op_t, pmix_list_item_t, op_con, op_des);
 

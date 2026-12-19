@@ -208,7 +208,9 @@ processes are handed their job and rank directories as `PMIX_NSDIR` and
 `PMIX_PROCDIR` - where an MPI library keeps its shared-memory files. So
 `_check_owner()` is told the user and group the job runs as: a directory
 we just made is given to them through the descriptor it checked
-(`fchown`), still `0700`, and one already theirs is accepted. The
+(`fchown`), still `0700`, one already theirs is accepted, and one of ours
+that was already there is left ours - only `_create_dir()` making it lets
+`_check_owner()` give it away. The
 top-level directory stays ours; `open_to_foreign_tools()` gives it search
 permission only.
 A job whose directory is refused must also forget
@@ -217,10 +219,19 @@ whatever that names. Verifying the foreign-owner refusal needs a second uid,
 so it was checked in the dockerswarm image as root planting the name for the
 `ubuntu` user; a planted *symlink* is already refused by PMIx.
 
-`prte_job_session_dir_finalize()` keeps non-empty `output-*` files (that is
-what `--output file=...` wrote) and removes everything else. The
-`prte_process_info.rm_session_dirs` flag means the resource manager will clean
-up and PRRTE must not.
+`prte_job_session_dir_finalize()` keeps non-empty regular `output-*` files
+(that is what `--output file=...` wrote) and removes everything else.
+`_check_file()` looks at each with `lstat()`: the job's directories may be
+its owner's, and a link left under that name is neither kept nor followed.
+
+A job's directory is named by the part of its namespace after the last `@`
+(`PRTE_LOCAL_JOBID_PRINT`), so `_setup_job_session_dir()` refuses one that
+is empty, contains a `/`, or is `.` or `..` (`prte:session:dir:name`):
+whatever it names is given to the job's owner and destroyed recursively when
+the job ends.
+
+The `prte_process_info.rm_session_dirs` flag means the resource manager will
+clean up and PRRTE must not.
 
 ---
 
@@ -258,7 +269,7 @@ running in the DVM** — a daemon that has just joined never saw their launch
 messages and so cannot resolve their namespaces. They live beside the nidmap
 because they answer the same question, *what does the DVM currently consist
 of*, and because that message is sent on exactly the event that changes the
-answer. Three things about them:
+answer. Four things about them:
 
 - **No job whose launch message is still to come is caught up** — not the
   job being launched, and not the jobs the elastic launch fence is holding
@@ -276,6 +287,12 @@ answer. Three things about them:
   for that, and the launch message used to pack the parent vpid a second
   time alongside. It does mean this decode has to run **after** the nidmap
   in the same message, since that is what puts the nodes in the pool.
+- **A job's map places only procs that are on a node in the DVM.** The
+  catch-up tells a daemon which of a job's procs are its own by the node
+  they are on, so a proc left on a node the DVM has released would be
+  claimed by a daemon started there again. `ras/base`'s release takes every
+  proc off such a node first (`release_node_procs()`); a rank so removed, or
+  recovered from a recoverable job, is still in the job but in neither map.
 - **The decode registers each new namespace with the local PMIx server and
   does not wait.** Nothing later in the message depends on it, and no launch
   message can be about one of these jobs: every job caught up has already

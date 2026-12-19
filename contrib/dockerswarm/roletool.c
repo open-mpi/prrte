@@ -13,7 +13,7 @@
  * have, so the harness can run it as a user other than the DVM's and see
  * what it is given.
  *
- *   roletool <uri> scheduler
+ *   roletool <uri> scheduler [seconds]
  *   roletool <uri> spawn
  *   roletool <uri> parent <nspace> <rank>
  *   roletool <uri> instantiate <session-id> <hosts>
@@ -22,6 +22,7 @@
  *   roletool <uri> purge <nspace> <rank>
  *   roletool <uri> notify <nspace>
  *   roletool <uri> allocids
+ *   roletool <uri> namespaces
  *   roletool <uri> instantiate-for <session-id> <hosts> <nspace> <rank>
  *   roletool <uri> instantiate-owned <session-id> <hosts> <uid> <gid>
  *   roletool <uri> sched-instantiate <session-id> <hosts> [<uid> <gid> [cmd...]]
@@ -35,13 +36,17 @@
  *   roletool <uri> signal <signum> <nspace:rank|nspace:*>...
  *   roletool <uri> alloc-reqid <req-id> <count> <seconds>
  *   roletool <uri> alloc-extend-reqid <req-id> <time>
+ *   roletool <uri> alloc-watch <seconds>
+ *   roletool <uri> warn <alloc-id>
+ *   roletool <uri> sched-warn <alloc-id>
  *
  * It connects to the DVM by its URI rather than by rendezvous file, since a
  * DVM's rendezvous files are readable by its own user only. A <uri> of "-"
  * connects to the daemon on this node by its rendezvous file instead, which
  * is how a tool reaches a non-master daemon.
  *
- *   scheduler    connect declaring itself the DVM's scheduler, then leave
+ *   scheduler    connect declaring itself the DVM's scheduler, then leave -
+ *                after [seconds], when given, so it is the scheduler meanwhile
  *   spawn        start /bin/true, naming no parent
  *   parent       start /bin/true, naming <nspace>:<rank> as its parent
  *   instantiate  create session <session-id> holding <hosts>, with
@@ -55,6 +60,8 @@
  *   notify       raise PMIX_ERR_PROC_ABORTED across the whole DVM, naming
  *                rank 0 of <nspace> as the process affected
  *   allocids     ask which allocations the DVM holds
+ *   namespaces   ask which jobs the DVM holds (PMIX_QUERY_NAMESPACES),
+ *                leaving out this tool's own
  *   instantiate-for  create session <session-id> holding <hosts>, naming
  *                <nspace>:<rank> as the requester (PMIX_REQUESTOR)
  *   instantiate-owned  create session <session-id> holding <hosts>, naming
@@ -84,11 +91,26 @@
  *                leave after <seconds>
  *   alloc-extend-reqid  extend by PMIX_ALLOC_REQ_ID <req-id> alone, for
  *                <time>
+ *   alloc-watch  ask for a new allocation of no nodes and wait <seconds>
+ *                for an allocation-timeout warning about it
+ *   warn         raise an allocation-timeout warning
+ *                (PMIX_ALLOC_TIMEOUT_WARNING) for <alloc-id>, as the
+ *                scheduler does
+ *   sched-warn   the same, connected declaring itself the scheduler
+ *
+ * ROLETOOL_CLAIM=<nspace>:<rank> in the environment connects any other op
+ * under that name, as claim does, and reports the name it got.
+ *
+ * ROLETOOL_BLANK_ARGV=1 overwrites the tool's own argument strings with
+ * blanks before it connects, so the command line its PMIx reports
+ * (PMIX_CMD_LINE, read from /proc/self/cmdline on Linux) is nothing but
+ * separators.
  *
  * Output lines, all prefixed ROLE so the harness can grep:
  *
  *   ROLE INIT <status>
- *   ROLE NAME <nspace> <rank>    (claim: the name it connected under)
+ *   ROLE NAME <nspace> <rank>    (claim, ROLETOOL_CLAIM: the name it
+ *                                connected under)
  *   ROLE SPAWN <status>
  *   ROLE SESSION <status>
  *   ROLE TERMINATE <status>
@@ -106,6 +128,9 @@
  *   ROLE ALLOCNODES <status>
  *   ROLE SIGNAL <status>
  *   ROLE REQID-EXTEND <status>
+ *   ROLE WATCHING                (alloc-watch: the handler is in place)
+ *   ROLE WARNED <alloc-id>       (alloc-watch: a warning arrived)
+ *   ROLE WARN <status>
  *
  * Why this cannot be a unit test: what is being asked is whether the DVM
  * judges the requester by the user PMIx authenticated for its connection,
@@ -155,6 +180,39 @@ static void lock_wait(lock_t *l)
     pthread_mutex_unlock(&l->mutex);
 }
 
+#if defined(PMIX_ALLOC_TIMEOUT_WARNING)
+static void warned(size_t evhdlr_registration_id, pmix_status_t status,
+                   const pmix_proc_t *source, pmix_info_t info[], size_t ninfo,
+                   pmix_info_t *results, size_t nresults,
+                   pmix_event_notification_cbfunc_fn_t cbfunc, void *cbdata)
+{
+    size_t n;
+    const char *id = "?";
+
+    (void) evhdlr_registration_id;
+    (void) status;
+    (void) source;
+    (void) results;
+    (void) nresults;
+    for (n = 0; n < ninfo; n++) {
+        if (PMIX_CHECK_KEY(&info[n], PMIX_ALLOC_ID) && PMIX_STRING == info[n].value.type) {
+            id = info[n].value.data.string;
+        }
+    }
+    printf("ROLE WARNED %s\n", id);
+    fflush(stdout);
+    if (NULL != cbfunc) {
+        cbfunc(PMIX_EVENT_ACTION_COMPLETE, NULL, 0, NULL, NULL, cbdata);
+    }
+}
+
+static void registered(pmix_status_t status, size_t refid, void *cbdata)
+{
+    (void) refid;
+    lock_wake((lock_t *) cbdata, status);
+}
+#endif
+
 /* a spawn whose requester does not wait for the answer */
 static void leave_cb(pmix_status_t status, pmix_nspace_t nspace, void *cbdata)
 {
@@ -177,10 +235,10 @@ static void ctrl_cb(pmix_status_t status, pmix_info_t *info, size_t ninfo, void 
 static void usage(const char *name)
 {
     fprintf(stderr,
-            "usage: %s <uri> scheduler | spawn | parent <nspace> <rank> |"
+            "usage: %s <uri> scheduler [seconds] | spawn | parent <nspace> <rank> |"
             " instantiate <session-id> <hosts> | pset <name> <nspace> <rank> |"
             " claim <nspace> <rank> | purge <nspace> <rank> | notify <nspace> |"
-            " allocids | instantiate-for <session-id> <hosts> <nspace> <rank> |"
+            " allocids | namespaces | instantiate-for <session-id> <hosts> <nspace> <rank> |"
             " instantiate-owned <session-id> <hosts> <uid> <gid> |"
             " sched-instantiate <session-id> <hosts> [<uid> <gid> [cmd...]] |"
             " terminate <session-id> | extend <session-id> <hosts|-> [<time>] |"
@@ -190,7 +248,8 @@ static void usage(const char *name)
             " alloc-naming <alloc-id> | allocprops <alloc-id> | allocnodes [<alloc-id>] |"
             " signal <signum> <nspace:rank|nspace:*>... |"
             " alloc-reqid <req-id> <count> <seconds> |"
-            " alloc-extend-reqid <req-id> <time> | spawn-leave <usec> <cmd> [args...]\n",
+            " alloc-extend-reqid <req-id> <time> | spawn-leave <usec> <cmd> [args...] |"
+            " alloc-watch <seconds> | warn <alloc-id> | sched-warn <alloc-id>\n",
             name);
 }
 
@@ -294,7 +353,7 @@ static pmix_status_t extend_by_req_id(const char *reqid, const char *time)
 int main(int argc, char **argv)
 {
     pmix_proc_t myproc, parent, member;
-    pmix_info_t iinfo[4], jinfo[1], dirs[6];
+    pmix_info_t iinfo[6], jinfo[1], dirs[6];
     pmix_app_t app;
     pmix_nspace_t child;
     pmix_status_t rc;
@@ -308,11 +367,28 @@ int main(int argc, char **argv)
         usage(argv[0]);
         return 1;
     }
+    if (NULL != getenv("ROLETOOL_BLANK_ARGV")) {
+        char **copy = (char **) calloc((size_t) argc + 1, sizeof(char *));
+        int i;
+
+        if (NULL == copy) {
+            return 1;
+        }
+        for (i = 0; i < argc; i++) {
+            copy[i] = strdup(argv[i]);
+            if (NULL == copy[i]) {
+                return 1;
+            }
+            memset(argv[i], ' ', strlen(argv[i]));
+        }
+        argv = copy;
+    }
     op = argv[2];
     if ((0 == strcmp(op, "parent") && 5 != argc) ||
         (0 == strcmp(op, "instantiate") && 5 != argc) ||
         (0 == strcmp(op, "pset") && 6 != argc) ||
         (0 == strcmp(op, "claim") && 5 != argc && 6 != argc) ||
+        (0 == strcmp(op, "scheduler") && 3 != argc && 4 != argc) ||
         (0 == strcmp(op, "purge") && 5 != argc) ||
         (0 == strcmp(op, "signal") && 5 > argc) ||
         (0 == strcmp(op, "notify") && 4 != argc) ||
@@ -330,6 +406,8 @@ int main(int argc, char **argv)
         (0 == strcmp(op, "allocnodes") && 3 != argc && 4 != argc) ||
         (0 == strcmp(op, "alloc-reqid") && 6 != argc) ||
         (0 == strcmp(op, "alloc-extend-reqid") && 5 != argc) ||
+        (0 == strcmp(op, "alloc-watch") && 4 != argc) ||
+        ((0 == strcmp(op, "warn") || 0 == strcmp(op, "sched-warn")) && 4 != argc) ||
         (0 == strcmp(op, "spawn-leave") && 5 > argc)) {
         usage(argv[0]);
         return 1;
@@ -353,11 +431,33 @@ int main(int argc, char **argv)
         rank = (pmix_rank_t) ul;
         PMIX_INFO_LOAD(&iinfo[ninit++], PMIX_TOOL_NSPACE, argv[3], PMIX_STRING);
         PMIX_INFO_LOAD(&iinfo[ninit++], PMIX_TOOL_RANK, &rank, PMIX_PROC_RANK);
-    } else if (0 == strcmp(op, "scheduler") || 0 == strcmp(op, "sched-instantiate")) {
+    } else if (0 == strcmp(op, "scheduler") || 0 == strcmp(op, "sched-instantiate") ||
+               0 == strcmp(op, "sched-warn")) {
         /* a scheduler names itself */
         pmix_rank_t rank = 0;
         PMIX_INFO_LOAD(&iinfo[ninit++], PMIX_SERVER_SCHEDULER, &flag, PMIX_BOOL);
         PMIX_INFO_LOAD(&iinfo[ninit++], PMIX_TOOL_NSPACE, "roletool-scheduler", PMIX_STRING);
+        PMIX_INFO_LOAD(&iinfo[ninit++], PMIX_TOOL_RANK, &rank, PMIX_PROC_RANK);
+    } else if (NULL != getenv("ROLETOOL_CLAIM")) {
+        /* any other op, under a name of the caller's choosing */
+        static char claimns[PMIX_MAX_NSLEN + 1];
+        const char *claim = getenv("ROLETOOL_CLAIM");
+        const char *colon = strrchr(claim, ':');
+        char *end;
+        unsigned long ul;
+        pmix_rank_t rank;
+
+        errno = 0;
+        ul = (NULL == colon) ? 0 : strtoul(colon + 1, &end, 10);
+        if (NULL == colon || colon == claim || (size_t) (colon - claim) > PMIX_MAX_NSLEN ||
+            0 != errno || end == colon + 1 || '\0' != *end || PMIX_RANK_VALID <= ul) {
+            fprintf(stderr, "%s: ROLETOOL_CLAIM='%s' is not <nspace>:<rank>\n", argv[0], claim);
+            return 1;
+        }
+        memcpy(claimns, claim, (size_t) (colon - claim));
+        claimns[colon - claim] = '\0';
+        rank = (pmix_rank_t) ul;
+        PMIX_INFO_LOAD(&iinfo[ninit++], PMIX_TOOL_NSPACE, claimns, PMIX_STRING);
         PMIX_INFO_LOAD(&iinfo[ninit++], PMIX_TOOL_RANK, &rank, PMIX_PROC_RANK);
     }
     rc = PMIx_tool_init(&myproc, iinfo, ninit);
@@ -366,8 +466,15 @@ int main(int argc, char **argv)
     if (PMIX_SUCCESS != rc) {
         return 1;
     }
+    if (0 != strcmp(op, "claim") && NULL != getenv("ROLETOOL_CLAIM")) {
+        printf("ROLE NAME %s %u\n", myproc.nspace, myproc.rank);
+        fflush(stdout);
+    }
 
     if (0 == strcmp(op, "scheduler")) {
+        if (4 == argc) {
+            sleep((unsigned) strtoul(argv[3], NULL, 10));
+        }
         rc = PMIX_SUCCESS;
 
     } else if (0 == strcmp(op, "claim")) {
@@ -661,6 +768,52 @@ int main(int argc, char **argv)
     } else if (0 == strcmp(op, "alloc-extend-reqid")) {
         rc = extend_by_req_id(argv[3], argv[4]);
 
+    } else if (0 == strcmp(op, "alloc-watch")) {
+#if defined(PMIX_ALLOC_TIMEOUT_WARNING)
+        pmix_status_t code = PMIX_ALLOC_TIMEOUT_WARNING;
+        pmix_info_t *results = NULL;
+        size_t nresults = 0, n;
+
+        lock_init(&lock);
+        PMIx_Register_event_handler(&code, 1, NULL, 0, warned, registered, &lock);
+        lock_wait(&lock);
+        rc = lock.status;
+        if (PMIX_SUCCESS == rc) {
+            printf("ROLE WATCHING\n");
+            rc = PMIx_Allocation_request(PMIX_ALLOC_NEW, NULL, 0, &results, &nresults);
+        }
+        for (n = 0; PMIX_SUCCESS == rc && n < nresults; n++) {
+            if (PMIX_CHECK_KEY(&results[n], PMIX_ALLOC_ID) &&
+                PMIX_STRING == results[n].value.type) {
+                printf("ROLE ALLOCATED %s\n", results[n].value.data.string);
+            }
+        }
+        printf("ROLE ALLOC %s\n", PMIx_Error_string(rc));
+        fflush(stdout);
+        if (NULL != results) {
+            PMIX_INFO_FREE(results, nresults);
+        }
+        sleep((unsigned) strtoul(argv[3], NULL, 10));
+#else
+        rc = PMIX_ERR_NOT_SUPPORTED;
+        printf("ROLE ALLOC %s\n", PMIx_Error_string(rc));
+#endif
+
+    } else if (0 == strcmp(op, "warn") || 0 == strcmp(op, "sched-warn")) {
+#if defined(PMIX_ALLOC_TIMEOUT_WARNING)
+        uint32_t remaining = 7;
+
+        PMIX_INFO_LOAD(&dirs[0], PMIX_ALLOC_ID, argv[3], PMIX_STRING);
+        PMIX_INFO_LOAD(&dirs[1], PMIX_TIME_REMAINING, &remaining, PMIX_UINT32);
+        rc = PMIx_Notify_event(PMIX_ALLOC_TIMEOUT_WARNING, NULL, PMIX_RANGE_RM, dirs, 2, NULL,
+                               NULL);
+        PMIX_INFO_DESTRUCT(&dirs[0]);
+        PMIX_INFO_DESTRUCT(&dirs[1]);
+#else
+        rc = PMIX_ERR_NOT_SUPPORTED;
+#endif
+        printf("ROLE WARN %s\n", PMIx_Error_string(rc));
+
     } else if (0 == strcmp(op, "alloc-naming")) {
         pmix_info_t *results = NULL;
         size_t nresults = 0;
@@ -783,6 +936,37 @@ int main(int argc, char **argv)
         rc = PMIX_ERR_NOT_SUPPORTED;
         printf("ROLE ALLOCIDS %s\n", PMIx_Error_string(rc));
 #endif
+
+    } else if (0 == strcmp(op, "namespaces")) {
+        pmix_query_t query;
+        pmix_info_t *results = NULL;
+        size_t nresults = 0, n;
+        char **nss;
+        int k;
+
+        PMIX_QUERY_CONSTRUCT(&query);
+        query.keys = (char **) calloc(2, sizeof(char *));
+        query.keys[0] = strdup(PMIX_QUERY_NAMESPACES);
+        rc = PMIx_Query_info(&query, 1, &results, &nresults);
+        for (n = 0; PMIX_SUCCESS == rc && n < nresults; n++) {
+            if (!PMIX_CHECK_KEY(&results[n], PMIX_QUERY_NAMESPACES) ||
+                PMIX_STRING != results[n].value.type ||
+                NULL == results[n].value.data.string) {
+                continue;
+            }
+            nss = PMIx_Argv_split(results[n].value.data.string, ',');
+            for (k = 0; NULL != nss && NULL != nss[k]; k++) {
+                if (!PMIX_CHECK_NSPACE(nss[k], myproc.nspace)) {
+                    printf("ROLE NS %s\n", nss[k]);
+                }
+            }
+            PMIx_Argv_free(nss);
+        }
+        printf("ROLE NAMESPACES %s\n", PMIx_Error_string(rc));
+        if (NULL != results) {
+            PMIX_INFO_FREE(results, nresults);
+        }
+        PMIX_QUERY_DESTRUCT(&query);
 
     } else if (0 == strcmp(op, "pset")) {
         PMIX_LOAD_PROCID(&member, argv[4], (pmix_rank_t) strtoul(argv[5], NULL, 10));

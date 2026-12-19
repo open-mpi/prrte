@@ -250,6 +250,33 @@ is `PRTE_SUCCESS`. Set `jdata->exit_code` explicitly on those paths —
 `PRTE_ERR_SILENT` when the help text has already been shown — rather than
 assigning `rc`.
 
+### Mapping procs added to a running job
+
+A job grown in place (`PMIX_SPAWN_ADD_TO_NSPACE`; see "Adding procs to a
+running job" in [`src/mca/plm/AGENTS.md`](../plm/AGENTS.md)) comes back
+through this function with its map, its procs and its state intact, and with
+`PRTE_JOB_GROW_APP` / `PRTE_JOB_GROW_RANK` naming its first new app and
+rank. What changes:
+
+- **Only the new apps are mapped, always through the per-app path**, with
+  the vpid cursor starting at `PRTE_JOB_GROW_RANK` - the procs already
+  placed keep their nodes and ranks. Each new app's policy is resolved by
+  `prte_rmaps_base_resolve_app_options()` against the job's own map, so it
+  defaults to how the job was first mapped, ranked and bound; a directive on
+  the grow request was put on the app as `PRTE_APP_MAPBY`/`RANKBY`/`BINDTO`
+  by the server and wins. Colocation is off: a grow asking for it is refused
+  before it gets here.
+- The nodes already in the map are flagged `PRTE_NODE_FLAG_MAPPED` first, so
+  one a new proc lands on is not added to the map twice.
+- The job's state is not set to `MAP`: it stays `RUNNING`. A job that began
+  terminating before the grow was mapped is not mapped at all; that is a
+  `MAP_FAILED`, which the grow takes back (`prte_plm_base_job_grow_failed()`).
+- A map that placed none of the new procs is a failure, even though
+  `num_procs` is non-zero.
+- `prte_total_procs` grows by the new procs only, and the job's
+  `PRTE_JOB_OFFSET` and its parent's bookmark are left alone - they were
+  settled when the job was first mapped.
+
 ---
 
 ## `prte_rmaps_options_t` — the scratch struct
@@ -299,7 +326,7 @@ A mapper is mostly glue around them:
 | `prte_rmaps_base_get_ncpus()` | How many usable cpus/cores an object (or whole node) offers under the current cpu-type. |
 | `prte_rmaps_base_check_avail()` | Can this node/object take more procs? Also adds the node to `jdata->map->nodes` exactly once and sets `options->target`. **It can also remove and release the node** — see below. |
 | `prte_rmaps_base_check_oversubscribed()` | After placing a proc, flag/deny oversubscription per the node's SLOTS_GIVEN and the job's OVERSUBSCRIBE directive. |
-| `prte_rmaps_base_setup_proc()` | Create the `prte_proc_t`, attach it to the node, assign node rank, bump `slots_inuse`, draw down `slots_available`, and **bind it** (`prte_rmaps_base_bind_proc`). Refuses (NULL) a proc past `prte_rmaps_base_node_proc_limit()`: `max_procs_per_slot` (default 64) times the node's slots, at least `max_procs_per_node_floor` (default 1024), at most `PRTE_NODE_RANK_MAX`. With oversubscription allowed and `slots_max` unlimited, nothing else bounds how many procs a mapper places on a node, and every daemon builds them all again when it unpacks the job. Every mapper reads the NULL as "this node is full". |
+| `prte_rmaps_base_setup_proc()` | Create the `prte_proc_t`, attach it to the node, assign node rank, bump `slots_inuse`, draw down `slots_available`, and **bind it** (`prte_rmaps_base_bind_proc`). Refuses (NULL) a proc past `prte_rmaps_base_node_proc_limit()`: `max_procs_per_slot` (default 64) times the node's slots, at least `max_procs_per_node_floor` (default 1024), at most `PRTE_NODE_RANK_MAX`. With oversubscription allowed and `slots_max` unlimited, nothing else bounds how many procs a mapper places on a node, and every daemon builds them all again when it unpacks the job. A tool's procs count and are refused like any other: they take no slot, so for them nothing else on the mapping path is a bound at all, and a spawn declares itself a tool's. Every mapper reads the NULL as "this node is full". |
 | `prte_rmaps_base_compute_vpids()` | Assign global ranks by slot/node/fill/span, then derive local & app ranks. |
 | `prte_rmaps_base_bind_proc()` | Bind a proc: dispatch to `bind_generic` / `bind_multiple` (pe>1) / `bind_to_cpuset` (pe-list), or no-op for by-user/bind-none. |
 

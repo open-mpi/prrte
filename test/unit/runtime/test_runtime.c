@@ -1387,6 +1387,133 @@ static int test_pack_roundtrip(void)
     return failures;
 }
 
+/* A job one of whose ranks has been recovered - taken off its node by
+ * prte_state_base_recover_resources(), as a recoverable job's failed proc
+ * is and as every proc of a node the DVM releases is - is still a job of
+ * num_procs ranks, but its maps place one fewer.  The packer used to write a
+ * per-proc record for every rank and the decoder to read one for every rank
+ * of the job, failing NOT_FOUND on the rank the maps had not created: every
+ * daemon that joined after such a loss failed its catch-up and exited.
+ *
+ * Layout: app 0 is ranks 0,1,2 and app 1 is ranks 3,4; node a holds 0,1,3
+ * and node b holds 2,4.  Rank 1 is then recovered off node a.  The app and
+ * local ranks that remain are positions counted over a set with a hole in
+ * it, so the decoder cannot derive them: rank 2 is app rank 2 (not 1), and
+ * rank 3 is local rank 2 on node a (not 1). */
+static int test_pack_recovered_rank(void)
+{
+    int failures = 0;
+    pmix_data_buffer_t buf;
+    prte_node_t *na, *nb;
+    prte_proc_t *dmn, *proc;
+    prte_job_t *src, *dst = NULL;
+    prte_app_context_t *app;
+    prte_job_pack_mode_t mode;
+    int rc, n, a;
+    /* rank -> node (0 = a, 1 = b), app, app rank, local rank, node rank */
+    const int where[5] = {0, 0, 1, 0, 1};
+    const int appof[5] = {0, 0, 0, 1, 1};
+    const int arank[5] = {0, 1, 2, 0, 1};
+    const int lrank[5] = {0, 1, 0, 2, 1};
+    const int nrank[5] = {3, 4, 0, 5, 1};
+
+    reset_globals();
+
+    src = make_job("gap.job");
+    src->num_procs = 5;
+    for (a = 0; a < 2; a++) {
+        app = PMIX_NEW(prte_app_context_t);
+        app->idx = a;
+        app->app = strdup("/bin/true");
+        app->num_procs = (0 == a) ? 3 : 2;
+        app->first_rank = (0 == a) ? 0 : 3;
+        PMIx_Argv_append_nosize(&app->argv, "true");
+        pmix_pointer_array_set_item(src->apps, a, app);
+    }
+    src->num_apps = 2;
+
+    na = make_node("gap.nodea");
+    na->index = pmix_pointer_array_add(prte_node_pool, na);
+    dmn = PMIX_NEW(prte_proc_t);
+    PMIX_LOAD_PROCID(&dmn->name, "gap.dvm", 1);
+    na->daemon = dmn;
+    nb = make_node("gap.nodeb");
+    nb->index = pmix_pointer_array_add(prte_node_pool, nb);
+    dmn = PMIX_NEW(prte_proc_t);
+    PMIX_LOAD_PROCID(&dmn->name, "gap.dvm", 2);
+    nb->daemon = dmn;
+
+    for (n = 0; n < 5; n++) {
+        proc = PMIX_NEW(prte_proc_t);
+        PMIX_LOAD_PROCID(&proc->name, "gap.job", n);
+        proc->parent = (0 == where[n]) ? 1 : 2;
+        proc->app_idx = appof[n];
+        proc->app_rank = arank[n];
+        proc->local_rank = lrank[n];
+        proc->node_rank = nrank[n];
+        proc->state = PRTE_PROC_STATE_RUNNING;
+        pmix_pointer_array_set_item(src->procs, n, proc);
+        PMIX_RETAIN(proc);
+        pmix_pointer_array_add((0 == where[n]) ? na->procs : nb->procs, proc);
+    }
+    src->map = PMIX_NEW(prte_job_map_t);
+    PMIX_RETAIN(na);
+    pmix_pointer_array_add(src->map->nodes, na);
+    PMIX_RETAIN(nb);
+    pmix_pointer_array_add(src->map->nodes, nb);
+    src->map->num_nodes = 2;
+
+    /* recover rank 1: off node a, but still a rank of the job */
+    for (n = 0; n < na->procs->size; n++) {
+        proc = (prte_proc_t *) pmix_pointer_array_get_item(na->procs, n);
+        if (NULL != proc && 1 == proc->name.rank) {
+            pmix_pointer_array_set_item(na->procs, n, NULL);
+            PMIX_RELEASE(proc);
+            break;
+        }
+    }
+
+    PMIX_DATA_BUFFER_CONSTRUCT(&buf);
+    rc = prte_job_pack(&buf, src, PRTE_JOB_PACK_NO_CPUSETS);
+    CHECK("gap: a job with a recovered rank packs", PRTE_SUCCESS == rc);
+    if (PRTE_SUCCESS == rc) {
+        rc = prte_job_unpack(&buf, &dst, &mode);
+        CHECK("gap: ...and unpacks", PRTE_SUCCESS == rc && NULL != dst);
+    }
+    PMIX_DATA_BUFFER_DESTRUCT(&buf);
+
+    if (NULL != dst) {
+        CHECK("gap: the job keeps all of its ranks", 5 == dst->num_procs);
+        CHECK("gap: the recovered rank has no proc",
+              NULL == pmix_pointer_array_get_item(dst->procs, 1));
+        for (n = 0; n < 5; n++) {
+            if (1 == n) {
+                continue;
+            }
+            proc = (prte_proc_t *) pmix_pointer_array_get_item(dst->procs, n);
+            CHECK("gap: a placed rank crossed", NULL != proc);
+            if (NULL == proc) {
+                continue;
+            }
+            CHECK("gap: its daemon is the node's",
+                  proc->parent == (pmix_rank_t) ((0 == where[n]) ? 1 : 2));
+            CHECK("gap: its app is the one it was in", proc->app_idx == (prte_app_idx_t) appof[n]);
+            CHECK("gap: its app rank is its own, not a position after the hole",
+                  proc->app_rank == arank[n]);
+            CHECK("gap: its local rank is its own, not a position after the hole",
+                  proc->local_rank == (prte_local_rank_t) lrank[n]);
+            CHECK("gap: its record is its own",
+                  proc->node_rank == (prte_node_rank_t) nrank[n]
+                      && PRTE_PROC_STATE_RUNNING == proc->state);
+        }
+        PMIX_RELEASE(dst);
+    }
+
+    PMIX_RELEASE(src);
+    reset_globals();
+    return failures;
+}
+
 static int test_node_pack_roundtrip(void)
 {
     int failures = 0;
@@ -2120,7 +2247,119 @@ static int test_data_server_purge_parked(void)
         CHECK("purge: ...and its parked lookup", !ds_parked(pt));
     }
 
+    /* A relay's lookup is for the process it names, which need be no
+     * process that ever ends here - so it goes with the relay too */
+    {
+        prte_data_req_t *rl;
+
+        rl = ds_park("claimed.job", 0);
+        PMIX_LOAD_PROCID(&rl->caller, "relay.tool", 0);
+        PMIX_LOAD_PROCID(&t, "relay.tool", 0);
+        prte_data_server_purge_local(&t, PMIX_PERSIST_PROC, UINT32_MAX);
+        CHECK("purge: a relay's parked lookup goes with the relay", !ds_parked(rl));
+    }
+
     ds_store_close();
+    return failures;
+}
+
+/* A waiting lookup sent by tool "caller" as user "uid", for process
+ * "behalf" - a relay reissuing its own client's lookup */
+static pmix_status_t ds_relay_wait_lookup(const char *caller, const char *behalf, uint32_t uid)
+{
+    pmix_data_buffer_t buf, *answer;
+    pmix_proc_t requestor, sender, who;
+    size_t n = 1;
+    char *key = "prte.test.never.published";
+    pmix_info_t info[3];
+    bool wait = true;
+    pmix_status_t rc;
+
+    PMIX_DATA_BUFFER_CONSTRUCT(&buf);
+    PMIX_LOAD_PROCID(&requestor, caller, 0);
+    PMIX_LOAD_PROCID(&who, behalf, 0);
+    PMIx_Data_pack(NULL, &buf, &requestor, 1, PMIX_PROC);
+    PMIx_Data_pack(NULL, &buf, &n, 1, PMIX_SIZE);
+    PMIx_Data_pack(NULL, &buf, &key, 1, PMIX_STRING);
+    PMIX_INFO_LOAD(&info[0], PMIX_WAIT, &wait, PMIX_BOOL);
+    PMIX_INFO_LOAD(&info[1], PMIX_REQUESTOR, &who, PMIX_PROC);
+    PMIX_INFO_LOAD(&info[2], PMIX_USERID, &uid, PMIX_UINT32);
+    n = 3;
+    PMIx_Data_pack(NULL, &buf, &n, 1, PMIX_SIZE);
+    PMIx_Data_pack(NULL, &buf, info, 3, PMIX_INFO);
+    for (n = 0; n < 3; n++) {
+        PMIX_INFO_DESTRUCT(&info[n]);
+    }
+    PMIX_LOAD_PROCID(&sender, "prte-daemons", 1);
+    PMIX_DATA_BUFFER_CREATE(answer);
+    rc = prte_ds_lookup(&sender, 0, &buf, answer);
+    if (PMIX_SUCCESS != rc) {
+        PMIX_DATA_BUFFER_RELEASE(answer);
+    }
+    PMIX_DATA_BUFFER_DESTRUCT(&buf);
+    return rc;
+}
+
+/* The cap on parked lookups counts the process that sent them, not the
+ * requestor each names: a relay names whom it likes. The exception is a
+ * relay that may act for any user - root or the DVM's own - which reissues
+ * a whole DVM's lookups, and whose are counted as the processes they are
+ * for. */
+static int test_data_server_park_cap(void)
+{
+    int failures = 0;
+    int saved = prte_data_store.max_waiting;
+    uint32_t mine = (uint32_t) prte_process_info.euid;
+    uint32_t other = (0 == mine) ? 4242 : mine + 1;
+    prte_job_t *toolj;
+    prte_data_req_t *req;
+    bool ok;
+    int i;
+    char ns[32];
+
+    reset_globals();
+    toolj = make_job("relay.tool");
+    PRTE_FLAG_SET(toolj, PRTE_JOB_FLAG_TOOL);
+    CHECK("park-cap: tool job registered", PRTE_SUCCESS == prte_set_job_data_object(toolj));
+    ds_store_open();
+    prte_data_store.max_waiting = 2;
+
+    ok = true;
+    for (i = 0; i < 2; i++) {
+        snprintf(ns, sizeof(ns), "claimed.job%d", i);
+        ok = ok && (PMIX_SUCCESS == ds_relay_wait_lookup("relay.tool", ns, other));
+    }
+    CHECK("park-cap: a caller's lookups are parked up to the cap", ok);
+    fprintf(stdout, "-- the next case refuses a lookup; the message it prints is expected --\n");
+    CHECK("park-cap: ...whatever requestors they name",
+          PMIX_ERR_OUT_OF_RESOURCE == ds_relay_wait_lookup("relay.tool", "claimed.job2", other));
+    while (NULL != (req = (prte_data_req_t *) pmix_list_get_first(&prte_data_store.pending)) &&
+           (pmix_list_item_t *) req != pmix_list_get_end(&prte_data_store.pending)) {
+        prte_ds_unpark(req);
+        PMIX_RELEASE(req);
+    }
+
+    ok = true;
+    for (i = 0; i < 4; i++) {
+        snprintf(ns, sizeof(ns), "far.job%d", i);
+        ok = ok && (PMIX_SUCCESS == ds_relay_wait_lookup("relay.tool", ns, mine));
+    }
+    CHECK("park-cap: the DVM's own relay is counted per process it relays for", ok);
+    CHECK("park-cap: ...and each of those still has the cap",
+          PMIX_SUCCESS == ds_relay_wait_lookup("relay.tool", "far.job0", mine) &&
+              PMIX_ERR_OUT_OF_RESOURCE == ds_relay_wait_lookup("relay.tool", "far.job0", mine));
+    while (NULL != (req = (prte_data_req_t *) pmix_list_get_first(&prte_data_store.pending)) &&
+           (pmix_list_item_t *) req != pmix_list_get_end(&prte_data_store.pending)) {
+        prte_ds_unpark(req);
+        PMIX_RELEASE(req);
+    }
+
+    prte_data_store.max_waiting = saved;
+    ds_store_close();
+    reset_globals();
+    if (0 == failures) {
+        fprintf(stderr, "test_data_server_park_cap: PASS\n");
+    }
     return failures;
 }
 
@@ -2324,6 +2563,84 @@ static int test_data_server_max_waiting(void)
 
     if (0 == failures) {
         fprintf(stdout, "PASSED test_data_server_max_waiting\n");
+    }
+    return failures;
+}
+
+/* The fewest bytes one element of `type` packs into in this buffer mode:
+ * two elements less one, so the buffer's own framing is not counted. */
+static size_t packed_each(void *two, pmix_data_type_t type)
+{
+    pmix_data_buffer_t b1, b2;
+    size_t n = 0;
+
+    PMIX_DATA_BUFFER_CONSTRUCT(&b1);
+    PMIX_DATA_BUFFER_CONSTRUCT(&b2);
+    if (PMIX_SUCCESS == PMIx_Data_pack(NULL, &b1, two, 1, type) &&
+        PMIX_SUCCESS == PMIx_Data_pack(NULL, &b2, two, 2, type)) {
+        n = b2.bytes_used - b1.bytes_used;
+    }
+    PMIX_DATA_BUFFER_DESTRUCT(&b1);
+    PMIX_DATA_BUFFER_DESTRUCT(&b2);
+    return n;
+}
+
+/* A count of procs, infos or pdata is held to the fewest bytes each packs
+ * into, not to one: their unpacked forms are hundreds of bytes, and PMIx
+ * constructs every one it allocates.  The minimum is checked against PMIx
+ * itself, with the emptiest element each type has - one smaller than the
+ * constant would be refused by the check on the wire. */
+static int test_count_fits_type(void)
+{
+    int failures = 0;
+    pmix_proc_t procs[2];
+    pmix_info_t infos[2];
+    pmix_pdata_t pdata[2];
+    pmix_data_buffer_t buf;
+    size_t n = 10, got, left;
+    int32_t cnt = 1;
+
+    memset(procs, 0, sizeof(procs));
+    memset(infos, 0, sizeof(infos));
+    infos[0].value.type = infos[1].value.type = PMIX_UNDEF;
+    memset(pdata, 0, sizeof(pdata));
+    pdata[0].value.type = pdata[1].value.type = PMIX_UNDEF;
+    CHECK("an empty proc packs into no fewer bytes than the minimum",
+          PRTE_PMIX_MIN_PACKED_PROC <= packed_each(procs, PMIX_PROC));
+    CHECK("an empty info packs into no fewer bytes than the minimum",
+          PRTE_PMIX_MIN_PACKED_INFO <= packed_each(infos, PMIX_INFO));
+    CHECK("an empty pdata packs into no fewer bytes than the minimum",
+          PRTE_PMIX_MIN_PACKED_PDATA <= packed_each(pdata, PMIX_PDATA));
+
+    /* a count of procs followed by that many bytes: enough for bytes, not
+     * for procs */
+    PMIX_DATA_BUFFER_CONSTRUCT(&buf);
+    PMIx_Data_pack(NULL, &buf, &n, 1, PMIX_SIZE);
+    {
+        uint8_t bytes[10] = {0};
+        PMIx_Data_pack(NULL, &buf, bytes, 10, PMIX_BYTE);
+    }
+    CHECK("unpack the count", PMIX_SUCCESS == PMIx_Data_unpack(NULL, &buf, &got, &cnt, PMIX_SIZE));
+    left = buf.bytes_used - (size_t) (buf.unpack_ptr - buf.base_ptr);
+    CHECK("the count fits a byte apiece", prte_pmix_count_fits(&buf, left));
+    CHECK("and a byte apiece is the minimum for other types",
+          prte_pmix_count_fits_type(&buf, left, PMIX_BYTE));
+    CHECK("but not three bytes a proc",
+          !prte_pmix_count_fits_type(&buf, left, PMIX_PROC));
+    CHECK("as many procs as fit three bytes apiece do",
+          prte_pmix_count_fits_type(&buf, left / PRTE_PMIX_MIN_PACKED_PROC, PMIX_PROC));
+    CHECK("one more does not",
+          !prte_pmix_count_fits_type(&buf, left / PRTE_PMIX_MIN_PACKED_PROC + 1, PMIX_PROC));
+    CHECK("an info takes four",
+          !prte_pmix_count_fits_type(&buf, left / PRTE_PMIX_MIN_PACKED_INFO + 1, PMIX_INFO));
+    CHECK("a pdata six",
+          !prte_pmix_count_fits_type(&buf, left / PRTE_PMIX_MIN_PACKED_PDATA + 1, PMIX_PDATA));
+    CHECK("zero always fits", prte_pmix_count_fits_type(NULL, 0, PMIX_INFO));
+    CHECK("SIZE_MAX never does", !prte_pmix_count_fits_type(&buf, SIZE_MAX, PMIX_INFO));
+    PMIX_DATA_BUFFER_DESTRUCT(&buf);
+
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_count_fits_type\n");
     }
     return failures;
 }
@@ -2956,7 +3273,9 @@ static int test_data_server_requestor(void)
     PMIX_INFO_DESTRUCT(&info[1]);
     PMIX_INFO_DESTRUCT(&info[2]);
 
-    /* it may speak for its own user, which claims nothing it lacks */
+    /* it may speak for its own user, which claims nothing it lacks - but
+     * not for a group of its choosing: an item published for a group is
+     * read on the group alone, so the group stays the one PMIx stamped */
     PMIX_LOAD_PROCID(&owner, "relay.tool", 0);
     uid = other; gid = 9;
     PMIX_INFO_LOAD(&info[0], PMIX_REQUESTOR, &behalf, PMIX_PROC);
@@ -2964,7 +3283,8 @@ static int test_data_server_requestor(void)
     PMIX_INFO_LOAD(&info[2], PMIX_ORIGIN_GRPID, &claim, PMIX_UINT32);
     prte_ds_check_requestor(&owner, &uid, &gid, info, 3);
     CHECK("requestor: a tool may act for a process of its own user",
-          other == uid && 4242 == gid && PMIX_CHECK_PROCID(&owner, &behalf));
+          other == uid && PMIX_CHECK_PROCID(&owner, &behalf));
+    CHECK("requestor: ...in its own group, not the one it names", 9 == gid);
     PMIX_INFO_DESTRUCT(&info[0]);
     PMIX_INFO_DESTRUCT(&info[1]);
     PMIX_INFO_DESTRUCT(&info[2]);
@@ -3589,6 +3909,7 @@ int main(void)
     failures += test_app_copy();
     failures += test_map_copy();
     failures += test_pack_roundtrip();
+    failures += test_pack_recovered_rank();
     failures += test_node_pack_roundtrip();
     failures += test_object_lifetimes();
     failures += test_session_teardown();
@@ -3604,9 +3925,11 @@ int main(void)
     failures += test_data_server_collect();
     failures += test_data_server_cap();
     failures += test_data_server_purge_parked();
+    failures += test_data_server_park_cap();
     failures += test_data_server_max_waiting();
     failures += test_data_server_wire_count();
     failures += test_count_fits();
+    failures += test_count_fits_type();
     failures += test_data_server_unpublish_reach();
     failures += test_data_server_same_range();
     failures += test_data_server_named_uint8();

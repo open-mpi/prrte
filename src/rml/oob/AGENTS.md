@@ -23,7 +23,7 @@ transport actually exists; that abstraction is precisely what was removed.
 | File | Responsibility |
 |------|----------------|
 | `oob.h` | The `prte_oob_base` global (peers list, interfaces, listeners, TCP tuning params) and the `PRTE_OOB_SEND` entry macro that thread-shifts a send onto the progress thread. |
-| `oob_base_stubs.c` | `prte_oob_base_send_nb` — resolve the next hop (via `prte_rml_get_route`, or the target itself for a `direct` send), find or create its TCP peer, and queue the message (connecting first if needed). Also URI build (`get_addr`) and parse (`process_uri` / `set_addr`), including the bootstrap fallbacks. |
+| `oob_base_stubs.c` | `prte_oob_base_send_nb` — resolve the next hop (via `prte_rml_get_route`, or the target itself for a `direct` send), find or create its TCP peer, and queue the message (connecting first if needed). Also URI build (`get_addr`) and parse (`prte_oob_base_process_uri` / `set_addr`), including the bootstrap fallbacks. |
 | `oob_tcp.c` | OOB `open`/`close`/`register`: MCA parameter registration, local interface discovery, listener startup, the connection-handshake `recv_handler`, and `simulate_node_failure` (test hook). |
 | `oob_tcp_component.c` | Class instances for peers/addresses/messages, plus the `lost_connection` and `failed_to_connect` event handlers. |
 | `oob_tcp_connection.c` | The per-peer connection state machine: connect with retry/backoff, the IDENT ack/nack handshake, accept, and close. |
@@ -45,7 +45,13 @@ back to the routed hop if that peer cannot be resolved — and looks up that
 hop's `prte_oob_tcp_peer_t`. If no
 peer exists it obtains the contact URI (directly for the HNP, from the PMIx
 store otherwise, or — in a bootstrapped DVM — synthesized via
-`prte_ess_base_bootstrap_peer_uri`) and builds one with `process_uri`. If the
+`prte_ess_base_bootstrap_peer_uri`) and builds one with
+`prte_oob_base_process_uri`, which refuses a URI that names any process but
+the hop it was fetched for - the peer is made under the URI's name, so one
+naming another rank, or a wildcard, would file the hop's messages under it.
+Peers are found by exact name (`PMIX_CHECK_PROCID_STRICT` in
+`prte_oob_tcp_peer_lookup`): a wildcard rank names no peer, and the plain
+check would match it to the first one on the list. If the
 peer is connected the message is queued for immediate send
 (`MCA_OOB_TCP_QUEUE_SEND`); otherwise it is queued pending
 (`MCA_OOB_TCP_QUEUE_PENDING`) and the connection state machine in
@@ -176,8 +182,10 @@ Rules that are easy to break:
   tagged in our own direction fails, as well as one that was changed. A
   failure is not skipped: the stream can no longer be relied on, so the
   connection is closed (`msg-auth-failed`, `FAILED`, `peer_close`). The
-  header's own bounds - `nslen` zero, `nbytes` under `prte_max_msg_size` -
-  are still checked before the payload is read, because they decide what is
+  header's own bounds - `nslen` zero, a type and length the connection may
+  carry now (`frame_ok()`, see "Messages longer than a fragment"), the
+  message under `prte_max_msg_size` - are still checked before the payload
+  is read, because they decide what is
   allocated and read; the tag can only be checked once all of it is in.
 - **The dialer gives its proof only after checking the listener's.** Whatever
   answers at a dead daemon's address learns nothing.
@@ -341,20 +349,130 @@ peer may have connected by dialing *us* - `retry()` lets that win - or have
 nacked us so that it does the dialing. Without the test the stale retry closed
 the live connection's socket to open its own.
 
+## Messages longer than a fragment
+
+The header's `nbytes` is 32 bits, and a message - a fence release carrying
+the gathered modex of a large job is the one that gets there - can be
+larger. It used to be cut short: the sender stored the length in 32 bits
+without a check and wrote only that many bytes, and reported success. So a
+message longer than `prte_oob_tcp_frag_size` (`PRTE_OOB_TCP_FRAG_SIZE`,
+64 MiB; fixed - a test lowers it, nothing else) goes out as fragments:
+
+- **A FRAG_START, then FRAGs.** The FRAG_START's payload is the whole
+  message's length, eight bytes in network order. Then come FRAG messages of
+  at most a fragment each until that many bytes have come. Each is a wire
+  message of its own, with its own header and, on a tagged connection, its
+  own tag and sequence number, and every one carries the message's origin,
+  destination, tag, seq_num and epoch. A message that fits a fragment goes
+  out as one USER message, exactly as before.
+- **Back to back.** `send_msg()` writes the fragments in turn
+  (`next_fragment()` moves `hdr` on to the next one) and keeps the message
+  on deck until the last has gone, so nothing else for that peer goes out in
+  between. A small message for the same peer waits behind a large one, as it
+  waited behind a large single write before.
+- **The receiver allocates as fragments arrive.** At the FRAG_START, after
+  checking the length against the limit, it keeps that recv object as
+  `peer->reasm` and allocates nothing: the length is what the sender says
+  it will send, not bytes in hand. Each FRAG makes room for itself first
+  (`reasm_room()`): the buffer starts at a fragment, or the whole message
+  if smaller, and doubles whenever a FRAG would not fit, up to the length,
+  so memory follows what has arrived and growing copies at most once more
+  than the message holds. The FRAG's recv object then reads straight into
+  the reassembly's buffer - `borrowed` says the buffer is not its own to
+  free; only one FRAG is read at a time and the room is made before its
+  read points into the buffer, so a realloc never strands it - and when the
+  bytes come to the length the reassembly becomes the message, delivered or
+  relayed exactly as a whole one is. The whole message used to be
+  allocated at the FRAG_START, so a FRAG_START naming 16 GiB cost 16 GiB
+  before a byte of it arrived.
+- **Out of place is a framing error.** `frame_ok()` runs as soon as a header
+  is in. With no message being reassembled, a connection carries a USER
+  message of no more than a fragment, or a FRAG_START whose payload is eight
+  bytes. While one is being reassembled it carries nothing but that
+  message's next FRAG: not empty, no larger than a fragment, no more than
+  the message still lacks, and naming the same message. Anything else, and
+  a FRAG_START for a message that would have fitted a fragment, closes the
+  connection. Every daemon of a DVM runs the same build, so no sender makes
+  any of these.
+- **A connection that goes takes its partial message with it.**
+  `prte_oob_tcp_recv_reset()` drops the message being read and the one
+  being reassembled, for a closed connection and for one replaced by a
+  crossing connection. On the sending side a fragmented message is still
+  one send: if its connection closes it is completed as a failure, whole,
+  like any other queued send - nothing here replays, see `peer_close`. If a
+  crossing connection takes over, `prte_oob_tcp_send_restart()` starts it
+  again from its FRAG_START, since the far end has dropped what it had.
+
 ## Message-size bound
 
-`prte_max_msg_size` (MBytes, default 100) bounds what a *receiving* daemon will
-`malloc` for an incoming message. This matters more than a tuning knob usually
-does: the length comes straight off the wire, so without the check a peer
-dictates the allocation. It is enforced on the recv path in
-`oob_tcp_sendrecv.c`, which refuses the message and closes the connection with
-the `msg-too-big` help text; the limit is scaled to bytes in 64 bits, since as
-an `int` it overflows from 2048 MBytes up. The handshake has its own, much
-smaller, fixed bound (see above).
+The messages a daemon sends and takes are bounded by **PMIx's
+`bfrops_base_max_unpack_size`** - the one size limit, which PMIx also holds
+its own messages, compressed blobs and unpacks to - and by nothing when that
+is 0, its default. `prte_oob_tcp_msg_limit()` gives the bound in bytes.
+`prte_max_msg_size` (MBytes) is **deprecated**: it is still applied when
+set, a value too large to state in bytes being no limit, and a daemon that
+reads it says once that it is deprecated (`max-msg-size-deprecated`).
+
+**Whatever those allow, the limit is no more than `prte_msg_size_ceiling`**
+(`prte_oob_base.msg_ceiling`; 4 GiB by default, 0 for none). Without it, a
+default DVM bounded nothing: a FRAG_START may announce up to `SIZE_MAX`,
+and reassembly grows toward what it announces. The ceiling is PRRTE's own,
+not PMIx's: PMIx's unpack ceiling bounds every unpack in every PMIx
+process, and is not PRRTE's to default. Being part of
+`prte_oob_tcp_msg_limit()`, it is held wherever the limit is - by the
+sender, by the receiver at the FRAG_START, at a broadcast's origin, and
+when a broadcast's piece list is decompressed. It does not take part in
+`prte_oob_tcp_coordinate_limits()`: a ceiling above PMIx's unpack ceiling
+simply has no effect.
+
+**It agrees with PMIx's unpack ceiling.** A daemon unpacks a whole
+broadcast - a fence release carries the gathered modex - in one
+`PMIx_Data_unpack`, so a message the transport took but PMIx's
+`bfrops_base_max_unpack_size` refused would fail only after it had
+arrived, and end the DVM. So `prte_oob_tcp_coordinate_limits()`, called by
+`pmix_server_init()` once `PMIx_server_init` has registered PMIx's
+parameters, reads the ceiling:
+
+- **No ceiling** (0, PMIx's default): the deprecated `prte_max_msg_size`
+  stands alone, or there is no limit.
+- **A ceiling, and `prte_max_msg_size` unset** - the normal case: the
+  ceiling is the limit (`prte_oob_base.unpack_ceiling`), so an oversize
+  message is refused by the transport, with its help text, rather than by
+  PMIx's unpack.
+- **Both set, and `prte_max_msg_size` larger**: the daemon refuses to start
+  (`limits-conflict`). Set no larger, it stands.
+
+The limit is a message's bytes and the ceiling an unpack's allocations,
+which for a message that is one byte object come to the message and a few
+bytes more - so a message right at the ceiling may still be refused by the
+unpack. That is the edge of a limit nobody should be near.
+
+- **The receiver checks it before allocating**: a whole message's length,
+  or a fragmented one's at its FRAG_START. Over it, the message is refused
+  with the `msg-too-big` help text and the connection is closed.
+- **The sender checks it first of all** in `prte_oob_base_send_nb`: a
+  message over it is completed through the send callback with
+  `PRTE_ERR_VALUE_OUT_OF_BOUNDS`, and the same help text, rather than sent
+  to be refused.
+- **A broadcast is checked at its origin**, in `prte_grpcomm_xcast_topo()`,
+  before anything is sent. The originator delivers its own copy without
+  the transport, so only PMIx's unpack would refuse that copy - after the
+  fact, as a forced exit. Refused at the origin, the broadcast returns
+  `PRTE_ERR_VALUE_OUT_OF_BOUNDS` to its caller, and a fence's controller
+  turns that into an aborted fence its participants see fail.
+- **No limit is not an unbounded allocation from the wire.** One read is
+  bounded by a fragment, and the one allocation a header can ask for is a
+  fragmented message's length - checked against the limit when there is one,
+  and asked only of a peer that has proved it holds the DVM key. The length
+  is taken on trust rather than grown into because such a message is rare,
+  and allocating it once costs no copies and no more memory than it holds.
+
+The handshake has its own, much smaller, fixed bound (see above).
 
 Note when trying to *test* this: PMIx compresses the launch buffer, so a large
 payload of repeated bytes shrinks to nothing on the wire and sails under any
-cap. Driving the cap to `0` is the unambiguous probe.
+cap. Driving the cap to its smallest value, 1 MByte, is the unambiguous probe -
+0 is now no limit.
 
 ## Connection retry and backoff
 
@@ -521,8 +639,26 @@ main thread reconnecting it:
   is posted after it, to the same queue, so the answer is the same one the
   close would have got.
 
-`retry()`, adopting an inbound socket for a peer that may still read
-`CONNECTED`, follows the first rule's order too: out of `CONNECTED` under the
+**A working connection is replaced only when it is of no further use.** When
+a daemon we hold `CONNECTED` dials us again, that is not the
+simultaneous-connect race `retry()` settles - neither end of a working
+connection has reason to dial - and the new connection is refused and
+logged, the old one left as it was, unless `connection_replaceable()` says
+otherwise: the handshake gives a later boot epoch than the one the working
+connection was made with (`peer->epoch`, set where the keys are installed),
+so it is a new instance of that daemon; or the old socket has already failed
+(`socket_failed()`: closed or reset by the far end, or an error pending -
+looked at with `poll` and a `MSG_PEEK`, never read). A socket that merely
+went quiet does not count: keepalive is what retires a half-open one. Taking
+every such dial, as this once did, let any connection that authenticated as
+a rank displace that rank's. The version check runs **before** any of this,
+and before a peer is looked up or created, so a connection that is going to
+be refused for its version neither disturbs a connection the rank has nor
+leaves a peer behind for a rank that had none.
+
+`adopt()`, which `retry()` and that replacement both use to take an inbound
+socket for a peer that may still read `CONNECTED`, follows the first rule's
+order too: out of `CONNECTED` under the
 lock, then the deletes (which wait out a handler in flight). It also throws
 away the old stream's half-read message and restarts its half-sent one from
 the header - the far end discarded both with its end of that connection, and
@@ -693,7 +829,13 @@ handshake refused when the two ends' settings differ;
 resumed from every boundary, a message over many writes;
 `test_adopted_connection_retags`; `test_recv_checks_tags`: a tag read in
 pieces, and a changed byte, a repeat, a gap and a reflected message each
-closing the connection), and the
+closing the connection), the rules for a rank that is already connected
+(`test_live_connection_kept`: the same or an earlier instance refused and the
+connection kept, a later instance or a closed far end taking over, a version
+mismatch refused before either is decided and leaving no peer), exact names
+(`test_peer_names_strict`: a wildcard lookup, a URI naming another rank or a
+wildcard) and sentinel ranks in a data header
+(`test_recv_refuses_sentinel_ranks`), and the
 queued-send drain above (`test_queued_sends_complete_on_close`), driven through
 `prte_oob_tcp_peer_close()` because that is the one give-up path reachable
 without sockets; the arms in `prte_oob_tcp_peer_try_connect()` share the same

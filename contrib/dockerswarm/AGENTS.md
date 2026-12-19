@@ -64,7 +64,7 @@ It is **not** a Docker Swarm in the orchestration sense — just ten plain
 | `elastic.c` | The elastic test client (`elastic` in the install): issues a PMIx allocation request and waits for the phase-two completion event. `release-id <id> --nodes <list>` releases part of an allocation, and `--hold <secs>` keeps the tool - whose namespace the allocation belongs to - alive afterwards. `--alloc-id <id>` names the allocation an `extend` extends, `--time <spec>` gives `PMIX_ALLOC_TIME` (with `release-id`, time given back), `--time-limit <spec>` gives `PMIX_ALLOC_TIME_LIMIT`, and `extend -` asks for no more nodes. `ELASTIC_TOOL_NSPACE` names the tool, for a server that accepts only tools that do. |
 | *(no file here)* | `build.sh` also compiles [`examples/dynamic.c`](../../examples/dynamic.c) from the main tree as `dynamic` — the only client in this harness that calls `PMIx_Spawn`, and so the only way to get a **parent/child job pair**. See §11. |
 | `dataserver.c` | A bare PMIx client for the publish/lookup service (`dataserver` in the install): publish/lookup/lookupwait/lookup2/lookup2wait/pubtimeout/unpublish. Drives `src/runtime/data_server`. See §13. |
-| `jobinfo.c` | A bare PMIx client for the **direct-modex** paths (`jobinfo` in the install): `publish`/`fetch`/`fetchkey`. Drives `src/prted/pmix/pmix_server_fence.c` from a daemon that hosts none of the target job's procs. |
+| `jobinfo.c` | A bare PMIx client for the **direct-modex** paths (`jobinfo` in the install): `publish`/`putkey`/`fetch`/`fetchkey`. Drives `src/prted/pmix/pmix_server_fence.c` from a daemon that hosts none of the target job's procs. `putkey <secs> <host>` commits a key and has the rank on `<host>` exit at once while the others stay - a finished proc still on its node, which `test_release_recovers_procs` then releases the node out from under. |
 | `proctable.c` | A bare PMIx client for the **proc-table and server-URI queries** (`proctable` in the install): `procs`/`localprocs`/`departed`/`serveruri`. Those are the only callers of `prte_pmix_convert_state()`, and the local-vs-global proc-table split has no meaning on one host. `departed` lets half the job exit first, which is what tells a table that is *current* from one that is merely the launch message read back. Drives `src/pmix`. |
 | `peerinfo.c` | A bare PMIx client in which every rank asks **every other rank of its own job** where it is (`peerinfo` in the install): rank, app rank, local/node rank, node id, hostname, cpuset, locality string — and device distances, the one key an off-node peer must be *refused*. The only client here that reads a *peer's* reserved keys, and so the only one that reaches the daemon's derive-on-demand path — everything else either reads back what it put itself or asks about the job. Drives `derive_proc_data()` in `src/prted/pmix/pmix_server_fence.c`. See §20. |
 | `groupcon.c` | A bare PMIx client that drives a **group construct/destruct** (`groupcon` in the install): every rank contributes a local cid, asks for a context id, constructs, reads every peer's contribution back, destructs. Drives grpcomm's `grp_release` on daemons that merely *received* the broadcast. See §15. |
@@ -1136,7 +1136,8 @@ DVM runs — the same sweep `cleanup_swarm` does:
 for n in $(seq 1 10); do
   docker exec prte-node$n sh -c '
     for t in prted prte prterun prun pterm; do pkill -9 -x $t; done
-    rm -rf /tmp/prte.* /tmp/prted.* /tmp/prtrn.* /tmp/prun.* /tmp/ompi.* /tmp/pmix.*
+    rm -rf /tmp/prte.* /tmp/prted.* /tmp/prtrn.* /tmp/prun.* /tmp/ompi.* /tmp/pmix.* \
+           /tmp/pmix-user.$(id -u)
     find /tmp -maxdepth 2 -name "pmix.*" -prune -exec rm -rf {} +
     true'
 done
@@ -1151,7 +1152,11 @@ straight into `/tmp`, and any one left behind makes the next tool report
 *"multiple possible servers … connection handles have been read from files
 named pmix.\*"* and fail to find the DVM. That is why the sweep ends with a
 `find`: it catches the rendezvous file of a session dir whose prefix this list
-has not heard of. Leaving `pmix.*` out of `cleanup_swarm` is
+has not heard of. A server's tool files are a tree in its user's `pmix-user`
+directory (`<host>/pid/<pid>`, `<host>/ns/<nspace>`, `<host>/session/<id>`),
+deeper than that `find` looks, so the sweep removes the `pmix-user` directory
+of the user it runs as - whole, since the lock files in it start with a dot
+that no glob matches; a server makes it again. Leaving `pmix.*` out of `cleanup_swarm` is
 [#2526](https://github.com/openpmix/prrte/issues/2526) — a hand-driven
 `prterun` before a suite run made the elastic block fail for reasons that had
 nothing to do with the code.

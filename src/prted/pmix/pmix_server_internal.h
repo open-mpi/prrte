@@ -59,9 +59,33 @@ BEGIN_C_DECLS
 
 /* object for tracking requests so we can
  * correctly route the eventual reply */
+/* What a tracked request is waiting for.  Every kind of request shares one
+ * table, prte_pmix_server_globals.local_reqs, and its room number is what an
+ * answer echoes back to find it.  The room arrives on the wire, and a room is
+ * reused the moment its previous occupant retires, so an answer that crossed
+ * a retirement - or one that is simply wrong - can name a live request of
+ * another kind.  So a request is filed under its kind
+ * (prte_pmix_server_req_track) and an answer finds it only under the kind it
+ * answers (prte_pmix_server_req_find).  LOCAL marks a request this process
+ * answers itself, which no message may complete; UNKNOWN, the constructor's
+ * value, matches nothing. */
+typedef enum {
+    PRTE_PMIX_SERVER_REQ_UNKNOWN = 0,
+    PRTE_PMIX_SERVER_REQ_LOCAL,
+    PRTE_PMIX_SERVER_REQ_DMODEX,
+    PRTE_PMIX_SERVER_REQ_SPAWN,
+    PRTE_PMIX_SERVER_REQ_TOOL,
+    PRTE_PMIX_SERVER_REQ_LOG,
+    PRTE_PMIX_SERVER_REQ_MONITOR,
+    PRTE_PMIX_SERVER_REQ_DATA,
+    PRTE_PMIX_SERVER_REQ_SCHED,
+    PRTE_PMIX_SERVER_REQ_QUERY
+} prte_pmix_server_req_kind_t;
+
 typedef struct {
     pmix_object_t super;
     prte_event_t ev;
+    prte_pmix_server_req_kind_t kind;
     bool event_active;
     prte_event_t cycle;
     bool cycle_active;
@@ -174,6 +198,15 @@ typedef struct {
     size_t nkeys;
 } prte_pmix_server_req_t;
 PMIX_CLASS_DECLARATION(prte_pmix_server_req_t);
+
+/* File a request in local_reqs under its kind; sets and returns its room
+ * number, -1 if it could not be filed. */
+PRTE_EXPORT int prte_pmix_server_req_track(prte_pmix_server_req_t *req,
+                                           prte_pmix_server_req_kind_t kind);
+/* The request in a room, if one of this kind is there; NULL otherwise.  The
+ * room is not cleared. */
+PRTE_EXPORT prte_pmix_server_req_t *prte_pmix_server_req_find(int room,
+                                                              prte_pmix_server_req_kind_t kind);
 
 /* Answering for a proc out of the job object rather than out of the local
  * PMIx server's store.  prte_pmix_server_derivable_key() is the closed set
@@ -336,6 +369,13 @@ PRTE_EXPORT extern pmix_status_t pmix_server_spawn_fn(const pmix_proc_t *proc,
                                                       const pmix_info_t job_info[], size_t ninfo,
                                                       const pmix_app_t apps[], size_t napps,
                                                       pmix_spawn_cbfunc_t cbfunc, void *cbdata);
+/* Is a connect's PMIX_PROC_INFO_ARRAY / PMIX_JOB_INFO_ARRAY entry the right
+ * shape, naming one participant of procs[] and only that one? Fills exactly
+ * one of proc/nspace, pointing into the entry. */
+PRTE_EXPORT bool prte_pmix_server_connect_endpt_check(const pmix_info_t *entry,
+                                                      const pmix_proc_t *procs, size_t nprocs,
+                                                      const pmix_proc_t **proc,
+                                                      const char **nspace);
 PRTE_EXPORT extern pmix_status_t pmix_server_connect_fn(const pmix_proc_t procs[], size_t nprocs,
                                                         const pmix_info_t info[], size_t ninfo,
                                                         pmix_op_cbfunc_t cbfunc, void *cbdata);
@@ -488,8 +528,8 @@ PRTE_EXPORT extern void pmix_server_query_resp(int status, pmix_proc_t *sender,
                                                pmix_data_buffer_t *buffer, prte_rml_tag_t tg,
                                                void *cbdata);
 
-PRTE_EXPORT extern int prte_pmix_server_tool_may_join(prte_job_t *jdata, pmix_rank_t rank,
-                                                      uid_t uid);
+PRTE_EXPORT extern int prte_pmix_server_tool_may_join(const char *nspace, prte_job_t *jdata,
+                                                      pmix_rank_t rank, uid_t uid);
 PRTE_EXPORT extern int prte_pmix_server_register_tool(prte_pmix_server_req_t *cd);
 
 PRTE_EXPORT extern int pmix_server_cache_job_info(prte_job_t *jdata, pmix_info_t *info);
@@ -789,6 +829,10 @@ typedef struct {
     char *scheduler_uids;
     uint32_t *sched_uids;
     size_t nsched_uids;
+    /* where a batch job's output goes when its request did not say: a file
+     * stem, relative to the job's working directory unless absolute. Empty
+     * for no default (prte_pmix_batch_output) */
+    char *batch_output;
     /* who may act on the DVM itself - a pmix_access_t, made from the
      * --rtos users=/groups= the DVM was started with */
     void *dvm_access;
@@ -983,13 +1027,23 @@ PRTE_EXPORT bool prte_pmix_server_request_permitted(const pmix_proc_t *requestor
  * of the job it asks to start? A job's parent decides the session it runs
  * in, whose allocation it may draw on, and whose job it is connected to,
  * so naming one is acting for the parent's job: a process of the
- * requester's own job may always be named, and any other only by a
- * requester permitted on the parent's job (prte_pmix_server_request_permitted).
- * A parent whose job is not known here admits only root, our own user and
- * ourselves. */
+ * requester's own job may always be named, and any other only by ourselves
+ * or by a user that may act as the parent job's owner
+ * (prte_pmix_server_job_owner_permitted). A parent whose job is not known
+ * here admits only root, our own user and ourselves. */
 PRTE_EXPORT bool prte_pmix_server_parent_permitted(const pmix_proc_t *requestor,
                                                    const pmix_info_t *info, size_t ninfo,
                                                    const pmix_proc_t *parent);
+
+/* May uid act as the job's owner: the owner, root or our own user - not a
+ * user the job's access list admits */
+PRTE_EXPORT bool prte_pmix_server_job_owner_permitted(uid_t uid, prte_job_t *jdata);
+
+/* Whether a name is the DVM's scheduler's (strictly), and whether a
+ * namespace is its. Nothing else may hold that namespace - see
+ * pmix_server_access.c */
+PRTE_EXPORT bool prte_pmix_server_is_scheduler(const pmix_proc_t *proc);
+PRTE_EXPORT bool prte_pmix_server_scheduler_nspace(const char *nspace);
 
 /* May the requester an up-call's info names change what the DVM consists
  * of - create a session, say? The scheduler, ourselves, root, our own user,

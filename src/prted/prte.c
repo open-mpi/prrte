@@ -678,6 +678,15 @@ PRTE_EXPORT int prte(int argc, char *argv[])
 
     /** RUN INDEPENDENTLY */
 
+    /* --dvm-user names the user of a DVM to connect to: alone, we start
+     * our own DVM and connect to none, so the user asked for something
+     * that cannot happen */
+    if (NULL != pmix_cmd_line_get_param(&results, PRTE_CLI_DVM_USER)) {
+        prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-prterun.txt", "dvm-user-without-dvm",
+                       true, prte_tool_basename, prte_tool_basename);
+        return 1;
+    }
+
     /* -v was accepted and never read: "verbose" was a file-scope bool
      * hardwired to false, so every "if (verbose)" below it was dead and the
      * option did nothing at all */
@@ -1602,19 +1611,14 @@ static void surekill(void)
                 PRTE_FLAG_TEST(child, PRTE_PROC_FLAG_ALIVE)) {
                 pid = child->pid;
 #if HAVE_SETPGID
-                {
-                    pid_t pgrp;
-                    pgrp = getpgid(pid);
-                    if (-1 != pgrp) {
-                        /* target the lead process of the process
-                         * group so we ensure that the signal is
-                         * seen by all members of that group. This
-                         * ensures that the signal is seen by any
-                         * child processes our child may have
-                         * started
-                         */
-                        pid = -pgrp;
-                    }
+                /* the group the child was given at fork, so that the
+                 * processes it started die too - that group, and the
+                 * child on its own once it has left it; a group it moved
+                 * itself into is not ours to kill (see
+                 * odls_default_kill_local()) */
+                kill(-pid, SIGKILL);
+                if (pid == getpgid(pid)) {
+                    continue;
                 }
 #endif
                 kill(pid, SIGKILL);

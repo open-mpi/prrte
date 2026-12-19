@@ -59,7 +59,9 @@ void pmix_server_alloc_request_resp(int status, pmix_proc_t *sender,
                         PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), req_index,
                         PMIx_Error_string(ret));
 
-    req = pmix_pointer_array_get_item(&prte_pmix_server_globals.local_reqs, req_index);
+    /* only a request we relayed to the scheduler: the table holds every
+     * kind of request */
+    req = prte_pmix_server_req_find(req_index, PRTE_PMIX_SERVER_REQ_SCHED);
     if (NULL == req) {
         /* The index arrived on the wire, so it is unchecked - but it is also
          * OUR index, echoed back, so a miss means the request was retired
@@ -84,7 +86,7 @@ void pmix_server_alloc_request_resp(int status, pmix_proc_t *sender,
         req->ninfo = 0;
         goto ANSWER;
     }
-    if (!prte_pmix_count_fits(buffer, req->ninfo)) {
+    if (!prte_pmix_count_fits_type(buffer, req->ninfo, PMIX_INFO)) {
         rc = PMIX_ERR_BAD_PARAM;
         PMIX_ERROR_LOG(rc);
         ret = rc;
@@ -147,6 +149,7 @@ pmix_status_t prte_pmix_set_scheduler(void)
     pmix_status_t rc;
     pmix_info_t *info;
     size_t n, ninfo;
+    pmix_proc_t found;
 
     if (!prte_pmix_server_globals.scheduler_connected) {
         /* Look for a scheduler to attach to - ONCE.
@@ -186,8 +189,8 @@ pmix_status_t prte_pmix_set_scheduler(void)
                             "%s looking for a scheduler to attach to with %"
                             PRIsize_t " directives",
                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), ninfo);
-        rc = PMIx_tool_attach_to_server(NULL, &prte_pmix_server_globals.scheduler,
-                                        info, ninfo);
+        PMIX_LOAD_PROCID(&found, NULL, PMIX_RANK_INVALID);
+        rc = PMIx_tool_attach_to_server(NULL, &found, info, ninfo);
         pmix_output_verbose(2, prte_pmix_server_globals.output,
                             "%s scheduler attach returned %s",
                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
@@ -196,6 +199,20 @@ pmix_status_t prte_pmix_set_scheduler(void)
         if (PMIX_SUCCESS != rc) {
             return rc;
         }
+        /* The scheduler's namespace becomes its alone - a request in it is
+         * taken for the scheduler's - so, as when it attaches to us
+         * (_toolconn), it may not be one a job or a tool already holds.
+         * Nothing is recorded, and the scheduler may still attach to us
+         * once the namespace is free. */
+        if (PMIX_NSPACE_INVALID(found.nspace) ||
+            NULL != prte_get_job_data_object(found.nspace)) {
+            pmix_output_verbose(2, prte_pmix_server_globals.output,
+                                "%s not using scheduler %s: its namespace is held",
+                                PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_NAME_PRINT(&found));
+            (void) PMIx_tool_disconnect(&found);
+            return PMIX_ERR_EXISTS;
+        }
+        PMIX_XFER_PROCID(&prte_pmix_server_globals.scheduler, &found);
         prte_pmix_server_globals.scheduler_connected = true;
     }
 
@@ -342,7 +359,7 @@ static void _alloc_request(int sd, short args, void *cbdata)
     PMIX_ACQUIRE_OBJECT(req);
 
     /* add this request to our local request tracker array */
-    req->local_index = pmix_pointer_array_add(&prte_pmix_server_globals.local_reqs, req);
+    prte_pmix_server_req_track(req, PRTE_PMIX_SERVER_REQ_SCHED);
 
     if (!PRTE_PROC_IS_MASTER) {
         /* if we are not the DVM master, then we have to send
@@ -597,7 +614,7 @@ static void _resblk_request(int sd, short args, void *cbdata)
 
     PMIX_ACQUIRE_OBJECT(req);
 
-    req->local_index = pmix_pointer_array_add(&prte_pmix_server_globals.local_reqs, req);
+    prte_pmix_server_req_track(req, PRTE_PMIX_SERVER_REQ_SCHED);
 
     if (!PRTE_PROC_IS_MASTER) {
         /* the scheduler is the master's to reach */

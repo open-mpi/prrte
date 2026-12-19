@@ -71,6 +71,7 @@ plm/
     plm_base_launch_support.c # the heart: state handlers, daemon callback/wireup, setup_vm, arg building
     plm_base_prted_cmds.c     # xcast-based terminate/kill/signal commands to daemons
     plm_base_jobid.c          # HNP nspace + per-job jobid assignment
+    plm_base_job_grow.c       # adding procs to a running job (PMIX_SPAWN_ADD_TO_NSPACE)
     help-plm-base.txt         # user-facing error text
   ssh/                        # DEFAULT/fallback (pri 10): rsh/ssh tree-spawn — the reference impl
   slurm/                      # SLURM (pri 75): one srun launches all prteds
@@ -374,7 +375,14 @@ tools/daemons on `PRTE_RML_TAG_PLM`. It runs inside an event (so it is
 thread-safe on the progress thread) and switches on
 `prte_plm_cmd_flag_t`:
 
-- **`PRTE_PLM_LAUNCH_JOB_CMD`** — the big one. Unpacks a `prte_job_t`,
+- **`PRTE_PLM_LAUNCH_JOB_CMD`** — the big one. The requester's room number
+  comes first, ahead of the `prte_job_t`, so that a job object that fails
+  to unpack - a payload over PMIx's `bfrops_base_max_unpack_size`, say -
+  is still answered: the answer carries the room number, which is all
+  `pmix_server_launch_resp()` matches on, and an answer without one is
+  dropped and leaves the requester waiting forever. (The job object also
+  carries it, as `PRTE_JOB_ROOM_NUM`, for the success path's answer in
+  `plm_base_launch_support.c`.) Then it unpacks the `prte_job_t`,
   records the originator, assigns a `schizo` personality
   (`prte_schizo_base_detect_proxy`), resolves the target **session(s)**
   (spawn-target list via `resolve_spawn_targets`, else session-id /
@@ -393,6 +401,17 @@ thread-safe on the progress thread) and switches on
   namespace in the DVM. `prte_plm_base_create_jobid()` runs immediately
   after the unpack, before anything else looks at the job. Registering it
   in `prte_job_data` is a separate, later step — see the base guide.
+- **Who may send.** Every command on this tag is taken only from a daemon
+  of this DVM (strict namespace, and a rank the daemon job holds). The
+  four reports on a proc - `UPDATE_PROC_STATE`, `REGISTERED_CMD`,
+  `READY_FOR_DEBUG_CMD`, `LOCAL_LAUNCH_COMP_CMD` - are taken only from the
+  daemon of the node the proc was placed on (`proc->node->daemon`), since
+  only it knows how the proc is doing; a daemon reports on itself the same
+  way. A report also carrying a pid is refused when the pid is negative or
+  1, which `kill()` reads as a whole set of processes, and one carrying a
+  state is refused when the state is not one a proc can be in
+  (`prte_proc_state_reportable()`). A refused report changes nothing - no
+  pid, state, exit code or count - and is logged at verbosity 1.
 - **`PRTE_PLM_UPDATE_PROC_STATE`** — daemons report per-proc pid/state/
   exit-code; the handler activates the corresponding proc state.
 - **`PRTE_PLM_REGISTERED_CMD`** — procs registered for sync; advances to
@@ -418,6 +437,62 @@ thread-safe on the progress thread) and switches on
   "this peer was not a client of mine", and a namespace that turns out to be
   an application job must not be terminated on the strength of that. An
   unknown namespace is not an error; the DVM may have discarded it already.
+
+### Adding procs to a running job (`plm_base_job_grow.c`)
+
+`PMIx_Spawn` with `PMIX_SPAWN_ADD_TO_NSPACE` names a running job, and the
+procs it asks for join that job - new apps, new ranks after the job's
+highest - instead of making a job of their own. The request comes through
+`PRTE_PLM_LAUNCH_JOB_CMD` like any spawn, but it **is not a job**: it is
+given the target's namespace rather than one of its own,
+`prte_plm_base_job_grow_check()` decides there whether it may proceed (the
+target must be a running application job; the requester must be one of its
+procs or run as its owner - a tool the owner started, such as a workflow
+manager resizing the job from outside, qualifies - or be privileged
+(`prte_pmix_server_privileged()`: root or the DVM's own user), as for the
+DVM's other privileged requests. `test_spawn_grow` in the swarm harness
+covers the owner's tool, root growing another user's job, and another
+user's tool being refused; `PMIX_SPAWN_ALLOC`, `PMIX_SPAWN_TARGET` and
+colocation are refused), and it skips the session and spawn-tree linking.
+It still goes through add-host handling and the `prte_cache`/`prte_plm.spawn`
+path, and leaves the launch path at `INIT`: `prte_plm_base_setup_job()`
+hands it to `prte_plm_base_job_grow_start()` instead of entering it in
+`prte_job_data`.
+
+The grow then:
+
+1. appends the request's apps to the target and sets `PRTE_JOB_GROW_APP`
+   (first new app) and `PRTE_JOB_GROW_RANK` (first new rank) on it - both
+   `GLOBAL`, so they travel in the launch message - and
+   `PRTE_JOB_FLAG_LAUNCH_PENDING`;
+2. activates the **target** at `MAP`. The mapper places only the apps from
+   `PRTE_JOB_GROW_APP` on, per app, with each app's policy defaulting to
+   the job's (the server pushed any map/rank/bind directive the request
+   carried onto its apps), ranked from `PRTE_JOB_GROW_RANK`;
+3. continues through `SYSTEM_PREP`, `LAUNCH_APPS` and `SEND_LAUNCH_MSG` as
+   a launch does. The daemons merge the new procs into the job they hold
+   (see the odls guide) and register it with their PMIx server as an
+   update;
+4. is answered at `RUNNING`: the job's `num_launched` reaches its new
+   `num_procs` once every new proc is reported, `prte_plm_base_post_launch()`
+   finds the grow (`prte_plm_base_job_grow_launched()`), and the requester is
+   sent the target's namespace through `prte_plm_base_spawn_response()` on
+   the request object.
+
+**The job's state never moves.** The handlers that would record `MAP`,
+`MAP_COMPLETE`, `SYSTEM_PREP` or `LAUNCH_APPS` leave a growing job's state
+alone, so the job stays `RUNNING` and the errmgr and `check_complete()`
+treat its own procs exactly as before. A failure to place or start the new
+procs reaches the errmgr as a job state; `prte_plm_base_job_grow_failed()`
+claims it while the launch message has not gone, rolls the grow back (procs,
+apps, nodes the grow brought into the map) and answers the requester, and
+the job carries on. Once the launch message has gone the new procs are the
+job's, and so are their failures. A job that ends while a grow is in flight
+cancels it (`prte_plm_base_job_grow_cancel()` from `check_complete()`, and
+the `MAP`/`LAUNCH_APPS` handlers checking `prte_plm_base_job_grow_abandoned()`).
+
+One grow is in flight per job; a request for a job already growing waits
+behind it. `examples/spawn_grow.c` exercises the whole path.
 
 ### orted command-line construction
 
@@ -706,7 +781,7 @@ Launching daemons needs real nodes, so the coverage is split in three:
 
 | Layer | What it covers |
 |-------|----------------|
-| [`test/unit/plm/test_plm.c`](../../../test/unit/plm/) (`make check`) | Everything the launch path builds *before* it forks: `plm_types.h` state/command-code uniqueness and the UNTERMINATED/TERMINATED/ERROR boundaries, the module vtable contract (default + `ssh`), `prte_plm_base_wrap_args`, `prte_plm_base_setup_prted_cmd` (plain / wrapped / custom agent), the full `prte_plm_base_prted_append_basic_args` command line (vpid template slot, rmaps/ras/plm suppression, `=`-bearing MCA values, the `pass_environ_mca_params` opt-out), `set_hnp_name`/`create_jobid` nspace assignment, the `UPDATE_PROC_STATE` round trip, and **`setup_virtual_machine`'s per-launch accounting** (`test_setup_vm`: each pass reports its own `num_new_daemons`/`daemon_vpid_start`, including the second launch that adds one node and the no-op third pass). It builds the global job/node pools by hand, as `test/unit/ras` does. |
+| [`test/unit/plm/test_plm.c`](../../../test/unit/plm/) (`make check`) | Everything the launch path builds *before* it forks: `plm_types.h` state/command-code uniqueness and the UNTERMINATED/TERMINATED/ERROR boundaries, the module vtable contract (default + `ssh`), `prte_plm_base_wrap_args`, `prte_plm_base_setup_prted_cmd` (plain / wrapped / custom agent), the full `prte_plm_base_prted_append_basic_args` command line (vpid template slot, rmaps/ras/plm suppression, `=`-bearing MCA values, the `pass_environ_mca_params` opt-out), `set_hnp_name`/`create_jobid` nspace assignment, the `UPDATE_PROC_STATE` round trip, the sender checks on the proc reports (`test_reports_from_host_daemon`), and **`setup_virtual_machine`'s per-launch accounting** (`test_setup_vm`: each pass reports its own `num_new_daemons`/`daemon_vpid_start`, including the second launch that adds one node and the no-op third pass). It builds the global job/node pools by hand, as `test/unit/ras` does. |
 | [`test/offline`](../../../test/offline/) (`make -C test/offline check-offline`) | `setup_virtual_machine` on the `DO_NOT_LAUNCH` path, via the mapper matrix. |
 | [`contrib/dockerswarm`](../../../contrib/dockerswarm/) (`run-tests.sh linux`) | The real launch: radix-2 **tree-spawn** fan-out across 8 nodes (only a multi-level tree proves `remote_spawn` recursed), flat `no_tree_spawn` launch, `num_concurrent=1` throttled launch, an `=`-bearing MCA value surviving onto the prted cmd line, `pass_environ_mca_params 0`, node-name/alias reconciliation (allocate by IP, then `--host` by both the reported name and the original address), and a **second launch into a running DVM** (`--add-host`) adding exactly the one daemon it needs. |
 
