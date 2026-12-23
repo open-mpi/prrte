@@ -161,6 +161,12 @@ PRTE_EXPORT extern int prte_exit_status;
  * --host syntax. */
 #define PRTE_ACTIVATE_HOSTS "prte.activate.hosts"
 
+/* Spawn directive giving the directory the tool was run in, against which the
+ * relative names in the app's preload directives are to be read.  The app's
+ * working directory will not do: "--wdir" and "--set-cwd-to-session-dir"
+ * replace it.  The value is an absolute path. */
+#define PRTE_PRELOAD_DIR "prte.preload.dir"
+
 /* Spawn directive carrying the "--xterm" value: the ranks whose output is to
  * be displayed in their own xterm window.  PMIx has no attribute for this.
  * The value is a string in prte_parse_xterm_option() syntax. */
@@ -432,8 +438,14 @@ typedef struct {
     hwloc_cpuset_t available;
     /* cache the cpuset prior to mapping a job for easy reset */
     hwloc_cpuset_t jobcache;
-    /** number of procs on this node */
+    /** number of procs on this node that take a slot - every proc but a
+     * tool's (see prte_app_is_tool) */
     prte_node_rank_t num_procs;
+    /** number of tool procs on this node - debugger daemons, and the procs
+     * of a job spawned as a tool's.  They take no slot, so they are kept
+     * out of num_procs and slots_inuse, but they count toward
+     * prte_rmaps_base_max_procs_per_node with everything else */
+    prte_node_rank_t num_tool_procs;
     /* array of pointers to procs on this node */
     pmix_pointer_array_t *procs;
     /** State of this node */
@@ -595,6 +607,30 @@ typedef struct prte_job_t {
 } prte_job_t;
 PRTE_EXPORT PMIX_CLASS_DECLARATION(prte_job_t);
 
+/* Whether the procs of this app are a tool's: a debugger daemon, or any
+ * proc of a job spawned as a tool's.  One test for every place that counts
+ * procs onto a node or off it - the counts go wrong the moment two of them
+ * disagree.  A spawn flags a tool job's apps as well (pmix_server_dyn.c),
+ * and both flags reach the daemons, so either one is enough. */
+static inline bool prte_app_is_tool(const prte_job_t *jdata, const prte_app_context_t *app)
+{
+    return ((NULL != jdata && PRTE_FLAG_TEST(jdata, PRTE_JOB_FLAG_TOOL)) ||
+            (NULL != app && PRTE_FLAG_TEST(app, PRTE_APP_FLAG_TOOL)));
+}
+
+/* What is known of a proc's launch. The state word cannot say: it moves on
+ * when the proc ends, and a proc can end before its launch is reported. */
+typedef enum {
+    /* nothing has been heard */
+    PRTE_PROC_LAUNCH_UNKNOWN = 0,
+    /* the odls has handed it to a fork that has not reported back */
+    PRTE_PROC_LAUNCH_IN_FLIGHT,
+    /* it was started - whatever has become of it since */
+    PRTE_PROC_LAUNCH_STARTED,
+    /* it could not be started */
+    PRTE_PROC_LAUNCH_FAILED
+} prte_proc_launch_t;
+
 struct prte_proc_t {
     /** Base object so this can be put on a list */
     pmix_list_item_t super;
@@ -631,6 +667,8 @@ struct prte_proc_t {
     prte_proc_state_t last_errmgr_state;
     /* process state */
     prte_proc_state_t state;
+    /* how its launch went - progress thread only */
+    prte_proc_launch_t launch;
     /* exit code */
     prte_exit_code_t exit_code;
     /* the app_context that generated this proc */

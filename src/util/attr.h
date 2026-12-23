@@ -105,6 +105,7 @@ typedef uint8_t prte_app_context_flags_t;
  * memory by. Takes precedence over the job's PRTE_JOB_MEMBIND. */
 #define PRTE_APP_MEMBIND            43 /* uint16_t memory binding attribute */
 #define PRTE_APP_MAP_NIC            44 /* uint16_t: NICs from its GPU's root complex given to each proc */
+#define PRTE_APP_PRELOAD_DIR        45 /* char* directory that relative names of files to preload are read against */
 
 #define PRTE_APP_MAX_KEY 100
 
@@ -145,7 +146,8 @@ typedef uint16_t prte_job_flags_t;
 #define PRTE_JOB_FLAG_LAUNCH_PENDING    0x0002 // registered to launch, launch message not yet broadcast (master only)
 #define PRTE_JOB_FLAG_RESTARTED         0x0004 // some procs in this job are being restarted
 #define PRTE_JOB_FLAG_ABORTED           0x0008 // did this job abort?
-#define PRTE_JOB_FLAG_TERMINATING       0x0010 // check_complete has begun this job's termination (master only)
+#define PRTE_JOB_FLAG_TERMINATING       0x0010 // the job is over: on the master, check_complete has begun its termination;
+                                               // on a daemon, the master has said so
 #define PRTE_JOB_FLAG_FORWARD_OUTPUT    0x0020 // forward output from the apps
 #define PRTE_JOB_FLAG_DO_NOT_MONITOR    0x0040 // do not monitor apps for termination
 #define PRTE_JOB_FLAG_FORWARD_COMM      0x0080 //
@@ -345,6 +347,19 @@ typedef uint16_t prte_job_flags_t;
                                                                        // linked into its requester's spawn tree, connected to it,
                                                                        // or told it has a PMIX_PARENT_ID
 #define PRTE_JOB_MAP_NIC                    (PRTE_JOB_START_KEY + 140) // uint16_t - NICs from its GPU's root complex given to each proc
+#define PRTE_JOB_ADD_TO_NSPACE              (PRTE_JOB_START_KEY + 141) // char* - the running job a spawn request is adding its procs to
+                                                                       // (PMIX_SPAWN_ADD_TO_NSPACE). Set on the request, which is
+                                                                       // never itself a job: its apps join the named one
+#define PRTE_JOB_GROW_APP                   (PRTE_JOB_START_KEY + 142) // int32_t - index of the first app a grow in flight added to
+                                                                       // this job: the mapper places only that app and those after it
+#define PRTE_JOB_GROW_RANK                  (PRTE_JOB_START_KEY + 143) // uint32_t - first rank a grow in flight added to this job. A
+                                                                       // daemon reports the launch and registration of those ranks
+                                                                       // only - the ones below were counted when the job started
+#define PRTE_JOB_NSPACE_UPDATE              (PRTE_JOB_START_KEY + 144) // bool - register the job with the PMIx server as an update of
+                                                                       // the namespace it already holds (PMIX_NSPACE_UPDATE)
+#define PRTE_JOB_RLIMITS                    (PRTE_JOB_START_KEY + 145) // char* - the resource limits the job's requester asked its procs
+                                                                       // to run under (PMIX_SPAWN_RLIMITS), checked at the spawn. Each
+                                                                       // daemon lowers a child's limits to them before it execs
 
 #define PRTE_JOB_MAX_KEY (PRTE_JOB_START_KEY + 200)
 
@@ -432,6 +447,11 @@ typedef uint16_t prte_session_flags_t;
                                                // allocation but not granted it: the session holds
                                                // no nodes, and only the lookups that say so find
                                                // it (see prte_get_pending_session)
+#define PRTE_SESSION_FLAG_LAUNCHING     0x0400 // the job the scheduler instantiated the session
+                                               // with is being launched, and the scheduler has
+                                               // not yet been answered: the answer, not a
+                                               // completion report, settles the session until
+                                               // then (instantiate_spawn_cb)
 
 
 /*** FLAG OPS ***/

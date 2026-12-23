@@ -75,6 +75,7 @@
 #include "src/mca/state/state.h"
 #include "src/rml/rml_contact.h"
 #include "src/rml/rml.h"
+#include "src/rml/oob/oob.h"
 #include "src/runtime/data_server/prte_data_server.h"
 #include "src/runtime/prte_globals.h"
 #include "src/threads/pmix_threads.h"
@@ -91,8 +92,6 @@
  * Local utility functions
  */
 static void pmix_server_dmdx_recv(int status, pmix_proc_t *sender, pmix_data_buffer_t *buffer,
-                                  prte_rml_tag_t tg, void *cbdata);
-static void pmix_server_dmdx_resp(int status, pmix_proc_t *sender, pmix_data_buffer_t *buffer,
                                   prte_rml_tag_t tg, void *cbdata);
 static void pmix_server_log(int status, pmix_proc_t *sender, pmix_data_buffer_t *buffer,
                             prte_rml_tag_t tg, void *cbdata);
@@ -273,14 +272,17 @@ static char *prte_attrs_spawn[] = {"PMIX_PERSONALITY",
                                    "PMIX_JOB_CONTINUOUS",
                                    "PMIX_NOTIFY_COMPLETION",
                                    /* who asked, and against what allocation */
-                                   "PMIX_PARENT_ID",
                                    "PMIX_REQUESTOR_IS_TOOL",
                                    "PMIX_SPAWN_TOOL",
+                                   "PMIX_SPAWN_RLIMITS",
                                    "PMIX_SESSION_ID",
                                    "PMIX_ALLOC_ID",
                                    "PMIX_ALLOC_REQ_ID",
                                    "PMIX_SPAWN_TARGET",
                                    "PMIX_SPAWN_ALLOC",
+#if defined(PMIX_SPAWN_ADD_TO_NSPACE) && PRTE_PMIX_NSPACE_UPDATE
+                                   "PMIX_SPAWN_ADD_TO_NSPACE",
+#endif
                                    /* debugger support */
                                    "PMIX_DEBUG_STOP_ON_EXEC",
                                    "PMIX_DEBUG_STOP_IN_INIT",
@@ -579,13 +581,14 @@ void pmix_server_register_params(void)
                                       "before it is answered as not found (default 60)",
                                       PMIX_MCA_BASE_VAR_TYPE_UNSIGNED_INT,
                                       &prte_pmix_server_globals.dmdx_job_wait);
-    prte_pmix_server_globals.dmdx_job_wait_max = 1024;
-    (void) pmix_mca_base_var_register("prte", "pmix", NULL, "dmodex_job_wait_max",
-                                      "How many requests for the data of jobs this daemon "
-                                      "has not yet heard of may wait at once. Beyond this, a "
-                                      "new one is answered as not found at once (default 1024)",
+    prte_pmix_server_globals.dmdx_wait_max = 1024;
+    (void) pmix_mca_base_var_register("prte", NULL, NULL, "dmodex_wait_max",
+                                      "How many requests for the data of any one job this "
+                                      "daemon has not yet heard of may wait at once. Beyond "
+                                      "this, a new one for that job is answered as not found "
+                                      "at once (default 1024)",
                                       PMIX_MCA_BASE_VAR_TYPE_UNSIGNED_INT,
-                                      &prte_pmix_server_globals.dmdx_job_wait_max);
+                                      &prte_pmix_server_globals.dmdx_wait_max);
 
     /* the users a scheduler may run as, besides root and our own */
     prte_pmix_server_globals.scheduler_uids = NULL;
@@ -596,6 +599,20 @@ void pmix_server_register_params(void)
                                       "runs as",
                                       PMIX_MCA_BASE_VAR_TYPE_STRING,
                                       &prte_pmix_server_globals.scheduler_uids);
+
+    /* where a batch job's output goes by default - see setup_batch_job()
+     * in pmix_server_session.c */
+    prte_pmix_server_globals.batch_output = "prte";
+    (void) pmix_mca_base_var_register("prte", "pmix", NULL, "batch_output",
+                                      "Where the output of a batch job goes when its request "
+                                      "names no place: a scheduler-instantiated session's job "
+                                      "whose requester is not connected to this DVM. A file "
+                                      "stem, relative to the job's working directory (its "
+                                      "owner's home directory if it has none) unless absolute; "
+                                      "each process writes <stem>.<namespace>.<rank>.out and "
+                                      ".err. Empty for no default (default: prte)",
+                                      PMIX_MCA_BASE_VAR_TYPE_STRING,
+                                      &prte_pmix_server_globals.batch_output);
 
     /* whether or not to generate device distances */
     (void) pmix_mca_base_var_register("prte", "pmix", NULL, "generate_distances",
@@ -815,7 +832,10 @@ static void regcbfunc(pmix_status_t status, size_t ref, void *cbdata)
 /* Relay the scheduler's allocation-timeout warning to the process that
  * requested the allocation. PRRTE is a pure relay here: it neither sets the
  * timeout nor generates the warning, only re-emits it as a directed event to
- * the recorded requestor. */
+ * the recorded requestor - attributed to us, so the requestor cannot tell
+ * who raised it. PMIx runs this handler for the event whoever raised it, a
+ * client or tool of any user among them, so it is relayed only when the
+ * scheduler raised it. */
 static void _alloc_timeout_warning(int sd, short args, void *cbdata)
 {
     prte_pmix_server_op_caddy_t *cd = (prte_pmix_server_op_caddy_t *) cbdata;
@@ -831,6 +851,14 @@ static void _alloc_timeout_warning(int sd, short args, void *cbdata)
     PRTE_HIDE_UNUSED_PARAMS(sd, args);
 
     PMIX_ACQUIRE_OBJECT(cd);
+
+    if (!prte_pmix_server_is_scheduler(&cd->proc)) {
+        pmix_output_verbose(2, prte_pmix_server_globals.output,
+                            "%s dropping an allocation-timeout warning from %s, "
+                            "which is not the scheduler",
+                            PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_NAME_PRINT(&cd->proc));
+        goto done;
+    }
 
     for (n = 0; n < cd->ninfo; n++) {
         if (PMIx_Check_key(cd->info[n].key, PMIX_ALLOC_ID)) {
@@ -903,13 +931,19 @@ static void alloc_timeout_warning_hdlr(size_t evhdlr_registration_id, pmix_statu
                                        pmix_event_notification_cbfunc_fn_t cbfunc, void *cbdata)
 {
     prte_pmix_server_op_caddy_t *cd;
-    PRTE_HIDE_UNUSED_PARAMS(evhdlr_registration_id, status, source, results, nresults);
+    PRTE_HIDE_UNUSED_PARAMS(evhdlr_registration_id, status, results, nresults);
 
     /* this executes on the PMIx progress thread, and we must access
      * the session tracker - shift to our event base. The info array
      * remains valid until we invoke the notification callback, so
-     * carry the pointers across */
+     * carry the pointers across; who raised it is copied, and judged
+     * there */
     cd = PMIX_NEW(prte_pmix_server_op_caddy_t);
+    if (NULL != source) {
+        PMIX_XFER_PROCID(&cd->proc, source);
+    } else {
+        PMIX_LOAD_PROCID(&cd->proc, NULL, PMIX_RANK_INVALID);
+    }
     cd->info = info;
     cd->ninfo = ninfo;
     cd->evcbfunc = cbfunc;
@@ -1020,6 +1054,9 @@ int pmix_server_init(void)
     prte_pmix_server_connection_init();
     PMIX_CONSTRUCT(&prte_pmix_server_globals.local_reqs, pmix_pointer_array_t);
     pmix_pointer_array_init(&prte_pmix_server_globals.local_reqs, 128, INT_MAX, 2);
+    PMIX_CONSTRUCT(&prte_pmix_server_globals.dmdx_waiting, pmix_hash_table_t);
+    pmix_hash_table_init(&prte_pmix_server_globals.dmdx_waiting, 32);
+    PMIX_CONSTRUCT(&prte_pmix_server_globals.dmdx_wait_list, pmix_list_t);
     PMIX_CONSTRUCT(&prte_pmix_server_globals.remote_reqs, pmix_pointer_array_t);
     pmix_pointer_array_init(&prte_pmix_server_globals.remote_reqs, 128, INT_MAX, 2);
     PMIX_CONSTRUCT(&prte_pmix_server_globals.notifications, pmix_list_t);
@@ -1152,6 +1189,26 @@ int pmix_server_init(void)
 #endif
     }
 
+#if PRTE_PMIX_RNDZ_DEFER
+    /* With ras_base_launch_orted_on_hn, a daemon of ours (rank 1) runs on
+     * this node and hosts every application proc here: the HNP takes none
+     * (NO_USE_LOCAL). That daemon is the one a tool on this node naming
+     * the DVM's namespace or session is to reach, and the two of us cannot
+     * both hold the node's rendezvous files by those names - so the HNP
+     * leaves them to it, and is found here by its pid alone (and as the
+     * system server, if it is one) */
+    if (PRTE_PROC_IS_MASTER && prte_ras_base.launch_orted_on_hn &&
+        prte_pmix_server_globals.tool_support) {
+        flag = true;
+        PMIX_INFO_LIST_ADD(prc, ilist, PMIX_SERVER_RNDZ_DEFER, &flag, PMIX_BOOL);
+        if (PMIX_SUCCESS != prc) {
+            PMIX_INFO_LIST_RELEASE(ilist);
+            rc = prte_pmix_convert_status(prc);
+            return rc;
+        }
+    }
+#endif
+
     if (PRTE_PROC_IS_MASTER) {
         // mark ourselves as a gateway server
         PMIX_INFO_LIST_ADD(prc, ilist, PMIX_SERVER_GATEWAY, NULL, PMIX_BOOL);
@@ -1241,6 +1298,25 @@ int pmix_server_init(void)
                 rc = prte_pmix_convert_status(prc);
                 return rc;
             }
+#if PRTE_PMIX_HAVE_SERVER_UID_LIST
+            /* the scheduler it finds has to run as a user that may be our
+             * scheduler, as one attaching to us does (_toolconn) */
+            {
+                char *uids = prte_pmix_server_scheduler_uid_list();
+
+                if (NULL == uids) {
+                    PMIX_INFO_LIST_RELEASE(ilist);
+                    return PRTE_ERR_OUT_OF_RESOURCE;
+                }
+                PMIX_INFO_LIST_ADD(prc, ilist, PMIX_SERVER_UID, uids, PMIX_STRING);
+                free(uids);
+                if (PMIX_SUCCESS != prc) {
+                    PMIX_INFO_LIST_RELEASE(ilist);
+                    rc = prte_pmix_convert_status(prc);
+                    return rc;
+                }
+            }
+#endif
         }
 
     } else {
@@ -1376,6 +1452,13 @@ int pmix_server_init(void)
         return prte_pmix_convert_status(prc);
     }
     PMIX_INFO_FREE(info, ninfo);
+
+    /* PMIx's parameters are registered now: the message limit has to agree
+     * with its unpack ceiling */
+    rc = prte_oob_tcp_coordinate_limits();
+    if (PRTE_SUCCESS != rc) {
+        return rc;
+    }
     rc = PRTE_SUCCESS;
 
     /* A persistent system controller asked PMIx to attach to a scheduler if
@@ -1649,6 +1732,15 @@ void pmix_server_finalize(void)
             PMIX_RELEASE(cd);
         }
     }
+    /* a request waiting for its job holds its armed cycle timer */
+    while (NULL != (cd = (prte_pmix_server_req_t *)
+                    pmix_list_remove_first(&prte_pmix_server_globals.dmdx_wait_list))) {
+        if (cd->cycle_active) {
+            prte_event_del(&cd->cycle);
+            cd->cycle_active = false;
+        }
+        PMIX_RELEASE(cd);
+    }
     for (int i = 0; i < prte_pmix_server_globals.remote_reqs.size; i++) {
         cd = (prte_pmix_server_req_t*)pmix_pointer_array_get_item(&prte_pmix_server_globals.remote_reqs, i);
         if (NULL != cd) {
@@ -1666,6 +1758,8 @@ void pmix_server_finalize(void)
 
     PMIX_DESTRUCT(&prte_pmix_server_globals.remote_reqs);
     PMIX_DESTRUCT(&prte_pmix_server_globals.local_reqs);
+    PMIX_DESTRUCT(&prte_pmix_server_globals.dmdx_waiting);
+    PMIX_DESTRUCT(&prte_pmix_server_globals.dmdx_wait_list);
     PMIX_LIST_DESTRUCT(&prte_pmix_server_globals.notifications);
     PMIX_LIST_DESTRUCT(&prte_pmix_server_globals.psets);
     PMIX_LIST_DESTRUCT(&prte_pmix_server_globals.departed_jobs);
@@ -1712,18 +1806,53 @@ static void send_error(int status, pmix_proc_t *idreq, pmix_proc_t *remote, int 
 }
 
 
-/* How many departed jobs to remember.  A request can only arrive for one of
- * these if it was already in flight when the job ended, so the window is
- * short; the bound is here because a persistent DVM runs jobs without end
- * and this list would otherwise grow with all of them. */
-#define PRTE_MAX_DEPARTED_JOBS 32
+/* How many departed jobs to remember.  Most requests for one were in flight
+ * when the job ended, so that window is short, but a process may start a
+ * group operation naming a job long after it is over: this is as many as the
+ * PMIx server remembers for that.  The bound is here because a persistent DVM
+ * runs jobs without end and this list would otherwise grow with all of them. */
+#define PRTE_MAX_DEPARTED_JOBS 256
+
+/* Whether a job other than "except" that has a member in this group is still
+ * here. A departed job is not, even if something still holds its object. */
+static bool group_has_job(const prte_pmix_server_pset_t *grp, const pmix_nspace_t except)
+{
+    size_t n;
+
+    for (n = 0; n < grp->num_members; n++) {
+        if (!PMIX_CHECK_NSPACE_STRICT(grp->members[n].nspace, except) &&
+            NULL != prte_get_job_data_object(grp->members[n].nspace) &&
+            !prte_pmix_server_job_has_departed(grp->members[n].nspace)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* This job is ending: forget every group with no member job left. A destruct
+ * removes a group's record, but nothing obliges a job to destruct its groups
+ * before it ends. The master frees such a group's ID by the same rule
+ * (prte_grpcomm_group_id_taken). */
+static void groups_purge(const pmix_nspace_t nspace)
+{
+    prte_pmix_server_pset_t *grp, *next;
+
+    PMIX_LIST_FOREACH_SAFE(grp, next, &prte_pmix_server_globals.groups, prte_pmix_server_pset_t) {
+        if (!group_has_job(grp, nspace)) {
+            pmix_list_remove_item(&prte_pmix_server_globals.groups, &grp->super);
+            PMIX_RELEASE(grp);
+        }
+    }
+}
 
 void prte_pmix_server_job_departed(const pmix_nspace_t nspace)
 {
     prte_namelist_t *nm;
 
-    /* an assemblage this job belonged to may now have nobody left in it */
+    /* an assemblage or a group this job belonged to may now have nobody
+     * left in it */
     prte_pmix_server_connection_purge(nspace);
+    groups_purge(nspace);
 
     if (prte_pmix_server_job_has_departed(nspace)) {
         return;
@@ -1741,6 +1870,18 @@ void prte_pmix_server_job_departed(const pmix_nspace_t nspace)
     nm = PMIX_NEW(prte_namelist_t);
     PMIX_LOAD_PROCID(&nm->name, nspace, PMIX_RANK_WILDCARD);
     pmix_list_append(&prte_pmix_server_globals.departed_jobs, &nm->super);
+}
+
+void prte_pmix_server_psets_drop(prte_job_t *jdata)
+{
+    prte_pmix_server_pset_t *pst, *pst2;
+
+    PMIX_LIST_FOREACH_SAFE(pst, pst2, &prte_pmix_server_globals.psets, prte_pmix_server_pset_t) {
+        if (pst->jdata == jdata) {
+            pmix_list_remove_item(&prte_pmix_server_globals.psets, &pst->super);
+            PMIX_RELEASE(pst);
+        }
+    }
 }
 
 bool prte_pmix_server_job_has_departed(const pmix_nspace_t nspace)
@@ -1939,18 +2080,31 @@ static void modex_resp(pmix_status_t status, char *data, size_t sz, void *cbdata
  * nothing, ever.  Both entry points into this file's dmodex service - the
  * receive and the retry it can defer to - therefore try this first.
  *
+ * Our PMIx server checks the requester of what it is asked for, so what is
+ * answered here has to be checked here.
+ *
  * Returns true if the request has been answered and disposed of. */
 static bool answer_from_job(prte_job_t *jdata, prte_proc_t *proc,
                             pmix_proc_t *pproc, const char *key,
+                            const pmix_info_t *info, size_t ninfo,
                             pmix_proc_t *sender, int remote_index)
 {
     prte_pmix_server_req_t *rq;
     pmix_data_buffer_t dbuf;
-    pmix_byte_object_t bo;
-    pmix_status_t prc;
+    pmix_byte_object_t bo = PMIX_BYTE_OBJECT_STATIC_INIT;
+    pmix_status_t prc, permitted;
 
     if (NULL == key || !prte_pmix_server_derivable_key(key)) {
         return false;
+    }
+    permitted = prte_pmix_server_data_permitted(info, ninfo, jdata);
+    if (PMIX_ERR_NOT_AVAILABLE == permitted) {
+        /* the job is not registered here yet, so we cannot say. Returning
+         * false parks the request on the retry cycle, as below */
+        return false;
+    }
+    if (PMIX_SUCCESS != permitted) {
+        goto reply;
     }
     /* The bindings arrive separately from the rest of the launch message,
      * and until ours land we cannot say where our own procs are bound -
@@ -1975,18 +2129,41 @@ static bool answer_from_job(prte_job_t *jdata, prte_proc_t *proc,
                         PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), key,
                         pproc->nspace, pproc->rank, (unsigned long) bo.size);
 
+reply:
     rq = PMIX_NEW(prte_pmix_server_req_t);
     pmix_asprintf(&rq->operation, "DMDX: %s:%d", __FILE__, __LINE__);
     rq->proxy = *sender;
     memcpy(&rq->tproc, pproc, sizeof(pmix_proc_t));
     rq->remote_index = remote_index;
-    rq->pstatus = PMIX_SUCCESS;
+    rq->pstatus = permitted;
     rq->data = (char *) bo.bytes;
     rq->sz = bo.size;
     /* _mdxresp clears our slot as it sends, so we must occupy one */
     rq->local_index = pmix_pointer_array_add(&prte_pmix_server_globals.remote_reqs, rq);
     _mdxresp(0, 0, rq);
     return true;
+}
+
+/* Has this proc of ours finalized or terminated? A request for a key that our
+ * PMIx server does not hold waits here for the proc to post it, but one that
+ * is gone never will, and whoever asked would wait for the rest of the job.
+ * Our PMIx server is asked straight away for such a proc: it knows whether the
+ * proc is gone, and says so, or has initialized again, and waits for the key. */
+bool prte_pmix_server_proc_has_left(prte_proc_t *proc)
+{
+    return PRTE_FLAG_TEST(proc, PRTE_PROC_FLAG_HAS_DEREG) ||
+           PRTE_PROC_STATE_UNTERMINATED < proc->state;
+}
+
+/* Has this proc of ours terminated, along with every other proc of its job on
+ * this node? The job's namespace was then deregistered from our PMIx server
+ * (see track_procs in state/prted), though the job may still be running on
+ * other nodes. The server cannot answer for such a proc: it takes a namespace
+ * it does not know for one it has yet to be told of, and holds the request. */
+static bool proc_nspace_gone(prte_job_t *jdata, prte_proc_t *proc)
+{
+    return PRTE_PROC_STATE_UNTERMINATED < proc->state &&
+           PRTE_ATTR_IS_TRUE(&jdata->attributes, PRTE_JOB_TERM_NOTIFIED);
 }
 
 static void dmdx_check(int sd, short args, void *cbdata)
@@ -2050,7 +2227,7 @@ static void dmdx_check(int sd, short args, void *cbdata)
 
     /* a placement key is ours to answer, and nothing about the process will
      * ever make the check below succeed for one - see answer_from_job() */
-    if (answer_from_job(jdata, proc, &req->tproc, req->key,
+    if (answer_from_job(jdata, proc, &req->tproc, req->key, req->info, req->ninfo,
                         &req->proxy, req->remote_index)) {
         if (req->event_active) {
             prte_event_del(&req->ev);
@@ -2061,12 +2238,24 @@ static void dmdx_check(int sd, short args, void *cbdata)
         return;
     }
 
+    if (proc_nspace_gone(jdata, proc)) {
+        send_error(PRTE_ERR_NOT_FOUND, &req->tproc, &req->proxy, req->remote_index);
+        if (req->event_active) {
+            /* delete the timeout event */
+            prte_event_del(&req->ev);
+        }
+        pmix_pointer_array_set_item(&prte_pmix_server_globals.remote_reqs, req->local_index, NULL);
+        PMIX_RELEASE(req);
+        return;
+    }
+
     if (NULL != req->key) {
         pmix_output_verbose(2, prte_pmix_server_globals.output,
                             "%s dmdx:check for key %s",
                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), req->key);
         /* see if we have it */
-        if (PMIX_SUCCESS != PMIx_Get(&req->tproc, req->key, req->info, req->ninfo, &pval)) {
+        if (PMIX_SUCCESS != PMIx_Get(&req->tproc, req->key, req->info, req->ninfo, &pval) &&
+            !prte_pmix_server_proc_has_left(proc)) {
             pmix_output_verbose(2, prte_pmix_server_globals.output,
                                 "%s dmdx:recv key %s not found - resetting wait",
                                 PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), req->key);
@@ -2074,8 +2263,10 @@ static void dmdx_check(int sd, short args, void *cbdata)
             prte_event_evtimer_add(&req->cycle, &tv);
             return;
         }
-        PMIX_VALUE_RELEASE(pval);
-        /* we do have it, so fetch payload */
+        if (NULL != pval) {
+            PMIX_VALUE_RELEASE(pval);
+        }
+        /* fetch the payload */
     }
 
     /* ask our local PMIx server for the data - naming the requester the
@@ -2144,7 +2335,7 @@ static void pmix_server_dmdx_recv(int status, pmix_proc_t *sender,
         PMIX_ERROR_LOG(prc);
         return;
     }
-    if (!prte_pmix_count_fits(buffer, ninfo)) {
+    if (!prte_pmix_count_fits_type(buffer, ninfo, PMIX_INFO)) {
         prc = PMIX_ERR_BAD_PARAM;
         PMIX_ERROR_LOG(prc);
         return;
@@ -2319,11 +2510,22 @@ static void pmix_server_dmdx_recv(int status, pmix_proc_t *sender,
      * PMIx server.  We host this proc - the check above says so - so we hold
      * the placement and the binding, and neither of them is data the process
      * publishes. */
-    if (answer_from_job(jdata, proc, &pproc, key, sender, index)) {
+    if (answer_from_job(jdata, proc, &pproc, key, info, ninfo, sender, index)) {
         if (NULL != info) {
             PMIX_INFO_FREE(info, ninfo);
         }
         free(key);
+        return;
+    }
+
+    if (proc_nspace_gone(jdata, proc)) {
+        send_error(PRTE_ERR_NOT_FOUND, &pproc, sender, index);
+        if (NULL != info) {
+            PMIX_INFO_FREE(info, ninfo);
+        }
+        if (NULL != key) {
+            free(key);
+        }
         return;
     }
 
@@ -2332,7 +2534,8 @@ static void pmix_server_dmdx_recv(int status, pmix_proc_t *sender,
                             "%s dmdx:recv checking for key %s",
                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), key);
         /* see if we have it */
-        if (PMIX_SUCCESS != PMIx_Get(&pproc, key, info, ninfo, &pval)) {
+        if (PMIX_SUCCESS != PMIx_Get(&pproc, key, info, ninfo, &pval) &&
+            !prte_pmix_server_proc_has_left(proc)) {
             pmix_output_verbose(2, prte_pmix_server_globals.output,
                                 "%s dmdx:recv key %s not found - delaying",
                                 PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), key);
@@ -2368,10 +2571,12 @@ static void pmix_server_dmdx_recv(int status, pmix_proc_t *sender,
             }
             return;
         }
-        /* we do already have it, so go get the payload */
-        PMIX_VALUE_RELEASE(pval);
+        /* go get the payload */
+        if (NULL != pval) {
+            PMIX_VALUE_RELEASE(pval);
+        }
         pmix_output_verbose(2, prte_pmix_server_globals.output,
-                            "%s dmdx:recv key %s found - retrieving payload",
+                            "%s dmdx:recv asking our PMIx server for key %s",
                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), key);
     }
 
@@ -2462,13 +2667,13 @@ static void relcbfunc(void *relcbdata)
     PMIX_RELEASE(d);
 }
 
-static void pmix_server_dmdx_resp(int status, pmix_proc_t *sender,
-                                  pmix_data_buffer_t *buffer,
-                                  prte_rml_tag_t tg, void *cbdata)
+void pmix_server_dmdx_resp(int status, pmix_proc_t *sender,
+                           pmix_data_buffer_t *buffer,
+                           prte_rml_tag_t tg, void *cbdata)
 {
     int index, n;
     int32_t cnt;
-    prte_pmix_server_req_t *req;
+    prte_pmix_server_req_t *req, *r;
     datacaddy_t *d;
     pmix_proc_t pproc;
     size_t psz;
@@ -2551,29 +2756,28 @@ static void pmix_server_dmdx_resp(int status, pmix_proc_t *sender,
      * it.  mdxcbfunc is the discriminator: PRTE_DMX_REQ is the only thing
      * that builds a direct-modex request and it always sets one, and no
      * other operation sets it at all. */
-    if (NULL != req && (NULL == req->mdxcbfunc || req->awaiting_job)) {
+    if (NULL != req && NULL == req->mdxcbfunc) {
         pmix_output_verbose(2, prte_pmix_server_globals.output,
                             "%s dmdx response for index %d found a %s request - dropping it",
                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), index,
                             (NULL == req->operation) ? "non-modex" : req->operation);
         req = NULL;
     }
-    /* return the returned data to the requestor */
-    if (NULL != req) {
-        PMIX_RETAIN(d);
-        req->mdxcbfunc(pret, d->data, d->ndata, req->cbdata, relcbfunc, d);
-        pmix_pointer_array_set_item(&prte_pmix_server_globals.local_reqs, index, NULL);
-        PMIX_RELEASE(req);
-    } else {
+    if (NULL == req) {
         pmix_output_verbose(2, prte_pmix_server_globals.output,
                             "REQ WAS NULL IN ARRAY INDEX %d",
                             index);
+        PMIX_RELEASE(d);
+        return;
     }
 
-    /* now see if anyone else was waiting for data from this target */
+    /* see if the same requester was also waiting for data from this target -
+     * dmodex_req() parks only those behind another. Do so before answering
+     * the request itself: its info names the requester, and is PMIx's to
+     * free once it has the answer */
     for (n = 0; n < prte_pmix_server_globals.local_reqs.size; n++) {
-        req = (prte_pmix_server_req_t*)pmix_pointer_array_get_item(&prte_pmix_server_globals.local_reqs, n);
-        if (NULL == req) {
+        r = (prte_pmix_server_req_t*)pmix_pointer_array_get_item(&prte_pmix_server_globals.local_reqs, n);
+        if (NULL == r || r == req) {
             continue;
         }
         /* Only a direct-modex request can be waiting on this answer, and
@@ -2594,21 +2798,23 @@ static void pmix_server_dmdx_resp(int status, pmix_proc_t *sender,
          * released while the daemon that sent it, and its client, wait for
          * the life of the DVM.  For allocate and session control that
          * release is also one of three on an object built to take two. */
-        if (NULL == req->mdxcbfunc || PMIX_NSPACE_INVALID(req->tproc.nspace)) {
+        if (NULL == r->mdxcbfunc || PMIX_NSPACE_INVALID(r->tproc.nspace)) {
             continue;
         }
-        /* nor one waiting for its job to appear: it never sent a request,
-         * and it answers itself from its own timer */
-        if (req->awaiting_job) {
-            continue;
-        }
-        if (PMIX_CHECK_PROCID(&req->tproc, &pproc)) {
+        if (PMIX_CHECK_PROCID(&r->tproc, &pproc) &&
+            prte_pmix_server_same_requester(r->info, r->ninfo, req->info, req->ninfo)) {
             PMIX_RETAIN(d);
-            req->mdxcbfunc(pret, d->data, d->ndata, req->cbdata, relcbfunc, d);
+            r->mdxcbfunc(pret, d->data, d->ndata, r->cbdata, relcbfunc, d);
             pmix_pointer_array_set_item(&prte_pmix_server_globals.local_reqs, n, NULL);
-            PMIX_RELEASE(req);
+            PMIX_RELEASE(r);
         }
     }
+
+    /* return the returned data to the requestor */
+    PMIX_RETAIN(d);
+    req->mdxcbfunc(pret, d->data, d->ndata, req->cbdata, relcbfunc, d);
+    pmix_pointer_array_set_item(&prte_pmix_server_globals.local_reqs, index, NULL);
+    PMIX_RELEASE(req);
     PMIX_RELEASE(d); // maintain accounting
 }
 
@@ -2732,7 +2938,7 @@ static void pmix_server_log(int status, pmix_proc_t *sender,
         PMIX_ERROR_LOG(rc);
         goto respond;
     }
-    if (!prte_pmix_count_fits(buffer, req->ninfo)) {
+    if (!prte_pmix_count_fits_type(buffer, req->ninfo, PMIX_INFO)) {
         rc = PMIX_ERR_BAD_PARAM;
         PMIX_ERROR_LOG(rc);
         goto respond;
@@ -2755,7 +2961,7 @@ static void pmix_server_log(int status, pmix_proc_t *sender,
         PMIX_ERROR_LOG(rc);
         goto respond;
     }
-    if (!prte_pmix_count_fits(buffer, ndirs)) {
+    if (!prte_pmix_count_fits_type(buffer, ndirs, PMIX_INFO)) {
         rc = PMIX_ERR_BAD_PARAM;
         PMIX_ERROR_LOG(rc);
         goto respond;
@@ -3070,6 +3276,19 @@ static void pmix_server_sched(int status, pmix_proc_t *sender,
         PMIX_ERROR_LOG(rc);
         goto reply;
     }
+    /* Every request here was relayed by another daemon for a process
+     * attached to it, and the scheduler attaches to the master alone. A
+     * relayed request in the scheduler's namespace therefore comes from
+     * something else under its name, and the scheduler's authority is never
+     * taken from one. */
+    if (prte_pmix_server_scheduler_nspace(source.nspace)) {
+        pmix_output_verbose(2, prte_pmix_server_globals.output,
+                            "%s refusing a request %s relayed in the scheduler's name %s",
+                            PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_NAME_PRINT(sender),
+                            PRTE_NAME_PRINT(&source));
+        rc = PMIX_ERR_NO_PERMISSIONS;
+        goto reply;
+    }
 
     if (PRTE_PMIX_ALLOC_REQ == cmd) {
         /* allocation request - unpack the directive */
@@ -3130,7 +3349,7 @@ static void pmix_server_sched(int status, pmix_proc_t *sender,
         PMIX_ERROR_LOG(rc);
         goto reply;
     }
-    if (!prte_pmix_count_fits(buffer, ninfo)) {
+    if (!prte_pmix_count_fits_type(buffer, ninfo, PMIX_INFO)) {
         rc = PMIX_ERR_BAD_PARAM;
         PMIX_ERROR_LOG(rc);
         goto reply;
@@ -3173,7 +3392,7 @@ static void pmix_server_sched(int status, pmix_proc_t *sender,
         /* as on the session-control branch below, being on the tracker array
          * is not a reference - send_alloc_resp takes the second one that its
          * two releases consume */
-        req->local_index = pmix_pointer_array_add(&prte_pmix_server_globals.local_reqs, req);
+        prte_pmix_server_req_track(req, PRTE_PMIX_SERVER_REQ_LOCAL);
         req->infocbfunc = send_alloc_resp;
         req->cbdata = req;
         rc = prte_grpcomm_assign_context_id(&ctxid);
@@ -3212,7 +3431,7 @@ static void pmix_server_sched(int status, pmix_proc_t *sender,
         /* answered through send_alloc_resp, which takes the reference the
          * request was created with - so, as on the session-control branch
          * below, no extra retain */
-        req->local_index = pmix_pointer_array_add(&prte_pmix_server_globals.local_reqs, req);
+        prte_pmix_server_req_track(req, PRTE_PMIX_SERVER_REQ_LOCAL);
         req->infocbfunc = send_alloc_resp;
         req->cbdata = req;
         prte_event_set(prte_event_base, &req->ev, -1, PRTE_EV_WRITE, _relayed_resblk, req);
@@ -3241,7 +3460,7 @@ static void pmix_server_sched(int status, pmix_proc_t *sender,
          * releases the req, AND hands it prte_pmix_server_req_release
          * as the release callback, which releases it again */
         PMIX_RETAIN(req);
-        req->local_index = pmix_pointer_array_add(&prte_pmix_server_globals.local_reqs, req);
+        prte_pmix_server_req_track(req, PRTE_PMIX_SERVER_REQ_LOCAL);
         // point to the proper callback function
         req->infocbfunc = send_alloc_resp;
         req->cbdata = req;  // so the callback function finds it correctly
@@ -3268,7 +3487,7 @@ static void pmix_server_sched(int status, pmix_proc_t *sender,
      * cleanup tail of send_alloc_resp releases this req (the
      * release callback on this path belongs to the PMIx library),
      * so an extra retain would leak it */
-    req->local_index = pmix_pointer_array_add(&prte_pmix_server_globals.local_reqs, req);
+    prte_pmix_server_req_track(req, PRTE_PMIX_SERVER_REQ_LOCAL);
     req->infocbfunc = send_alloc_resp;
     req->cbdata = req;
 
@@ -3276,14 +3495,14 @@ static void pmix_server_sched(int status, pmix_proc_t *sender,
      * since a DVM running without one is its own authority over its sessions */
     rc = prte_pmix_set_scheduler();
 
-    /* A directive that originated with the scheduler is a directive to this
-     * DVM and is executed here; so is one from anybody else when there is no
-     * scheduler to defer to. This has to match the decision pass_request()
-     * makes for a request that arrives at the master directly, or the same
-     * request would be served or refused depending on which daemon the caller
-     * happened to be attached to. */
-    if (PMIX_SUCCESS != rc ||
-        PMIX_CHECK_PROCID(&prte_pmix_server_globals.scheduler, &req->tproc)) {
+    /* A request is executed here when there is no scheduler to defer to,
+     * and passed to the scheduler otherwise. This is the decision
+     * pass_request() makes for a request that arrives at the master
+     * directly, so the same request is served or refused alike whichever
+     * daemon the caller is attached to - except that a relayed request is
+     * never the scheduler's own (see above), which pass_request() serves
+     * here. */
+    if (PMIX_SUCCESS != rc) {
         /* Hand it to the progress thread; it takes over the request from
          * there, answering through send_alloc_resp.
          *
@@ -3425,11 +3644,34 @@ void prte_pmix_server_req_release(void *cbdata)
     prte_event_active(&req->ev, PRTE_EV_WRITE, 1);
 }
 
+int prte_pmix_server_req_track(prte_pmix_server_req_t *req,
+                               prte_pmix_server_req_kind_t kind)
+{
+    req->kind = kind;
+    req->local_index = pmix_pointer_array_add(&prte_pmix_server_globals.local_reqs, req);
+    return req->local_index;
+}
+
+prte_pmix_server_req_t *prte_pmix_server_req_find(int room, prte_pmix_server_req_kind_t kind)
+{
+    prte_pmix_server_req_t *req;
+
+    if (0 > room || PRTE_PMIX_SERVER_REQ_UNKNOWN == kind) {
+        return NULL;
+    }
+    req = (prte_pmix_server_req_t *) pmix_pointer_array_get_item(&prte_pmix_server_globals.local_reqs,
+                                                                 room);
+    if (NULL == req || kind != req->kind) {
+        return NULL;
+    }
+    return req;
+}
+
 static void rqcon(prte_pmix_server_req_t *p)
 {
+    p->kind = PRTE_PMIX_SERVER_REQ_UNKNOWN;
     p->event_active = false;
     p->cycle_active = false;
-    p->awaiting_job = false;
     p->job_waits = 0;
     p->inprogress = false;
     p->timed_out = false;
@@ -3547,7 +3789,7 @@ static void rqdes(prte_pmix_server_req_t *p)
     PMIX_DESTRUCT(&p->reported_dmns);
 }
 PMIX_CLASS_INSTANCE(prte_pmix_server_req_t,
-                    pmix_object_t,
+                    pmix_list_item_t,
                     rqcon, rqdes);
 
 static void pscon(prte_pmix_server_pset_t *p)

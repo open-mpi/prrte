@@ -18,7 +18,16 @@
  *
  *   jobinfo fetch <nspace> [seconds]
  *       PMIx_Get(<nspace>, PMIX_RANK_WILDCARD, PMIX_JOB_SIZE) -- a request for
- *       another job's JOB-LEVEL data.  Print "JOBSIZE <n>" on success.
+ *       another job's JOB-LEVEL data.  Print "JOBSIZE <n>" on success, and
+ *       "NUMNODES <n>", the nodes that job is on, as the same daemon has it.
+ *
+ *   jobinfo putkey <seconds> [exit-host]
+ *       Put and commit "rr.key" (the rank's own number), print "NSPACE <ns>",
+ *       and stay alive - except on <exit-host>, whose rank finalizes and
+ *       exits at once.  That is a job with a proc that finished normally
+ *       while the rest of the job runs on: the proc stays on its node until
+ *       the whole job ends, which is the state a release of that node has to
+ *       account for.
  *
  *   jobinfo fetchkey <nspace> <rank> <key> [seconds]
  *       PMIx_Get of a specific remote rank's key, with PMIX_REQUIRED_KEY so
@@ -67,13 +76,48 @@ static int do_publish(int seconds)
     return 0;
 }
 
+static int do_putkey(int seconds, const char *exithost)
+{
+    pmix_status_t rc;
+    pmix_value_t val;
+    char host[256];
+
+    rc = PMIx_Init(&myproc, NULL, 0);
+    if (PMIX_SUCCESS != rc) {
+        fprintf(stderr, "ERROR PMIx_Init: %s\n", PMIx_Error_string(rc));
+        return 1;
+    }
+    PMIX_VALUE_LOAD(&val, &myproc.rank, PMIX_PROC_RANK);
+    rc = PMIx_Put(PMIX_GLOBAL, "rr.key", &val);
+    PMIX_VALUE_DESTRUCT(&val);
+    if (PMIX_SUCCESS == rc) {
+        rc = PMIx_Commit();
+    }
+    if (PMIX_SUCCESS != rc) {
+        fprintf(stderr, "ERROR PMIx_Put/Commit: %s\n", PMIx_Error_string(rc));
+        PMIx_Finalize(NULL, 0);
+        return 1;
+    }
+    gethostname(host, sizeof(host));
+    host[sizeof(host) - 1] = '\0';
+    printf("NSPACE %s\n", myproc.nspace);
+    printf("PUT %u %s\n", myproc.rank, host);
+    fflush(stdout);
+
+    if (NULL == exithost || 0 != strcmp(host, exithost)) {
+        sleep(seconds);
+    }
+    PMIx_Finalize(NULL, 0);
+    return 0;
+}
+
 static int do_fetch(const char *nspace, int seconds)
 {
     pmix_status_t rc;
     pmix_proc_t target;
     pmix_value_t *val = NULL;
     pmix_info_t info;
-    uint32_t jobsize = 0;
+    uint32_t jobsize = 0, nnodes = 0;
 
     rc = PMIx_Init(&myproc, NULL, 0);
     if (PMIX_SUCCESS != rc) {
@@ -86,8 +130,8 @@ static int do_fetch(const char *nspace, int seconds)
     PMIX_INFO_LOAD(&info, PMIX_TIMEOUT, &seconds, PMIX_INT);
 
     rc = PMIx_Get(&target, PMIX_JOB_SIZE, &info, 1, &val);
-    PMIX_INFO_DESTRUCT(&info);
     if (PMIX_SUCCESS != rc || NULL == val) {
+        PMIX_INFO_DESTRUCT(&info);
         fprintf(stderr, "ERROR PMIx_Get(JOB_SIZE of %s): %s\n",
                 nspace, PMIx_Error_string(rc));
         PMIx_Finalize(NULL, 0);
@@ -97,6 +141,15 @@ static int do_fetch(const char *nspace, int seconds)
     PMIX_VALUE_RELEASE(val);
 
     printf("JOBSIZE %u\n", jobsize);
+
+    val = NULL;
+    rc = PMIx_Get(&target, PMIX_NUM_NODES, &info, 1, &val);
+    PMIX_INFO_DESTRUCT(&info);
+    if (PMIX_SUCCESS == rc && NULL != val) {
+        PMIx_Value_get_number(val, (void *) &nnodes, PMIX_UINT32);
+        PMIX_VALUE_RELEASE(val);
+        printf("NUMNODES %u\n", nnodes);
+    }
     fflush(stdout);
 
     PMIx_Finalize(NULL, 0);
@@ -144,13 +197,17 @@ static int do_fetchkey(const char *nspace, unsigned int rank, const char *key, i
 int main(int argc, char **argv)
 {
     if (2 > argc) {
-        fprintf(stderr, "usage: %s publish <secs> | fetch <nspace> [secs] |"
+        fprintf(stderr, "usage: %s publish <secs> | putkey <secs> [exit-host] |"
+                        " fetch <nspace> [secs] |"
                         " fetchkey <nspace> <rank> <key> [secs]\n", argv[0]);
         return 2;
     }
 
     if (0 == strcmp(argv[1], "publish")) {
         return do_publish((3 > argc) ? 120 : atoi(argv[2]));
+    }
+    if (0 == strcmp(argv[1], "putkey")) {
+        return do_putkey((3 > argc) ? 120 : atoi(argv[2]), (4 > argc) ? NULL : argv[3]);
     }
     if (0 == strcmp(argv[1], "fetch")) {
         if (3 > argc) {

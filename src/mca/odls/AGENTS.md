@@ -388,6 +388,38 @@ Runs **on every daemon** (including the HNP). This is the mirror image of
   such a copy for every job the elastic launch fence was holding; see
   `PRTE_JOB_FLAG_LAUNCH_PENDING` in [`src/util/AGENTS.md`](../../util/AGENTS.md).
   A refusal is reported like any other failure here.
+- **...except when the message adds procs to a job already running.** A
+  job grown in place (`PMIX_SPAWN_ADD_TO_NSPACE`; see "Adding procs to a
+  running job" in [`src/mca/plm/AGENTS.md`](../plm/AGENTS.md)) arrives under
+  the namespace every daemon already holds, carrying
+  `PRTE_JOB_GROW_RANK` - its first new rank. `merge_grow()` moves the new
+  apps and the procs from that rank on out of the unpacked copy into the job
+  on file, which then stands in for the unpacked one for the rest of the
+  function: the existing procs keep their wiring and their place in
+  `prte_local_children`, and only the new ones are wired. The job's own
+  envar directives were applied when it launched and are not prepended a
+  second time. The registration that follows is an update
+  (`PRTE_JOB_NSPACE_UPDATE` → `PMIX_NSPACE_UPDATE`; see
+  [`src/prted/pmix/AGENTS.md`](../../prted/pmix/AGENTS.md)).
+
+  A daemon may hold the job and have **finished** with it: when the last of
+  its local procs ends, `state/prted` sets `PRTE_JOB_TERM_NOTIFIED`, frees
+  the job's map and deregisters the namespace, keeping the job object. The
+  message still reaches it, whether or not a new proc is its own.
+  `merge_grow()` then starts the job over there: it takes the map that came
+  with the message, clears every proc's node so that all of them are wired
+  again (the registration describes the whole job), and clears the flag so
+  that the end of the new local procs is reported. The registration is a
+  first one, not an update. `regrow` in the swarm harness covers it.
+
+  A daemon that does **not** hold the job - one that joined the DVM while the
+  grow was in flight, and so was not caught up on a job whose launch message
+  was pending - builds it whole from this message, as for any launch. Either
+  way `launch_local` forks only children still in `INIT`, so the running
+  ones are not started again, and the daemon's launch, debugger-ready and
+  registration reports to the master name only the ranks from
+  `PRTE_JOB_GROW_RANK` on (`grow_counted()` in `state/prted`): the master
+  counted the others when the job started.
 - **`jdata` at the `REPORT_ERROR` label must be the job we were told to
   launch, or NULL.** The prior-jobs loop that used to sit at the top of this
   function decoded *other* jobs, and reused `jdata` to do it — so a failure
@@ -660,6 +692,34 @@ anyone else that a child unable to switch reports and dies.
 `test_run_as` (`test/unit/prted`) covers the decision, and the swarm's
 `test_run_as` the whole of it on two nodes.
 
+### 6b. The limits the child runs under — `spawn_caddy_rlimits()` + `prte_rlimits_lower()`
+
+A child inherits this daemon's resource limits - on a root DVM, root's -
+and no login session is opened for its owner, so `pam_limits` never
+applies. What a job's requester sent as `PMIX_SPAWN_RLIMITS` (`prun` sends
+its own) was checked at the spawn (`prte_pmix_xfer_job_info`) and arrives
+as `PRTE_JOB_RLIMITS`. Split across the fork like the credentials:
+
+- **`spawn_caddy_rlimits()`**, on the progress thread, parses it
+  (`prte_rlimits_parse`, `src/util/sys_limits.c`) onto the prototype caddy
+  and again in the restart path; `spawn_caddy_copy()` copies the array. A
+  value that does not parse here was never sent by a master that checked
+  it, so it fails the launch rather than run the job without the limits.
+- **`prte_rlimits_lower()`**, in the child just before
+  `prte_odls_base_set_credentials()`, lowers each soft and hard limit to the
+  smaller of its value and the one asked for, and never raises one: the
+  attribute is the requester's word, so it may only tighten. Lowering needs
+  no privilege and reports nothing.
+
+macOS refuses to change `RLIMIT_STACK` (EINVAL) in a process forked from a
+thread other than the main one, and the daemon forks from its progress
+thread, so there the stack limit is left as it was; every other limit is
+lowered. Linux has no such restriction.
+
+`test_spawn_rlimits` (`test/unit/util`) covers the parser and the lowering
+rule across a real fork; `test_xfer_job_info` (`test/unit/prted`) the check
+at the spawn.
+
 ### 7. Reaping children — `prte_odls_base_default_wait_local_proc()`
 
 The `waitpid` callback, registered per child and fired by
@@ -683,6 +743,19 @@ The `waitpid` callback, registered per child and fired by
   `PRTE_PROC_STATE_READY_FOR_DEBUG`, and **do not** fall through to exit
   handling. This detach must run on `prte_event_base` (see the fork
   thread-affinity note above).
+
+**The exit can arrive before the launch has reported.** The SIGCHLD reaper
+and the fork's worker thread reach the progress thread separately, so a child
+that ends at once - or whose exec failed, since the process forked for it
+exits too - can be reaped first. `prte_proc_t.launch` says where the launch
+stands. While it is `PRTE_PROC_LAUNCH_IN_FLIGHT` the callback only parks its
+tracker on `prte_odls_globals.early_exits`, and `spawn_done` calls it again
+once it has recorded the outcome, so the launch is always reported ahead of
+the exit. Where the launch **failed**, the exit is not decoded: the exit code
+stays the reason for the failure (the reaper does not overwrite it either),
+and `errmgr/prted` leaves the state at `FAILED_TO_START`. The exit is still
+activated as `TERM_NON_ZERO`, because that is what sends the HNP a report
+while other local procs of the job are running.
 
 It ends at `MOVEON:` by cancelling the wait tracker and activating the
 computed proc state.
@@ -709,6 +782,17 @@ computed proc state.
   odls_base_fork_publish_delay 3000000` with `prte_num_worker_threads 1`
   and a two-rank job whose rank 0 exits non-zero holds rank 1 in exactly
   that window.
+
+  **...or before it is launched at all.** The launch is an event of its own,
+  queued once the job has been set up, so a kill for a job that has already
+  failed on another node can reach a daemon first. That child is not `ALIVE`
+  and its state is still `INIT`; it is recorded as `TERMINATED`, which is
+  what makes the launch pass over it when it does run. Nothing was forked
+  and no pipes were opened, so the kill has to report **both** halves of the
+  join, `WAITPID_FIRED` and `IOF_COMPLETE`. With only the first, the proc is
+  never counted, its job never completes, and the slots are held for the
+  life of the DVM. A child that did run gets only the first: its IOF will
+  report the second when its output has been read.
 - **`prte_odls_base_default_signal_local_procs()`** — finds the target
   child (or all) and calls the component's raw `signal_local(pid, signum)`.
 - **`prte_odls_base_default_restart_proc()`** — resets a single known
@@ -913,8 +997,11 @@ computed proc state.
   **every local child of the named job, by name**, so those procs are
   handed to us as a matter of course. Both branches of
   `signal_local_procs` gate on `0 >= child->pid && ALIVE`, and both
-  primitives refuse a non-positive pid on their own. Keep both layers: the
-  cost of missing it once is a node's daemon killing itself.
+  primitives refuse, on their own, any pid that
+  `prte_odls_base_child_pid_ok()` does not take: 0 and below, 1 (whose
+  group `kill(-1)` is every process the daemon may signal), and the
+  daemon's own pid and group. Keep both layers: the cost of missing it once
+  is a node's daemon killing itself.
 - **A child that is gone keeps its pid; `ALIVE` is what says it is gone.**
   The reaper and the SIGKILL arm of `kill_local_procs` both clear
   `PRTE_PROC_FLAG_ALIVE` and leave `child->pid` alone, because the report

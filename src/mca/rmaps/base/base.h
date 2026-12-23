@@ -78,11 +78,11 @@ typedef struct {
     char *file;
     // default number of pe's per proc
     uint16_t default_pes;
-    /* the most procs a node may hold: max_procs_per_slot times its slots,
-     * but never fewer than max_procs_per_node_floor. Zero per slot means
-     * no limit beyond what a node rank can name */
-    unsigned int max_procs_per_slot;
-    unsigned int max_procs_per_node_floor;
+    /* the most procs a node may hold, from every job, a tool's included -
+     * and the most slots one may have in use where nothing set a maximum
+     * (slots_max 0). Zero means no limit beyond what a node rank can name */
+    unsigned int max_procs_per_node;
+    unsigned int max_slots_per_node;
     // some general storage values
     hwloc_cpuset_t available, baseset;  // scratch for binding calculation
     char *default_mapping_policy;
@@ -242,6 +242,12 @@ PRTE_EXPORT int prte_rmaps_base_devices_record(prte_proc_t *proc,
                                                prte_rmaps_options_t *opts,
                                                void *ctx, unsigned j);
 PRTE_EXPORT void prte_rmaps_base_devices_end(void *ctx);
+/* Give the devices "record" noted on a proc the uuids they have on the node
+ * that proc runs on.  For the daemon hosting the proc: "topo" is that node's
+ * own topology and "nodename" its name. */
+PRTE_EXPORT void prte_rmaps_base_devices_localize(pmix_data_array_t *devices,
+                                                  hwloc_topology_t topo,
+                                                  const char *nodename);
 /* How many processes the whole node list can take, for the "are there
  * enough?" check a mapper makes before placing any of them.  Counts the
  * devices only - none of begin()'s checks - and fails if a node cannot be

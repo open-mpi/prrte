@@ -77,6 +77,7 @@
 #include "src/util/pmix_path.h"
 #include "src/util/pmix_printf.h"
 #include "src/util/pmix_environ.h"
+#include "src/util/sys_limits.h"
 #include "src/util/pmix_getcwd.h"
 #include "src/util/pmix_show_help.h"
 #include "src/util/prte_show_help.h"
@@ -800,6 +801,33 @@ int prun_common(pmix_cli_result_t *results,
         PMIX_INFO_LIST_ADD(ret, tinfo, PMIX_SERVER_NSPACE, opt->values[0], PMIX_STRING);
     }
 
+    /* the user the DVM must run as: without it, PMIx takes only a DVM of
+     * our own user, or of one the site's ptl_base_server_access names -
+     * never root's unless asked */
+    opt = pmix_cmd_line_get_param(results, PRTE_CLI_DVM_USER);
+    if (NULL != opt) {
+#if PRTE_PMIX_HAVE_SERVER_UID
+        uid_t dvm_uid;
+
+        if (PRTE_SUCCESS != prte_parse_user_option(opt->values[0], &dvm_uid)) {
+            prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-prun.txt", "bad-option-input", true,
+                           prte_tool_basename, "--" PRTE_CLI_DVM_USER, opt->values[0],
+                           "a user known on this host, or a uid");
+            PMIX_INFO_LIST_RELEASE(tinfo);
+            (void) pmix_mca_base_framework_close(&prte_ess_base_framework);
+            return PRTE_ERR_BAD_PARAM;
+        }
+        ui32 = (uint32_t) dvm_uid;
+        PMIX_INFO_LIST_ADD(ret, tinfo, PMIX_SERVER_UID, &ui32, PMIX_UINT32);
+#else
+        prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-prun.txt", "dvm-user-unsupported", true,
+                       prte_tool_basename);
+        PMIX_INFO_LIST_RELEASE(tinfo);
+        (void) pmix_mca_base_framework_close(&prte_ess_base_framework);
+        return PRTE_ERR_BAD_PARAM;
+#endif
+    }
+
     /* a session directory of our own, <tmpdir>/<tool>.XXXXXX, so our
      * rendezvous files don't conflict with other prun/prte instances -
      * prte_session_dir_create makes the name unique and gives it back.
@@ -937,6 +965,18 @@ int prun_common(pmix_cli_result_t *results,
      * not that process's child. A PMIx server that follows the Standard
      * says so itself, and replaces this; one that does not passes it on */
     PMIX_INFO_LIST_ADD(ret, jinfo, PMIX_REQUESTOR_IS_TOOL, &flag, PMIX_BOOL);
+
+    /* and our own resource limits, for the job to run under: a DVM's
+     * daemons may run as another user - root, serving many - whose limits
+     * are not ours. The DVM applies none higher than its own */
+    {
+        char *rlimits = prte_rlimits_collect();
+
+        if (NULL != rlimits) {
+            PMIX_INFO_LIST_ADD(ret, jinfo, PMIX_SPAWN_RLIMITS, rlimits, PMIX_STRING);
+            free(rlimits);
+        }
+    }
 
     /* pickup any relevant envars */
     ninfo = 4;

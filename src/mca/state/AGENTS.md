@@ -216,6 +216,16 @@ Walking `prte_job_states`, it:
    that; else the activation is ignored (verbose message only).
 4. A matched entry with a `NULL` cbfunc is also ignored (verbose only).
 
+Before any of that, **a `PRTE_JOB_STATE_FORCED_EXIT` records a failure
+exit status** (`PRTE_UPDATE_EXIT_STATUS(PRTE_ERROR_DEFAULT_EXIT_CODE)`),
+keeping one already recorded. A forced exit is how every error that ends
+the DVM ends it, and almost none of the places that order one set a
+status, so `prterun` exited 0 for a DVM that had failed. Doing it here
+covers every caller and both handlers (`force_quit` in `dvm`,
+`prte_quit` in `prted` - which also serves the normal
+`DAEMONS_TERMINATED`, so it cannot do it itself). `test_caddy_contract`
+in `test/unit/state` checks both halves.
+
 `prte_state_base_activate_proc_state()` is the exact mirror, keyed on
 `PRTE_PROC_STATE_ANY` / `PRTE_PROC_STATE_ERROR`, copying the proc name
 into the caddy by value.
@@ -261,7 +271,7 @@ These live in `state_base_fns.c` and are wired into components' tables
 | `prte_state_base_report_progress` | Prints the "App launch reported: N daemons / M procs" line. |
 | `prte_state_base_check_fds` | Debug leak check: enumerates open fds after a job completes (enabled by `state_base_check_fds`). |
 | `prte_state_base_purge_proc` / `_purge_app` / `_purge_nspace` / `_purge_session` | Tell the data store a lifetime ended, so it drops the published data that was not to outlive it. Each purges **this process's own** store with a direct call — no message, and nothing at all when nothing was ever published, which is what makes the per-process one affordable. The master additionally relays to an *external* data server where one is configured, since that store lives in another DVM behind a PMIx tool connection only the master holds. Which one a caller reaches for is which lifetime it can observe: a daemon sees its own child exit and is told when a namespace is over; it does **not** see an application end DVM-wide, and its own share of a job finishing is not a lifetime at all. Sending the DVM-wide purge from there used to let the first node to finish purge the whole namespace out of the master's store mid-job. |
-| `prte_state_base_recover_resources` | Idempotently returns one proc's slot/cpu resources to its node and drops the node from the map when empty — used on daemon-loss / partial-failure recovery paths. Written to tolerate being called twice for the same proc, **and to tolerate having neither a node nor a map to work on** (see below). |
+| `prte_state_base_recover_resources` | Idempotently returns one proc's slot/cpu resources to its node and drops the node from the map when empty — used on daemon-loss / partial-failure recovery paths, and by `ras/base`'s `release_node_procs()` for every application proc on a node the DVM releases, finished ones included. Written to tolerate being called twice for the same proc, **and to tolerate having neither a node nor a map to work on** (see below). |
 
 ### A proc's cpus go back in its own app's terms
 
@@ -380,7 +390,11 @@ is unchanged since the first half ran. Re-check anything you cached, and
 keep the re-entry guards ahead of the hand-off: `state_prted.c` sets
 `PRTE_JOB_TERM_NOTIFIED` before it issues the deregistration precisely so
 a second `TERMINATED` cannot re-enter the branch while the continuation is
-pending. The job object itself is safe — the caddy holds a reference, and
+pending. State another event may need whole belongs in the first half: a
+grow of the job (`PMIX_SPAWN_ADD_TO_NSPACE`) can be dispatched while the
+deregistration is out, so `state_prted.c` releases the job's map before it
+issues it, and `job_teardown` touches nothing the grow puts back. The job
+object itself is safe — the caddy holds a reference, and
 the only other remover of a `prte_job_data` slot is the `prte_job_t`
 destructor.
 

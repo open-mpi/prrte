@@ -323,6 +323,8 @@ const char *prte_attr_key_to_str(prte_attribute_key_t key)
             return "APP-PRELOAD-BIN";
         case PRTE_APP_PRELOAD_FILES:
             return "APP-PRELOAD-FILES";
+        case PRTE_APP_PRELOAD_DIR:
+            return "APP-PRELOAD-DIR";
         case PRTE_APP_SSTORE_LOAD:
             return "APP-SSTORE-LOAD";
         case PRTE_APP_RECOV_DEF:
@@ -551,6 +553,14 @@ const char *prte_attr_key_to_str(prte_attribute_key_t key)
             return "JOB_MAP_NDEV";
         case PRTE_JOB_MAP_NIC:
             return "JOB_MAP_NIC";
+        case PRTE_JOB_ADD_TO_NSPACE:
+            return "JOB_ADD_TO_NSPACE";
+        case PRTE_JOB_GROW_APP:
+            return "JOB_GROW_APP";
+        case PRTE_JOB_GROW_RANK:
+            return "JOB_GROW_RANK";
+        case PRTE_JOB_NSPACE_UPDATE:
+            return "JOB_NSPACE_UPDATE";
         case PRTE_JOB_HWT_CPUS:
             return "JOB_HWT_CPUS";
         case PRTE_JOB_CORE_CPUS:
@@ -599,6 +609,8 @@ const char *prte_attr_key_to_str(prte_attribute_key_t key)
             return "JOB-DOES-NOT-INHERIT-OUTPUT-FORWARDING";
         case PRTE_JOB_XTERM:
             return "XTERM";
+        case PRTE_JOB_RLIMITS:
+            return "JOB-RLIMITS";
         case PRTE_JOB_MEMBIND:
             return "JOB-MEMBIND";
         case PRTE_JOB_NO_PARENT_PROC:

@@ -113,6 +113,7 @@ int prte_plm_base_pack_state_update(pmix_data_buffer_t *alert, prte_job_t *jobda
 {
     int rc, i;
     prte_proc_t *child;
+    bool failed;
     pmix_rank_t null = PMIX_RANK_INVALID;
 
     /* pack the jobid */
@@ -131,9 +132,19 @@ int prte_plm_base_pack_state_update(pmix_data_buffer_t *alert, prte_job_t *jobda
             if (!PMIX_CHECK_NSPACE(child->name.nspace, jobdat->nspace)) {
                 continue;
             }
-            /* ...and, if the caller is reporting a normal termination,
-             * has not already been reported */
-            if (skip_reported && PRTE_FLAG_TEST(child, PRTE_PROC_FLAG_TERM_REPORTED)) {
+            /* A failure is final: the HNP counts the proc as gone on
+             * hearing of it, whichever failure it was.  But we can come here
+             * for one more than once - the odls and errmgr/prted each activate
+             * the job's failure to launch, and a proc whose exec failed also
+             * exits, which is a second failure state for the same proc.  A
+             * second report can reach the HNP just as it releases the job the
+             * first one completed, to be taken for the death of a proc whose
+             * job was lost. */
+            failed = (PRTE_PROC_STATE_ERROR < child->state);
+            /* ...and, if the caller is reporting a normal termination or
+             * the proc failed, has not already been reported */
+            if ((skip_reported || failed) &&
+                PRTE_FLAG_TEST(child, PRTE_PROC_FLAG_TERM_REPORTED)) {
                 continue;
             }
             rc = prte_plm_base_pack_state_for_proc(alert, child);
@@ -141,7 +152,7 @@ int prte_plm_base_pack_state_update(pmix_data_buffer_t *alert, prte_job_t *jobda
                 PMIX_ERROR_LOG(rc);
                 return rc;
             }
-            if (skip_reported) {
+            if (skip_reported || failed) {
                 PRTE_FLAG_SET(child, PRTE_PROC_FLAG_TERM_REPORTED);
             }
         }
@@ -156,6 +167,20 @@ int prte_plm_base_pack_state_update(pmix_data_buffer_t *alert, prte_job_t *jobda
     return PRTE_SUCCESS;
 }
 
+/* Note what a daemon's report says of a proc's launch. The launch report is
+ * not the only one to say it: a proc that ends at once can be reported as over
+ * before its daemon's launch report arrives, and one that has a pid and did
+ * not fail to start was started. A report without a pid says nothing. */
+static void note_launch(prte_proc_t *proc, prte_proc_state_t state, pid_t pid)
+{
+    if (PRTE_PROC_STATE_FAILED_TO_START == state ||
+        PRTE_PROC_STATE_FAILED_TO_LAUNCH == state) {
+        proc->launch = PRTE_PROC_LAUNCH_FAILED;
+    } else if (0 < pid) {
+        proc->launch = PRTE_PROC_LAUNCH_STARTED;
+    }
+}
+
 /* May a job owned by uid, asked for by requester, be placed on session's
  * nodes? The default session is for everyone and the scheduler may use any;
  * otherwise it is for whoever may use the session - root, our own user, its
@@ -168,14 +193,83 @@ static bool session_usable(prte_session_t *session, const pmix_proc_t *requestor
     if (NULL == session || prte_default_session == session) {
         return true;
     }
-    /* only if there IS a scheduler: an empty nspace is PMIX_CHECK_NSPACE's
-     * wildcard */
-    if (NULL != requestor &&
-        !PMIX_NSPACE_INVALID(prte_pmix_server_globals.scheduler.nspace) &&
-        PMIX_CHECK_NSPACE(prte_pmix_server_globals.scheduler.nspace, requestor->nspace)) {
+    if (NULL != requestor && prte_pmix_server_scheduler_nspace(requestor->nspace)) {
         return true;
     }
     return prte_pmix_server_session_usable_uid(session, uid);
+}
+
+/* May a job of owner's be placed with the procs of tjob: every session tjob
+ * spans - its own, and each it was spawned across - is one owner may use? */
+static bool target_usable(prte_job_t *tjob, const pmix_proc_t *requestor, uid_t owner)
+{
+    size_t n;
+
+    if (!session_usable(tjob->session, requestor, owner)) {
+        return false;
+    }
+    for (n = 0; n < tjob->num_target_sessions; n++) {
+        if (!session_usable(tjob->target_sessions[n], requestor, owner)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* see plm_private.h */
+int prte_plm_base_check_targets(prte_job_t *jdata, const pmix_proc_t *requestor,
+                                pmix_nspace_t ns)
+{
+    pmix_data_array_t *darray = NULL;
+    pmix_proc_t *target = NULL, *procs;
+    prte_job_t *tjob;
+    uid_t owner = prte_pmix_server_job_owner(jdata);
+    bool places;
+    int rc = PRTE_SUCCESS;
+    size_t n;
+
+    /* a debug target places the job only when daemons are colocated with
+     * it; otherwise it names the job being debugged, and only its session
+     * is judged */
+    places = prte_get_attribute(&jdata->attributes, PRTE_JOB_DEBUG_DAEMONS_PER_PROC, NULL,
+                                PMIX_UINT16) ||
+             prte_get_attribute(&jdata->attributes, PRTE_JOB_DEBUG_DAEMONS_PER_NODE, NULL,
+                                PMIX_UINT16);
+    if (prte_get_attribute(&jdata->attributes, PRTE_JOB_DEBUG_TARGET, (void **) &target,
+                           PMIX_PROC) &&
+        NULL != target) {
+        tjob = prte_get_job_data_object(target->nspace);
+        if (NULL == tjob) {
+            if (places) {
+                PMIX_LOAD_NSPACE(ns, target->nspace);
+                rc = PRTE_ERR_NOT_FOUND;
+            }
+        } else if (!target_usable(tjob, requestor, owner)) {
+            PMIX_LOAD_NSPACE(ns, target->nspace);
+            rc = PRTE_ERR_PERM;
+        }
+        PMIX_PROC_RELEASE(target);
+    }
+    if (PRTE_SUCCESS == rc &&
+        prte_get_attribute(&jdata->attributes, PRTE_JOB_COLOCATE_PROCS, (void **) &darray,
+                           PMIX_DATA_ARRAY) &&
+        NULL != darray) {
+        if (PMIX_PROC == darray->type) {
+            procs = (pmix_proc_t *) darray->array;
+            for (n = 0; n < darray->size && PRTE_SUCCESS == rc; n++) {
+                tjob = prte_get_job_data_object(procs[n].nspace);
+                if (NULL == tjob) {
+                    PMIX_LOAD_NSPACE(ns, procs[n].nspace);
+                    rc = PRTE_ERR_NOT_FOUND;
+                } else if (!target_usable(tjob, requestor, owner)) {
+                    PMIX_LOAD_NSPACE(ns, procs[n].nspace);
+                    rc = PRTE_ERR_PERM;
+                }
+            }
+        }
+        PMIX_DATA_ARRAY_FREE(darray);
+    }
+    return rc;
 }
 
 /* Resolve the PRTE_JOB_SPAWN_TARGET list (a comma-delimited list of
@@ -576,6 +670,44 @@ int prte_plm_base_job_owner(prte_job_t *jdata, const pmix_proc_t *sender,
     return PRTE_SUCCESS;
 }
 
+/* Whether `sender` is the daemon that may report on `proc`: the one the
+ * proc was placed on, which alone knows how it is doing.  A daemon reports
+ * on itself the same way, being its own node's daemon. */
+static bool from_host_daemon(const pmix_proc_t *sender, const prte_proc_t *proc)
+{
+    return PMIX_CHECK_NSPACE_STRICT(sender->nspace, PRTE_PROC_MY_NAME->nspace) &&
+           NULL != proc->node && NULL != proc->node->daemon &&
+           sender->rank == proc->node->daemon->name.rank;
+}
+
+/* A pid a daemon may report for a proc: none (0), or a real one.  A pid of
+ * 1, or a negative one, names a whole set of processes to kill(), not a
+ * child. */
+static bool pid_reportable(pid_t pid)
+{
+    return 0 == pid || 1 < pid;
+}
+
+/* say why a report on `proc` was not taken */
+static void report_refused(const pmix_proc_t *sender, const pmix_proc_t *proc, const char *what)
+{
+    pmix_output_verbose(1, prte_plm_base_framework.framework_output,
+                        "%s %s for %s from %s refused: %s",
+                        PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), what, PRTE_NAME_PRINT(proc),
+                        PRTE_NAME_PRINT(sender),
+                        "not from its daemon, or a pid or state no proc can have");
+}
+
+/* A report for a proc this DVM does not hold is dropped: nothing in the
+ * message that follows depends on it, so the rest is still read */
+static void report_unknown(const pmix_proc_t *sender, const pmix_proc_t *proc, const char *what)
+{
+    pmix_output_verbose(1, prte_plm_base_framework.framework_output,
+                        "%s %s for %s from %s dropped: no such proc",
+                        PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), what, PRTE_NAME_PRINT(proc),
+                        PRTE_NAME_PRINT(sender));
+}
+
 void prte_plm_base_recv(int status, pmix_proc_t *sender,
                         pmix_data_buffer_t *buffer,
                         prte_rml_tag_t tag, void *cbdata)
@@ -607,7 +739,7 @@ void prte_plm_base_recv(int status, pmix_proc_t *sender,
     uid_t tooluid = PRTE_INVALID_UID;
     gid_t toolgid = PRTE_INVALID_GID;
     bool debugging, found;
-    int i, room, *rmptr = &room;
+    int i, room;
     char *tmp;
     pmix_value_t pidval = PMIX_VALUE_STATIC_INIT;
     PRTE_HIDE_UNUSED_PARAMS(status, tag, cbdata);
@@ -615,6 +747,17 @@ void prte_plm_base_recv(int status, pmix_proc_t *sender,
     PMIX_OUTPUT_VERBOSE((5, prte_plm_base_framework.framework_output,
                          "%s plm:base:receive processing msg",
                          PRTE_NAME_PRINT(PRTE_PROC_MY_NAME)));
+
+    /* Every command on this tag is a daemon of this DVM reporting to us, or
+     * relaying for a tool attached to it - tools reach us through PMIx, not
+     * here */
+    if (!PMIX_CHECK_NSPACE_STRICT(sender->nspace, PRTE_PROC_MY_NAME->nspace) ||
+        NULL == prte_get_proc_object(sender)) {
+        pmix_output_verbose(1, prte_plm_base_framework.framework_output,
+                            "%s plm command from %s, not a daemon of this DVM - ignored",
+                            PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_NAME_PRINT(sender));
+        return;
+    }
 
     count = 1;
     rc = PMIx_Data_unpack(NULL, buffer, &command, &count, PMIX_UINT8);
@@ -686,12 +829,37 @@ void prte_plm_base_recv(int status, pmix_proc_t *sender,
             goto CLEANUP;
         }
         toolgid = (gid_t) ui32;
+        /* Find the node the tool is on: it connected through the daemon
+         * that is reporting it, so ask that DAEMON where it is.
+         *
+         * This used to index prte_node_pool by the reporting daemon's
+         * rank, which is only right while daemon vpids and node-pool
+         * indices happen to run in step. They need not: the pool holds
+         * every node the allocation named, including ones no daemon was
+         * ever launched on (filtered out by a -host/hostfile spec, marked
+         * DO_NOT_USE, or shrunk away), while vpids are handed out only to
+         * nodes that get a daemon. One such node ahead of the reporter is
+         * enough to name the wrong node - or, past the end of the pool,
+         * none at all.
+         *
+         * Not knowing where a tool sits is also not a reason to make the
+         * DVM exit, which is what the old NOT_FOUND did: it fell through
+         * to the master's CLEANUP, which activates FORCED_EXIT. Record
+         * what we know and carry on. */
+        daemons = prte_get_job_data_object(PRTE_PROC_MY_NAME->nspace);
+        dproc = (NULL == daemons) ? NULL
+              : (prte_proc_t *) pmix_pointer_array_get_item(daemons->procs, sender->rank);
         // see if we already have this job - a name we could not find
         // the tool is refused below, as one it may not join is
         jdata = NULL;
         if (PRTE_SUCCESS == rc) {
             jdata = prte_get_job_data_object(name.nspace);
-            rc = prte_pmix_server_tool_may_join(jdata, name.rank, tooluid);
+            rc = prte_pmix_server_tool_may_join(name.nspace, jdata, name.rank, tooluid);
+        }
+        /* a tool that named itself - not one we just named - takes a name
+         * of the DVM's own family only to join a job there */
+        if (PRTE_SUCCESS == rc && found) {
+            rc = prte_pmix_server_tool_may_name(name.nspace, jdata);
         }
         if (PRTE_SUCCESS != rc) {
             free(tmp);
@@ -703,21 +871,10 @@ void prte_plm_base_recv(int status, pmix_proc_t *sender,
 
         } else if (NULL != jdata) {
             free(tmp);
-            // we do - check if we already have this proc
-            proc = (prte_proc_t*)pmix_pointer_array_get_item(jdata->procs, name.rank);
-            if (NULL == proc) {
-                // new rank for this tool - add it
-                proc = PMIX_NEW(prte_proc_t);
-                memcpy(&proc->name, &name, sizeof(pmix_proc_t));
-                proc->state = PRTE_PROC_STATE_RUNNING;
-                if (PMIX_SUCCESS != pmix_pointer_array_set_item(jdata->procs, name.rank, proc)) {
-                    PMIX_RELEASE(proc);
-                    ret = PMIX_ERR_OUT_OF_RESOURCE;
-                    goto TCONN_ANSWER;
-                }
-                jdata->num_procs++;
-            }
-            ret = PMIX_SUCCESS;
+            // we do - see that it counts this tool
+            rc = prte_pmix_server_tool_joined(jdata, &name, pid,
+                                              (NULL == dproc) ? NULL : dproc->node);
+            ret = prte_pmix_convert_rc(rc);
 
         } else {
             // need to add the tool job
@@ -738,13 +895,21 @@ void prte_plm_base_recv(int status, pmix_proc_t *sender,
             }
             app = PMIX_NEW(prte_app_context_t);
             if (NULL != tmp) {
+                /* a command line of nothing but separators splits into no
+                 * words at all, which is a command line not given */
                 app->argv = PMIx_Argv_split(tmp, ' ');
                 free(tmp);
+            }
+            if (NULL != app->argv && NULL != app->argv[0]) {
                 app->app = strdup(app->argv[0]);
             } else {
+                PMIx_Argv_free(app->argv);
+                app->argv = NULL;
                 app->app = strdup("unknown");
                 PMIx_Argv_append_nosize(&app->argv, "unknown");
             }
+            app->num_procs = 1;
+            app->first_rank = name.rank;
             pmix_pointer_array_set_item(jdata->apps, 0, app);
             jdata->num_apps++;
             proc = PMIX_NEW(prte_proc_t);
@@ -761,26 +926,6 @@ void prte_plm_base_recv(int status, pmix_proc_t *sender,
                 ret = PMIX_ERR_OUT_OF_RESOURCE;
                 goto TCONN_ANSWER;
             }
-            /* Find the node the tool is on: it connected through the daemon
-             * that is reporting it, so ask that DAEMON where it is.
-             *
-             * This used to index prte_node_pool by the reporting daemon's
-             * rank, which is only right while daemon vpids and node-pool
-             * indices happen to run in step. They need not: the pool holds
-             * every node the allocation named, including ones no daemon was
-             * ever launched on (filtered out by a -host/hostfile spec, marked
-             * DO_NOT_USE, or shrunk away), while vpids are handed out only to
-             * nodes that get a daemon. One such node ahead of the reporter is
-             * enough to name the wrong node - or, past the end of the pool,
-             * none at all.
-             *
-             * Not knowing where a tool sits is also not a reason to make the
-             * DVM exit, which is what the old NOT_FOUND did: it fell through
-             * to the master's CLEANUP, which activates FORCED_EXIT. Record
-             * what we know and carry on. */
-            daemons = prte_get_job_data_object(PRTE_PROC_MY_NAME->nspace);
-            dproc = (NULL == daemons) ? NULL
-                  : (prte_proc_t *) pmix_pointer_array_get_item(daemons->procs, sender->rank);
             if (NULL != dproc && NULL != dproc->node) {
                 /* the node backpointer is borrowed, not retained */
                 proc->node = dproc->node;
@@ -830,6 +975,19 @@ void prte_plm_base_recv(int status, pmix_proc_t *sender,
                              "%s plm:base:receive job launch command from %s",
                              PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_NAME_PRINT(sender)));
 
+        /* unpack the requester's room number - it comes ahead of the job
+         * object so that the request can be answered even if the job object
+         * cannot be unpacked */
+        found = false;
+        count = 1;
+        rc = PMIx_Data_unpack(NULL, buffer, &room, &count, PMIX_INT);
+        if (PMIX_SUCCESS != rc) {
+            PMIX_ERROR_LOG(rc);
+            rc = prte_pmix_convert_status(rc);
+            goto ANSWER_LAUNCH;
+        }
+        found = true;
+
         /* unpack the job object */
         count = 1;
         rc = prte_job_unpack(buffer, &jdata, NULL);
@@ -860,7 +1018,18 @@ void prte_plm_base_recv(int status, pmix_proc_t *sender,
          * object first exists on this side - rather than at INIT, several
          * events and every one of the checks below later.  Entering it in
          * prte_job_data still waits for INIT; see prte_plm_base_create_jobid
-         * and prte_plm_base_setup_job for why those are separate steps. */
+         * and prte_plm_base_setup_job for why those are separate steps.
+         *
+         * A request to add procs to a running job (PMIX_SPAWN_ADD_TO_NSPACE)
+         * is not a job and gets no name of its own: it carries the name of
+         * the job it will join, which is the name its requester is answered
+         * with.  It is never entered in prte_job_data under it. */
+        tmp = NULL;
+        if (prte_get_attribute(&jdata->attributes, PRTE_JOB_ADD_TO_NSPACE,
+                               (void **) &tmp, PMIX_STRING) && NULL != tmp) {
+            PMIX_LOAD_NSPACE(jdata->nspace, tmp);
+            free(tmp);
+        }
         rc = prte_plm_base_create_jobid(jdata);
         if (PRTE_SUCCESS != rc) {
             PRTE_ERROR_LOG(rc);
@@ -924,6 +1093,7 @@ void prte_plm_base_recv(int status, pmix_proc_t *sender,
             gid_t rgid;
             bool change;
             const char *what;
+            pmix_nspace_t tns;
 
             rc = prte_pmix_server_job_run_as(jdata, &ruid, &rgid, &change);
             if (PRTE_ERR_PERM == rc) {
@@ -958,6 +1128,36 @@ void prte_plm_base_recv(int status, pmix_proc_t *sender,
                 rc = PRTE_ERR_PERM;
                 goto ANSWER_LAUNCH;
             }
+            /* and the nodes of a job it would be placed with */
+            rc = prte_plm_base_check_targets(jdata, nptr, tns);
+            if (PRTE_ERR_NOT_FOUND == rc) {
+                prte_show_help_job(jdata, "help-plm-base.txt", "target-unknown", true,
+                                   PRTE_JOB_NSPACE(jdata), tns);
+                rc = PRTE_ERR_BAD_PARAM;
+                goto ANSWER_LAUNCH;
+            } else if (PRTE_SUCCESS != rc) {
+                prte_show_help_job(jdata, "help-plm-base.txt", "target-session-refused",
+                                   true, PRTE_JOB_NSPACE(jdata),
+                                   (unsigned long) prte_pmix_server_job_owner(jdata), tns);
+                rc = PRTE_ERR_PERM;
+                goto ANSWER_LAUNCH;
+            }
+        }
+
+        /* Procs to be added to a running job belong to that job: its
+         * session, its spawn tree, its owner.  The request is checked here,
+         * where its requester can still be told why it was refused, and goes
+         * on to the host and launch handling below without becoming a job of
+         * its own - see plm_base_job_grow.c. */
+        if (prte_get_attribute(&jdata->attributes, PRTE_JOB_ADD_TO_NSPACE, NULL, PMIX_STRING)) {
+            rc = prte_plm_base_job_grow_check(jdata, nptr);
+            if (PRTE_SUCCESS != rc) {
+                goto ANSWER_LAUNCH;
+            }
+            PMIX_PROC_RELEASE(nptr);
+            nptr = NULL;
+            parent = NULL;
+            goto addhosts;
         }
 
         /* A spawn-target list takes precedence and may name multiple sessions
@@ -1044,7 +1244,7 @@ void prte_plm_base_recv(int status, pmix_proc_t *sender,
         // (RHC) This next clause merits some thought - not sure I fully
         // understand the conditionals
         } else if (!prte_pmix_server_globals.scheduler_connected ||
-                   PMIX_CHECK_PROCID(nptr, &prte_pmix_server_globals.scheduler)) {
+                   prte_pmix_server_is_scheduler(nptr)) {
             /* The proc requesting the spawn is a tool, hence does not have a session.
              * If we don't have a scheduler connected (or the tool itself is the scheduler) we allow
              * it to spawn into the default session, i.e. the global node pool
@@ -1117,6 +1317,7 @@ moveon:
         PMIX_PROC_RELEASE(nptr);
         nptr = NULL;
 
+addhosts:
         PMIX_OUTPUT_VERBOSE((5, prte_plm_base_framework.framework_output,
                              "%s plm:base:receive adding hosts",
                              PRTE_NAME_PRINT(PRTE_PROC_MY_NAME)));
@@ -1201,19 +1402,12 @@ moveon:
                              "%s plm:base:receive - error on launch: %d",
                              PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), rc));
 
-        /* Capture the requester's room number *before* we dispose of the job
-         * object below - it lives on that object, and it is the only handle
-         * the requester has on this request. Without it,
+        /* The requester's room number, unpacked ahead of the job object
+         * (`found`), is its only handle on this request. Without it,
          * pmix_server_launch_resp() cannot match the response to anything and
-         * simply drops it, leaving the requester (e.g., prun) waiting for a
-         * completion that will never come. We may have no job object at all
-         * here - e.g., if the request failed to unpack. */
-        found = false;
-        if (NULL != jdata &&
-            prte_get_attribute(&jdata->attributes, PRTE_JOB_ROOM_NUM,
-                               (void **) &rmptr, PMIX_INT)) {
-            found = true;
-        }
+         * drops it, leaving the requester (e.g., prun) waiting for a
+         * completion that will never come - so it travels outside the job
+         * object, and a job object that fails to unpack is still answered. */
 
         /* release the launch proxy procID if we retrieved one */
         if (NULL != nptr) {
@@ -1321,16 +1515,19 @@ moveon:
                     /* get the proc data object */
                     proc = (prte_proc_t *) pmix_pointer_array_get_item(jdata->procs, vpid);
                     if (NULL == proc) {
-                        PRTE_ERROR_LOG(PRTE_ERR_NOT_FOUND);
-                        PRTE_ACTIVATE_JOB_STATE(jdata, PRTE_JOB_STATE_FORCED_EXIT);
-                        goto CLEANUP;
+                        report_unknown(sender, &name, "state update");
+                    } else if (!from_host_daemon(sender, proc) || !pid_reportable(pid) ||
+                        !prte_proc_state_reportable(state)) {
+                        report_refused(sender, &name, "state update");
+                    } else {
+                        /* NEVER update the proc state before activating the state
+                         * machine - let the state cbfunc update it as it may need
+                         * to compare this state against the prior proc state */
+                        proc->pid = pid;
+                        proc->exit_code = exit_code;
+                        note_launch(proc, state, pid);
+                        PRTE_ACTIVATE_PROC_STATE(&name, state);
                     }
-                    /* NEVER update the proc state before activating the state machine - let
-                     * the state cbfunc update it as it may need to compare this
-                     * state against the prior proc state */
-                    proc->pid = pid;
-                    proc->exit_code = exit_code;
-                    PRTE_ACTIVATE_PROC_STATE(&name, state);
                 }
                 /* get entry from next rank */
                 rc = PMIx_Data_unpack(NULL, buffer, &vpid, &count, PMIX_PROC_RANK);
@@ -1397,16 +1594,17 @@ moveon:
                 if (NULL != jdata) {
                     proc = (prte_proc_t *) pmix_pointer_array_get_item(jdata->procs, vpid);
                     if (NULL == proc) {
-                        PRTE_ERROR_LOG(PRTE_ERR_NOT_FOUND);
-                        PRTE_ACTIVATE_JOB_STATE(jdata, PRTE_JOB_STATE_FORCED_EXIT);
-                        goto CLEANUP;
-                    }
-                    /* NEVER update the proc state before activating the state machine - let
-                     * the state cbfunc update it as it may need to compare this
-                     * state against the prior proc state */
-                    proc->pid = pid;
-                    if (debugging) {
-                        jdata->num_ready_for_debug++;
+                        report_unknown(sender, &name, "ready-for-debug");
+                    } else if (!from_host_daemon(sender, proc) || !pid_reportable(pid)) {
+                        report_refused(sender, &name, "ready-for-debug");
+                    } else {
+                        /* NEVER update the proc state before activating the state
+                         * machine - let the state cbfunc update it as it may need
+                         * to compare this state against the prior proc state */
+                        proc->pid = pid;
+                        if (debugging) {
+                            jdata->num_ready_for_debug++;
+                        }
                     }
                 }
                 /* get entry from next rank */
@@ -1443,8 +1641,9 @@ moveon:
                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_JOBID_PRINT(job)));
         /* get the job object */
         if (NULL == (jdata = prte_get_job_data_object(job))) {
-            PRTE_ERROR_LOG(PRTE_ERR_NOT_FOUND);
-            rc = PRTE_ERR_NOT_FOUND;
+            /* the job may be gone before its report arrives; nothing to record */
+            name.rank = PMIX_RANK_WILDCARD;
+            report_unknown(sender, &name, "report");
             goto CLEANUP;
         }
         count = 1;
@@ -1454,12 +1653,14 @@ moveon:
                                  PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), vpid));
             proc = (prte_proc_t *) pmix_pointer_array_get_item(jdata->procs, vpid);
             if (NULL == proc) {
-                PRTE_ERROR_LOG(PRTE_ERR_NOT_FOUND);
-                PRTE_ACTIVATE_JOB_STATE(jdata, PRTE_JOB_STATE_FORCED_EXIT);
-                goto CLEANUP;
+                name.rank = vpid;
+                report_unknown(sender, &name, "registration");
+            } else if (!from_host_daemon(sender, proc)) {
+                report_refused(sender, &proc->name, "registration");
+            } else {
+                proc->state = PRTE_PROC_STATE_REGISTERED;
+                jdata->num_reported++;
             }
-            proc->state = PRTE_PROC_STATE_REGISTERED;
-            jdata->num_reported++;
             count = 1;
         }
         if (jdata->num_reported == jdata->num_procs) {
@@ -1509,8 +1710,9 @@ moveon:
                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_JOBID_PRINT(job)));
         /* get the job object */
         if (NULL == (jdata = prte_get_job_data_object(job))) {
-            PRTE_ERROR_LOG(PRTE_ERR_NOT_FOUND);
-            rc = PRTE_ERR_NOT_FOUND;
+            /* the job may be gone before its report arrives; nothing to record */
+            name.rank = PMIX_RANK_WILDCARD;
+            report_unknown(sender, &name, "report");
             goto CLEANUP;
         }
         count = 1;
@@ -1519,25 +1721,12 @@ moveon:
                                  "%s plm:base:receive got local launch complete for vpid %s",
                                  PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_VPID_PRINT(vpid)));
             proc = (prte_proc_t *) pmix_pointer_array_get_item(jdata->procs, vpid);
-            if (NULL == proc) {
-                PRTE_ERROR_LOG(PRTE_ERR_NOT_FOUND);
-                PRTE_ACTIVATE_JOB_STATE(jdata, PRTE_JOB_STATE_FORCED_EXIT);
-                goto CLEANUP;
-            }
             /* unpack the pid */
             count = 1;
             rc = PMIx_Data_unpack(NULL, buffer, &pid, &count, PMIX_PID);
             if (PMIX_SUCCESS != rc) {
                 PMIX_ERROR_LOG(rc);
                 goto CLEANUP;
-            }
-            proc->pid = pid;
-            pidval.type = PMIX_PID;
-            pidval.data.pid = pid;
-            /* store the PID for later retrieval */
-            rc = PMIx_Store_internal(&proc->name, PMIX_PROC_PID, &pidval);
-            if (PMIX_SUCCESS != rc) {
-                PMIX_ERROR_LOG(rc);
             }
             /* unpack the state */
             count = 1;
@@ -1551,6 +1740,7 @@ moveon:
                                  PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), vpid,
                                  prte_proc_state_to_str(state)));
             /* if the child failed to start, unpack its exit code */
+            exit_code = 0;
             if (PRTE_PROC_STATE_RUNNING != state) {
                 count = 1;
                 rc = PMIx_Data_unpack(NULL, buffer, &exit_code, &count, PMIX_INT32);
@@ -1558,11 +1748,32 @@ moveon:
                     PMIX_ERROR_LOG(rc);
                     goto CLEANUP;
                 }
+            }
+            count = 1;
+            if (NULL == proc) {
+                name.rank = vpid;
+                report_unknown(sender, &name, "launch report");
+                continue;
+            }
+            if (!from_host_daemon(sender, proc) || !pid_reportable(pid) ||
+                !prte_proc_state_reportable(state)) {
+                report_refused(sender, &proc->name, "launch report");
+                continue;
+            }
+            proc->pid = pid;
+            pidval.type = PMIX_PID;
+            pidval.data.pid = pid;
+            /* store the PID for later retrieval */
+            rc = PMIx_Store_internal(&proc->name, PMIX_PROC_PID, &pidval);
+            if (PMIX_SUCCESS != rc) {
+                PMIX_ERROR_LOG(rc);
+            }
+            if (PRTE_PROC_STATE_RUNNING != state) {
                 proc->exit_code = exit_code;
             }
             proc->state = state;
+            note_launch(proc, state, pid);
             jdata->num_launched++;
-            count = 1;
         }
         /* record that we heard back from a daemon during app launch */
         jdata->num_daemons_reported++;
@@ -1582,8 +1793,13 @@ moveon:
         break;
 
     default:
-        PRTE_ERROR_LOG(PRTE_ERR_VALUE_OUT_OF_BOUNDS);
-        rc = PRTE_ERR_VALUE_OUT_OF_BOUNDS;
+        /* a command this daemon has no handler for is dropped: it says
+         * nothing about any state the DVM holds */
+        pmix_output_verbose(1, prte_plm_base_framework.framework_output,
+                            "%s plm:base:receive unknown command %u from %s dropped",
+                            PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), (unsigned) command,
+                            PRTE_NAME_PRINT(sender));
+        rc = PRTE_SUCCESS;
         break;
     }
 

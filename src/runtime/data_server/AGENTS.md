@@ -115,30 +115,29 @@ Three things follow, and each is load-bearing:
   exactly as it does for a local store, so a DVM holds one connection however
   many daemons it has. At the master itself the RML send is a send to self.
 - **The requesting process is carried in `PMIX_REQUESTOR`, and its uid and
-  gid in `PMIX_ORIGIN_USERID` / `PMIX_ORIGIN_GRPID`.** Otherwise the far end
-  attributes the operation to the relaying daemon's *tool* identity, and
-  every ownership rule — who may unpublish, what `PMIX_RANGE_NAMESPACE`
-  admits, what a job-end purge takes — is answered about the wrong process.
-  The far end's PMIx stamps the *relay's* `PMIX_USERID` and `PMIX_GRPID` on
-  the call the relay makes and passes the `PMIX_ORIGIN_*` pair to its host
-  untouched beside them, so without the pair the far end would store the
-  item under the relaying daemon's user and test every later removal against
-  it. `prte_ds_check_requestor()` reads all three in one pass and
-  honors them **only from a tool**, and only when the tool's own uid - the
-  `PMIX_USERID` its PMIx server stamped - may speak for the user named
+  gid in `PMIX_USERID` / `PMIX_GRPID`, as PMIx gave them to us.** Every
+  ownership rule — who may unpublish, what `PMIX_RANGE_NAMESPACE` admits,
+  what a job-end purge takes — is answered about the user the far end is
+  given. Its PMIx keeps the uid and gid we pass when the DVM runs as root or
+  as the far end's own user, and stamps the DVM's otherwise, which then
+  owns the item. Here, the uid and gid of a request are PMIx's to decide,
+  and `prte_ds_check_requestor()` never changes them. What it judges is the
+  process a relay names with `PMIX_REQUESTOR`, which it honors **only from
+  a tool**, and, for a process of a job this DVM holds, only when the
+  request's user may act for that job's owner
   (`prte_pmix_server_relay_permitted()`: the same user, root, or the DVM's
-  own user). A request naming no user is held to nothing, so its claim is
-  dropped; naming no `PMIX_ORIGIN_USERID` names the tool's own user; and a
-  process named of a job this DVM holds is held to the same rule against
-  that job's owner. An application process making the claim is dropped as
-  well. Call it *after* your own directive scan, or the relay's
-  `PMIX_USERID` lands on top of the claim.
+  own user). An application process naming one is held to itself.
 - **A relay can be relaying for a relay**, and the claim it received is the
   one it passes on. A DVM that is the external server for one DVM and points
   at another in turn receives requests from the first DVM's master *as a
   tool*, carrying `PMIX_REQUESTOR`. `prte_ds_relay_directives()` resolves the
   requester through `prte_ds_check_requestor()` — the same rule a local store
-  applies — strips every incoming claim key, and appends exactly one. It
+  applies — strips every incoming claim key, and appends exactly one. The
+  identity goes with it as PMIx stamped it: `PMIX_USERID`, `PMIX_GRPID`
+  and, on a lookup or unpublish, `PMIX_REQUESTOR_PID` (PMIx stamps none on
+  a publish, where it would be stored as data), as the scheduler's relay
+  passes them. `PMIX_REQUESTOR_IS_TOOL`/`_IS_CLIENT` are dropped: PMIx
+  stamps them only on a spawn, so here they are the sender's own word. It
   used to relay the tool itself, so every item that first DVM published
   belonged to one tool: a `NAMESPACE`-range item was visible to all of its
   jobs, and the first job-end purge took everything any of them had
@@ -454,8 +453,17 @@ process, and a process using `PMIx_Lookup_nb` could otherwise park any
 number - each holding its keys here and a request on its daemon, and each
 walked by every publish. So nothing goes on or comes off `pending` except
 through `prte_ds_park()` and `prte_ds_unpark()`, which keep a count per
-requesting process (`prte_data_store.waiting`, keyed `"nspace:rank"`, an
-entry only while the count is above zero). A lookup beyond the cap is not
+sending process (`prte_data_store.waiting`, keyed `"nspace:rank"`, an
+entry only while the count is above zero). The count is kept against
+`prte_data_req_t.counted`. That is the *caller* - the process that sent the
+request (`prte_data_req_t.caller`) - not the requestor a relay names for
+it, which may be any name at all and need not be one that ever ends. The
+exception is a relay that may act for any user (root or the DVM's own,
+`prte_pmix_server_privileged()`), the rule for a relay that may act for
+any user: another DVM's master reissues every one of its processes' lookups as
+one tool, so each is counted as the process it is for, and the cap stays
+per process. A parked lookup is dropped when either its requestor or its
+caller ends (`drop_parked()`), so a relay's lookups go with the relay. A lookup beyond the cap is not
 parked: `prte_ds_lookup()` returns `PMIX_ERR_OUT_OF_RESOURCE`, which the
 report path sends at once, and the daemon reads as a status with no
 payload. The cap is per process, not per user like `server_max_size`,

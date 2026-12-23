@@ -250,6 +250,33 @@ is `PRTE_SUCCESS`. Set `jdata->exit_code` explicitly on those paths —
 `PRTE_ERR_SILENT` when the help text has already been shown — rather than
 assigning `rc`.
 
+### Mapping procs added to a running job
+
+A job grown in place (`PMIX_SPAWN_ADD_TO_NSPACE`; see "Adding procs to a
+running job" in [`src/mca/plm/AGENTS.md`](../plm/AGENTS.md)) comes back
+through this function with its map, its procs and its state intact, and with
+`PRTE_JOB_GROW_APP` / `PRTE_JOB_GROW_RANK` naming its first new app and
+rank. What changes:
+
+- **Only the new apps are mapped, always through the per-app path**, with
+  the vpid cursor starting at `PRTE_JOB_GROW_RANK` - the procs already
+  placed keep their nodes and ranks. Each new app's policy is resolved by
+  `prte_rmaps_base_resolve_app_options()` against the job's own map, so it
+  defaults to how the job was first mapped, ranked and bound; a directive on
+  the grow request was put on the app as `PRTE_APP_MAPBY`/`RANKBY`/`BINDTO`
+  by the server and wins. Colocation is off: a grow asking for it is refused
+  before it gets here.
+- The nodes already in the map are flagged `PRTE_NODE_FLAG_MAPPED` first, so
+  one a new proc lands on is not added to the map twice.
+- The job's state is not set to `MAP`: it stays `RUNNING`. A job that began
+  terminating before the grow was mapped is not mapped at all; that is a
+  `MAP_FAILED`, which the grow takes back (`prte_plm_base_job_grow_failed()`).
+- A map that placed none of the new procs is a failure, even though
+  `num_procs` is non-zero.
+- `prte_total_procs` grows by the new procs only, and the job's
+  `PRTE_JOB_OFFSET` and its parent's bookmark are left alone - they were
+  settled when the job was first mapped.
+
 ---
 
 ## `prte_rmaps_options_t` — the scratch struct
@@ -299,7 +326,7 @@ A mapper is mostly glue around them:
 | `prte_rmaps_base_get_ncpus()` | How many usable cpus/cores an object (or whole node) offers under the current cpu-type. |
 | `prte_rmaps_base_check_avail()` | Can this node/object take more procs? Also adds the node to `jdata->map->nodes` exactly once and sets `options->target`. **It can also remove and release the node** — see below. |
 | `prte_rmaps_base_check_oversubscribed()` | After placing a proc, flag/deny oversubscription per the node's SLOTS_GIVEN and the job's OVERSUBSCRIBE directive. |
-| `prte_rmaps_base_setup_proc()` | Create the `prte_proc_t`, attach it to the node, assign node rank, bump `slots_inuse`, draw down `slots_available`, and **bind it** (`prte_rmaps_base_bind_proc`). Refuses (NULL) a proc past `prte_rmaps_base_node_proc_limit()`: `max_procs_per_slot` (default 64) times the node's slots, at least `max_procs_per_node_floor` (default 1024), at most `PRTE_NODE_RANK_MAX`. With oversubscription allowed and `slots_max` unlimited, nothing else bounds how many procs a mapper places on a node, and every daemon builds them all again when it unpacks the job. Every mapper reads the NULL as "this node is full". |
+| `prte_rmaps_base_setup_proc()` | Create the `prte_proc_t`, attach it to the node, assign node rank, bump `slots_inuse`, draw down `slots_available`, and **bind it** (`prte_rmaps_base_bind_proc`). Refuses (NULL) a proc past `prte_rmaps_base_node_proc_limit()`: `prte_rmaps_base_max_procs_per_node` (default 65534 = `PRTE_NODE_RANK_MAX`; 0 is that too), counting every job's procs on the node, a tool's included - they take no slot, so nothing else on the mapping path bounds them, and a spawn says for itself that it is a tool's. A tool's proc (`prte_app_is_tool()`: the job's or the app's tool flag) is counted in `node->num_tool_procs`, never in `num_procs` or `slots_inuse`, and the limit is tested against the two counts together. Every place that puts a proc on a node or takes it off - here, `prte_state_base_recover_resources()`, `state_dvm`'s and `state_prted`'s job release, the grow rollback, `prte_plm_base_reset_proc_map()`, and a daemon's launch and nidmap decode - uses that one test, so the counts cannot drift: a recovered tool proc once came off `num_procs`, which it never went onto, and the uint16 wrapped to a node that refused everything. `PMIX_NODE_SIZE` reports the two together. With oversubscription allowed and `slots_max` unlimited, nothing else bounds how many procs a mapper places on a node, and every daemon builds them all again when it unpacks the job. The slot side is `prte_rmaps_base_node_slots_max()`: a node's `slots_max` where something set one, else `prte_rmaps_base_max_slots_per_node` (default 65534, 0 = none) - every `slots_max` test in the mappers goes through it, and a tool still takes no slot. These two replaced `max_procs_per_slot` (64 x slots) and `max_procs_per_node_floor` (1024) on 2026-12-20: Ralph, "these params make no sense and users will have no idea what to do with them". Nobody is expected to set either; they exist so the bound is visible, and debuggers count against procs, never slots. Every mapper reads the NULL as "this node is full". |
 | `prte_rmaps_base_compute_vpids()` | Assign global ranks by slot/node/fill/span, then derive local & app ranks. |
 | `prte_rmaps_base_bind_proc()` | Bind a proc: dispatch to `bind_generic` / `bind_multiple` (pe>1) / `bind_to_cpuset` (pe-list), or no-op for by-user/bind-none. |
 
@@ -402,6 +429,12 @@ since no longer equals the core count. Before this, the conversion of
 included) and in `prun` did nothing, leaving a hwthread job half the procs
 by default and unbound at the full count. The option is still accepted; it
 just no longer touches the global.
+
+**Some systems report hwthreads but no cores**, OpenBSD among them. There
+`prte_plm_base_set_slots()` counts the hwthreads instead, without setting
+`PRTE_NODE_FLAG_SLOTS_FROM_CORES`, and `prte_rmaps_base_map_job()` sets
+`options.use_hwthreads`, so that the default mapping is not by an object the
+node does not have. `HWLOC_SYNTHETIC=pu:8` reproduces such a node anywhere.
 
 The default binding follows the same setting: a job or app that counts
 hwthreads and maps by core (or `ppr:N:core`) binds each proc to its hwthread,
@@ -549,7 +582,7 @@ node→session deviation.
 `--map-by device=<class>` places each proc against a device rather than a
 cpu object. The enumeration is **PMIx's** (`pmix_hwloc_get_devices()`), not
 a walk written here, so that the devices a proc is assigned and the devices
-`PMIX_DEVICE_DISTANCES` reports it can see cannot disagree. Two facts about
+`PMIX_DEVICE_DISTANCES` reports it can see cannot disagree. A few facts about
 it govern everything in `rmaps_base_devices.c`:
 
 - **Naming a device means naming its node.** A device uuid embeds a
@@ -558,6 +591,19 @@ it govern everything in `rmaps_base_devices.c`:
   default it stamps the HNP on every device in the job — the uuid then
   fails to match what the process computes locally, which is the only thing
   the uuid is for.
+- **A NIC's uuid comes from the node's diff.** A network device's uuid is its
+  hardware address and a fabric device's its GUIDs, and the HNP keeps one
+  topology for all nodes of the same structure: the first one's. What sets
+  the others apart is in `node->topodiff`, so `get_node_devices()` applies
+  that to a copy of the topology and reads the devices from there. Read them
+  from `node->topology->topo` directly and every proc is told of the first
+  node's NIC. Never apply the diff to the shared topology itself.
+  Under `--uniform-nodes` there are no diffs, because only one daemon sends a
+  topology. For that case `prte_pmix_server_register_nspace()` passes the
+  assignment of each proc the daemon hosts through
+  `prte_rmaps_base_devices_localize()`, which looks each device up by OS name
+  in the daemon's own topology. The assignment a daemon publishes for a proc
+  it does *not* host is then still the reporting node's.
 - **A GPU nothing can name is refused.** hwloc records a GPU's vendor
   identity (`NVIDIAUUID`, `AMDUUID`, `LevelZeroUUID`) only from its vendor
   backends, and that identity is the sole handle a GPU runtime accepts. If
@@ -691,7 +737,7 @@ without a node pool, a topology, or a DVM:
 | `test_resolve_options.c` | `resolve_app_options` and the rank/bind default derivations |
 | `test_ranking.c` | `compute_vpids`: by-slot/by-node traversal, the per-app cursor, by-user pass-through, and that a cycling scheme terminates |
 | `test_check_avail.c` | `check_avail`: the map-add-once rule, `max_slots`, and the node-removal contract above |
-| `test_hwt_slots.c` | `get_target_nodes` on a real SMT topology: a hwthread job sees the PU count, the next job the core count, apps of one map each see their own, stated counts are left alone |
+| `test_hwt_slots.c` | `get_target_nodes` on a real SMT topology: a hwthread job sees the PU count, the next job the core count, apps of one map each see their own, stated counts are left alone; and that a node with no cores is sized by its hwthreads |
 | `test_resize.c` | `record_resize`/`restore_resized`: a node re-sized for one map goes back — the count and the SLOTS_GIVEN flag — and the hostfile `slots=` cap that rides the same list |
 | `test_dispatch.c`, `test_<component>.c` | each mapper's accept/defer gate |
 

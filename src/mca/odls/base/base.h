@@ -12,7 +12,7 @@
  * Copyright (c) 2011-2020 Cisco Systems, Inc.  All rights reserved
  * Copyright (c) 2013      Los Alamos National Security, LLC.  All rights reserved.
  * Copyright (c) 2017-2019 Intel, Inc.  All rights reserved.
- * Copyright (c) 2021-2025 Nanook Consulting  All rights reserved.
+ * Copyright (c) 2021-2026 Nanook Consulting  All rights reserved.
  * Copyright (c) 2026      SiPearl.  All rights reserved.
  * $COPYRIGHT$
  *
@@ -43,6 +43,7 @@
 #include "src/mca/base/pmix_mca_base_framework.h"
 #include "src/mca/iof/base/iof_base_setup.h"
 #include "src/mca/odls/odls.h"
+#include "src/util/sys_limits.h"
 #include <errno.h>
 
 /* The errno recorded in membind_prep_errno when a memory binding by
@@ -72,6 +73,8 @@ typedef struct {
     bool scatter_cpusets;
     /* launches and cpuset slices that are waiting for each other */
     pmix_list_t pending_slices;
+    /* wait trackers of children that ended before their launch reported */
+    pmix_list_t early_exits;
     /* microseconds to stall between fork() and the store of the child's
      * pid - a fault-injection hook, see odls_base_frame.c */
     int fork_publish_delay;
@@ -200,6 +203,11 @@ typedef struct {
     cpu_set_t *bind_mask;               /* CPU_ALLOC'd mask for sched_setaffinity */
     size_t bind_masksize;               /* CPU_ALLOC_SIZE of bind_mask */
 #endif
+    /* the resource limits the job's requester asked for (PRTE_JOB_RLIMITS),
+     * parsed here for the child to lower its own to before it execs - it
+     * may make only async-signal-safe calls, and parsing is not one */
+    prte_rlimit_t *rlimits;
+    size_t nrlimits;
 } prte_odls_spawn_caddy_t;
 PRTE_EXPORT PMIX_CLASS_DECLARATION(prte_odls_spawn_caddy_t);
 
@@ -308,6 +316,14 @@ PRTE_EXPORT void prte_odls_base_child_warn(int write_fd, prte_odls_child_err_t w
  * pipe, which does not return. Nothing to do when no switch is asked for.
  * Async-signal-safe; see odls_base_cred.c. */
 PRTE_EXPORT void prte_odls_base_set_credentials(prte_odls_spawn_caddy_t *cd, int write_fd);
+
+/* Whether `pid` names a child a module may signal, as its process group or
+ * on its own.  A child is put in a group of its own at fork, whose id is
+ * its pid, so nothing else qualifies: not 0 or a negative value - kill(0)
+ * and kill(-0) are the caller's own group, the daemon's - and not 1, since
+ * kill(-1) is every process the daemon may signal; nor the daemon itself
+ * or its own group. */
+PRTE_EXPORT bool prte_odls_base_child_pid_ok(pid_t pid);
 
 
 /* Fail every local child of job "ns" belonging to app index "j" (UINT_MAX

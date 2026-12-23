@@ -137,6 +137,11 @@ PMIx thread) does nothing but `PRTE_PMIX_THREADSHIFT` the caddy back onto
 to block instead — see the framework guide's *Never block a state handler
 on PMIx*, which explains why that stalled the whole HNP and why the
 `PMIx_server_IOF_deliver` further down is a deliberate exception.
+The spawn requestor is normally answered when the job reaches `RUNNING`, but
+a job that ends at once can get here first. It is answered here then, and
+with **success** if every proc was started (`all_procs_started()`, which asks
+`prte_proc_t.launch`): how the job ended is reported separately. A job with a
+proc that was never started, or that was cancelled, is answered with an error.
 `check_complete_resume` also owns the exit-status decision, including
 `report_child_jobs_separately()`.
 It: cancels the job timeout; if the job is the daemon job (or NULL),
@@ -157,10 +162,12 @@ base used to carry an unregistered second copy, which has been removed.
 ### `dvm_notify`
 Builds the `PMIX_EVENT_JOB_END` notification (status, affected proc,
 optional abort text), packs it, and `xcast`s it on
-`PRTE_RML_TAG_NOTIFICATION` to all daemons. For a persistent DVM it also
+`PRTE_RML_TAG_NOTIFICATION` to all daemons. Unless the DVM is about to shut
+down because this was the last job of a `prterun`, it also
 xcasts `PRTE_DAEMON_DVM_CLEANUP_JOB_CMD` on `PRTE_RML_TAG_DAEMON` so even
 non-participating daemons release the terminated job's slot accounting
-(critical now that mapping runs on the backend daemons). Ends by
+(critical now that mapping runs on the backend daemons), and let go of the
+collectives that were waiting for it (`prte_grpcomm_job_done()`). Ends by
 activating `NOTIFIED` — **unconditionally**, even when the event itself was
 suppressed by `PMIX_NOTIFY_COMPLETION=false`; see the gotchas below.
 

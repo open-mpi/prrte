@@ -62,6 +62,8 @@
 #include "src/util/pmix_environ.h"
 #include "src/util/proc_info.h"
 
+#include "src/rml/rml.h"
+#include "src/rml/oob/oob.h"
 #include "src/mca/rmaps/rmaps_types.h"
 #include "src/mca/state/state.h"
 
@@ -70,6 +72,7 @@
 #include "src/mca/plm/plm.h"
 #include "src/mca/plm/plm_types.h"
 #include "src/mca/plm/ssh/plm_ssh.h"
+#include "src/prted/pmix/pmix_server_internal.h"
 
 #define CHECK(label, cond)                                              \
     do {                                                                \
@@ -551,6 +554,62 @@ static int test_naming(void)
     free(prte_plm_globals.base_nspace);
     unsetenv("PMIX_SERVER_NSPACE");
 
+    /* A base too long to leave room for "@" and a ten-digit jobid is
+     * refused, wherever it comes from: cut short, every job's name came out
+     * the same, and the jobid search then ran through every jobid. The
+     * longest that fits is taken, and its last jobid still fits whole. */
+    {
+        char longbase[PMIX_MAX_NSLEN + 2];
+        pmix_nspace_t nm;
+
+        memset(longbase, 'n', sizeof(longbase));
+        longbase[PMIX_MAX_NSLEN - 10] = '\0'; /* one too many */
+        setenv("PMIX_SERVER_NSPACE", longbase, 1);
+        prte_plm_globals.base_nspace = NULL;
+        CHECK("an inherited base too long for a jobid is refused",
+              PRTE_ERR_SILENT == prte_plm_base_set_hnp_name() &&
+              NULL == prte_plm_globals.base_nspace);
+        unsetenv("PMIX_SERVER_NSPACE");
+
+        prte_plm_globals.base_nspace = strdup(longbase);
+        CHECK("a derived base too long for a jobid is refused",
+              PRTE_ERR_SILENT == prte_plm_base_set_hnp_name());
+        free(prte_plm_globals.base_nspace);
+
+        longbase[PMIX_MAX_NSLEN - 11] = '\0'; /* the longest that fits */
+        prte_plm_globals.base_nspace = strdup(longbase);
+        CHECK("the longest base that fits is taken",
+              PRTE_SUCCESS == prte_plm_base_set_hnp_name());
+        prte_plm_globals.next_jobid = UINT32_MAX - 1;
+        CHECK("...and its largest jobid is named whole",
+              PRTE_SUCCESS == prte_plm_base_next_jobid(nm) &&
+              PMIX_MAX_NSLEN == strlen(nm) &&
+              0 == strcmp(nm + strlen(longbase), "@4294967294"));
+        free(prte_plm_globals.base_nspace);
+        prte_plm_globals.base_nspace = NULL;
+    }
+
+    /* PMIX_SERVER_RANK is a rank in full or refused */
+    setenv("PMIX_SERVER_NSPACE", "inherited-nspace", 1);
+    setenv("PMIX_SERVER_RANK", "12x", 1);
+    CHECK("a server rank with trailing junk is refused",
+          PRTE_ERR_SILENT == prte_plm_base_set_hnp_name());
+    free(prte_plm_globals.base_nspace);
+    prte_plm_globals.base_nspace = NULL;
+    setenv("PMIX_SERVER_RANK", "-1", 1);
+    CHECK("a negative server rank is refused",
+          PRTE_ERR_SILENT == prte_plm_base_set_hnp_name());
+    free(prte_plm_globals.base_nspace);
+    prte_plm_globals.base_nspace = NULL;
+    setenv("PMIX_SERVER_RANK", "7", 1);
+    CHECK("a server rank is taken",
+          PRTE_SUCCESS == prte_plm_base_set_hnp_name() && 7 == PRTE_PROC_MY_NAME->rank);
+    free(prte_plm_globals.base_nspace);
+    prte_plm_globals.base_nspace = NULL;
+    unsetenv("PMIX_SERVER_RANK");
+    unsetenv("PMIX_SERVER_NSPACE");
+    PRTE_PROC_MY_NAME->rank = 0;
+
     /* otherwise it derives one and hangs the HNP off it at "@0" */
     prte_plm_globals.base_nspace = strdup("prte-testhost-1234");
     CHECK("set_hnp_name succeeds", PRTE_SUCCESS == prte_plm_base_set_hnp_name());
@@ -575,6 +634,35 @@ static int test_naming(void)
      * then it may still be waiting on an allocation, or parked in
      * prte_cache, with no map for a joining daemon to be caught up from. */
     CHECK("naming did not register the job", NULL == prte_get_job_data_object(jdata->nspace));
+
+    /* The "base@N" names are the DVM's own.  A tool naming itself takes one
+     * only to join a job already there: one taking the name of a job named
+     * but not yet registered - this one - left that job unable to register.
+     * The test is of the name alone; a job under it decides the rest. */
+    {
+        char nm[PMIX_MAX_NSLEN + 8];
+
+        CHECK("dvm nspace: base@1 is the DVM's", prte_plm_base_dvm_nspace(jdata->nspace));
+        snprintf(nm, sizeof(nm), "%s@123456", prte_plm_globals.base_nspace);
+        CHECK("dvm nspace: ...as is any base@N", prte_plm_base_dvm_nspace(nm));
+        snprintf(nm, sizeof(nm), "%s@", prte_plm_globals.base_nspace);
+        CHECK("dvm nspace: not base@ with no number", !prte_plm_base_dvm_nspace(nm));
+        snprintf(nm, sizeof(nm), "%s@1x", prte_plm_globals.base_nspace);
+        CHECK("dvm nspace: not base@ and more than a number", !prte_plm_base_dvm_nspace(nm));
+        snprintf(nm, sizeof(nm), "%sx@1", prte_plm_globals.base_nspace);
+        CHECK("dvm nspace: not another base", !prte_plm_base_dvm_nspace(nm));
+        CHECK("dvm nspace: not the base itself",
+              !prte_plm_base_dvm_nspace(prte_plm_globals.base_nspace));
+        CHECK("dvm nspace: not a name of the tool's own", !prte_plm_base_dvm_nspace("mytool"));
+        CHECK("dvm nspace: not nothing", !prte_plm_base_dvm_nspace(NULL));
+
+        CHECK("tool name: a tool may not name itself into a job not yet registered",
+              PRTE_EXISTS == prte_pmix_server_tool_may_name(jdata->nspace, NULL));
+        CHECK("tool name: ...but may join one that is",
+              PRTE_SUCCESS == prte_pmix_server_tool_may_name(jdata->nspace, jdata));
+        CHECK("tool name: ...and may take a name of its own",
+              PRTE_SUCCESS == prte_pmix_server_tool_may_name("mytool", NULL));
+    }
 
     /* ...so a second job named while the first is still unregistered must
      * still get a name of its own */
@@ -623,6 +711,20 @@ static int test_naming(void)
         CHECK("next_jobid for a host-named tool succeeds",
               PRTE_SUCCESS == prte_plm_base_next_jobid(pjid));
         CHECK("it skips the name a tool holds too", PMIX_CHECK_NSPACE(pjid, expect4));
+        /* nor the scheduler's: it names itself, and holds no job object,
+         * and a request in its namespace is taken for its own */
+        {
+            pmix_proc_t savesched = prte_pmix_server_globals.scheduler;
+            char expect5[PMIX_MAX_NSLEN + 1];
+
+            PMIX_LOAD_PROCID(&prte_pmix_server_globals.scheduler, expect4, 0);
+            prte_plm_globals.next_jobid = 3;
+            CHECK("next_jobid past the scheduler's name succeeds",
+                  PRTE_SUCCESS == prte_plm_base_next_jobid(pjid));
+            snprintf(expect5, sizeof(expect5), "%s@5", prte_plm_globals.base_nspace);
+            CHECK("it skips the scheduler's namespace", PMIX_CHECK_NSPACE(pjid, expect5));
+            prte_pmix_server_globals.scheduler = savesched;
+        }
         PMIX_RELEASE(jdata3);
         pmix_pointer_array_set_item(prte_job_data, tool->index, NULL);
         PMIX_RELEASE(tool);
@@ -891,7 +993,12 @@ static int test_state_update_wire(void)
     /* skip_reported is what the normal-termination path passes: a child
      * already flagged TERM_REPORTED must not be sent again, and the ones
      * that are sent must come back flagged so a second call sends nothing
-     * but the nspace and the terminator */
+     * but the nspace and the terminator.  The proc sent is one that ended
+     * normally: a failure was flagged when the first report above sent it */
+    CHECK("an error report flagged the failed proc it sent",
+          PRTE_FLAG_TEST(expect[1], PRTE_PROC_FLAG_TERM_REPORTED));
+    PRTE_FLAG_UNSET(expect[1], PRTE_PROC_FLAG_TERM_REPORTED);
+    expect[1]->state = PRTE_PROC_STATE_TERMINATED;
     PRTE_FLAG_SET(expect[0], PRTE_PROC_FLAG_TERM_REPORTED);
     PMIX_DATA_BUFFER_CONSTRUCT(&bkt);
     CHECK("pack skip-reported",
@@ -904,6 +1011,41 @@ static int test_state_update_wire(void)
     CHECK("pack skip-reported again",
           PRTE_SUCCESS == prte_plm_base_pack_state_update(&bkt, jdata, true));
     failures += unpack_and_check(&bkt, "jobA", NULL, 0, true);
+    PMIX_DATA_BUFFER_DESTRUCT(&bkt);
+
+    /* a proc that failed is reported once even by an error report, which
+     * otherwise says everything again: a daemon can activate its job's
+     * launch failure twice, and the HNP counts the proc gone on the first.
+     * That holds when the failure is known by another name the second time,
+     * as a proc whose exec failed is once it has been reaped.  Nor is it sent
+     * again by the normal-termination report that follows. */
+    reset_children();
+    expect[0] = add_child("jobA", 0, true);
+    expect[0]->state = PRTE_PROC_STATE_RUNNING;
+    expect[1] = add_child("jobA", 1, false);
+    expect[1]->state = PRTE_PROC_STATE_FAILED_TO_LAUNCH;
+    expect[1]->exit_code = 42;
+    expect[2] = add_child("jobA", 2, false);
+    expect[2]->state = PRTE_PROC_STATE_FAILED_TO_START;
+    expect[2]->exit_code = 43;
+    PMIX_DATA_BUFFER_CONSTRUCT(&bkt);
+    CHECK("pack launch failure", PRTE_SUCCESS == prte_plm_base_pack_state_update(&bkt, jdata, false));
+    failures += unpack_and_check(&bkt, "jobA", expect, 3, true);
+    PMIX_DATA_BUFFER_DESTRUCT(&bkt);
+    expect[2]->state = PRTE_PROC_STATE_TERM_NON_ZERO;
+    expect[2]->exit_code = 1;
+    PMIX_DATA_BUFFER_CONSTRUCT(&bkt);
+    CHECK("pack launch failure again",
+          PRTE_SUCCESS == prte_plm_base_pack_state_update(&bkt, jdata, false));
+    failures += unpack_and_check(&bkt, "jobA", expect, 1, true);
+    PMIX_DATA_BUFFER_DESTRUCT(&bkt);
+    expect[0]->state = PRTE_PROC_STATE_TERMINATED;
+    expect[1]->state = PRTE_PROC_STATE_TERMINATED;
+    expect[2]->state = PRTE_PROC_STATE_TERMINATED;
+    PMIX_DATA_BUFFER_CONSTRUCT(&bkt);
+    CHECK("pack termination after a launch failure",
+          PRTE_SUCCESS == prte_plm_base_pack_state_update(&bkt, jdata, true));
+    failures += unpack_and_check(&bkt, "jobA", expect, 1, true);
     PMIX_DATA_BUFFER_DESTRUCT(&bkt);
 
     /* a job with no local children still produces a well-formed, complete
@@ -990,6 +1132,161 @@ static prte_node_t *pool_node(const char *name, prte_node_state_t state)
     return nd;
 }
 
+/*
+ * A job to be placed with another job's processes - debugger daemons for a
+ * target, or colocated with a job's procs - goes on the nodes of the
+ * session holding them, and only where its user may use that session.
+ */
+static int test_target_session(void)
+{
+    int failures = 0;
+    uid_t me = geteuid();
+    uid_t stranger = (0 == me) ? 4242 : me + 1;
+    uid_t sowner = stranger + 1;
+    prte_session_t *session;
+    prte_job_t *held, *open, *jdata;
+    pmix_proc_t target, *procs;
+    pmix_data_array_t darray;
+    pmix_nspace_t ns;
+
+    /* the users the access rule records, as the server keeps them */
+    PMIX_CONSTRUCT(&prte_pmix_server_globals.users, pmix_list_t);
+    session = PMIX_NEW(prte_session_t);
+    session->owner_uid = sowner;
+    session->owner_gid = sowner;
+    held = PMIX_NEW(prte_job_t);
+    PMIX_LOAD_NSPACE(held->nspace, "target.held");
+    held->session = session;
+    open = PMIX_NEW(prte_job_t);
+    PMIX_LOAD_NSPACE(open->nspace, "target.open");
+    open->session = prte_default_session;
+    CHECK("target: register the held job", PRTE_SUCCESS == prte_set_job_data_object(held));
+    CHECK("target: register the open job", PRTE_SUCCESS == prte_set_job_data_object(open));
+
+    /* debugger daemons for a process of a job in another user's session */
+    jdata = PMIX_NEW(prte_job_t);
+    PMIX_LOAD_NSPACE(jdata->nspace, "target.new");
+    jdata->uid = stranger;
+    PMIX_LOAD_PROCID(&target, "target.held", 0);
+    prte_set_attribute(&jdata->attributes, PRTE_JOB_DEBUG_TARGET, PRTE_ATTR_GLOBAL, &target,
+                       PMIX_PROC);
+    memset(ns, 0, sizeof(ns));
+    CHECK("target: a debug target in a session its user may not use is refused",
+          PRTE_ERR_PERM == prte_plm_base_check_targets(jdata, NULL, ns) &&
+          PMIX_CHECK_NSPACE(ns, "target.held"));
+    jdata->uid = sowner;
+    CHECK("target: ...and accepted for the session's owner",
+          PRTE_SUCCESS == prte_plm_base_check_targets(jdata, NULL, ns));
+    jdata->uid = me;
+    CHECK("target: ...and for the DVM's own user",
+          PRTE_SUCCESS == prte_plm_base_check_targets(jdata, NULL, ns));
+    PMIX_RELEASE(jdata);
+
+    /* a job spread across sessions is judged by every one of them, not only
+     * the first */
+    {
+        prte_session_t *spans[2] = {prte_default_session, session};
+
+        open->target_sessions = spans;
+        open->num_target_sessions = 2;
+        jdata = PMIX_NEW(prte_job_t);
+        PMIX_LOAD_NSPACE(jdata->nspace, "target.new");
+        jdata->uid = stranger;
+        PMIX_LOAD_PROCID(&target, "target.open", 0);
+        prte_set_attribute(&jdata->attributes, PRTE_JOB_DEBUG_TARGET, PRTE_ATTR_GLOBAL, &target,
+                           PMIX_PROC);
+        memset(ns, 0, sizeof(ns));
+        CHECK("target: a job also spawned across a session its user may not use is refused",
+              PRTE_ERR_PERM == prte_plm_base_check_targets(jdata, NULL, ns) &&
+              PMIX_CHECK_NSPACE(ns, "target.open"));
+        PMIX_RELEASE(jdata);
+        open->target_sessions = NULL;
+        open->num_target_sessions = 0;
+    }
+
+    /* colocating with procs, one of them in another user's session */
+    jdata = PMIX_NEW(prte_job_t);
+    PMIX_LOAD_NSPACE(jdata->nspace, "target.new");
+    jdata->uid = stranger;
+    PMIX_PROC_CREATE(procs, 2);
+    PMIX_LOAD_PROCID(&procs[0], "target.open", 0);
+    PMIX_LOAD_PROCID(&procs[1], "target.held", 1);
+    darray.type = PMIX_PROC;
+    darray.size = 2;
+    darray.array = procs;
+    prte_set_attribute(&jdata->attributes, PRTE_JOB_COLOCATE_PROCS, PRTE_ATTR_GLOBAL, &darray,
+                       PMIX_DATA_ARRAY);
+    memset(ns, 0, sizeof(ns));
+    CHECK("target: colocating with a proc in a session its user may not use is refused",
+          PRTE_ERR_PERM == prte_plm_base_check_targets(jdata, NULL, ns) &&
+          PMIX_CHECK_NSPACE(ns, "target.held"));
+    PMIX_RELEASE(jdata);
+
+    /* colocating with procs of a job we do not hold: it could only be one
+     * created later under that name */
+    jdata = PMIX_NEW(prte_job_t);
+    PMIX_LOAD_NSPACE(jdata->nspace, "target.new");
+    jdata->uid = stranger;
+    PMIX_LOAD_PROCID(&procs[1], "target.unknown", 1);
+    prte_set_attribute(&jdata->attributes, PRTE_JOB_COLOCATE_PROCS, PRTE_ATTR_GLOBAL, &darray,
+                       PMIX_DATA_ARRAY);
+    memset(ns, 0, sizeof(ns));
+    CHECK("target: colocating with a job not yet held is refused",
+          PRTE_ERR_NOT_FOUND == prte_plm_base_check_targets(jdata, NULL, ns) &&
+          PMIX_CHECK_NSPACE(ns, "target.unknown"));
+    PMIX_RELEASE(jdata);
+
+    /* a debug target daemons are colocated with must be held too; one that
+     * only names the job being debugged need not */
+    jdata = PMIX_NEW(prte_job_t);
+    PMIX_LOAD_NSPACE(jdata->nspace, "target.new");
+    jdata->uid = stranger;
+    PMIX_LOAD_PROCID(&target, "target.unknown", 0);
+    prte_set_attribute(&jdata->attributes, PRTE_JOB_DEBUG_TARGET, PRTE_ATTR_GLOBAL, &target,
+                       PMIX_PROC);
+    CHECK("target: an unknown debug target that places nothing is not refused",
+          PRTE_SUCCESS == prte_plm_base_check_targets(jdata, NULL, ns));
+    {
+        uint16_t one = 1;
+
+        prte_set_attribute(&jdata->attributes, PRTE_JOB_DEBUG_DAEMONS_PER_NODE,
+                           PRTE_ATTR_GLOBAL, &one, PMIX_UINT16);
+    }
+    memset(ns, 0, sizeof(ns));
+    CHECK("target: an unknown debug target daemons are placed beside is refused",
+          PRTE_ERR_NOT_FOUND == prte_plm_base_check_targets(jdata, NULL, ns) &&
+          PMIX_CHECK_NSPACE(ns, "target.unknown"));
+    PMIX_RELEASE(jdata);
+
+    /* only the default session's */
+    jdata = PMIX_NEW(prte_job_t);
+    PMIX_LOAD_NSPACE(jdata->nspace, "target.new");
+    jdata->uid = stranger;
+    PMIX_LOAD_PROCID(&procs[1], "target.open", 1);
+    prte_set_attribute(&jdata->attributes, PRTE_JOB_COLOCATE_PROCS, PRTE_ATTR_GLOBAL, &darray,
+                       PMIX_DATA_ARRAY);
+    PMIX_LOAD_PROCID(&target, "target.open", 0);
+    prte_set_attribute(&jdata->attributes, PRTE_JOB_DEBUG_TARGET, PRTE_ATTR_GLOBAL, &target,
+                       PMIX_PROC);
+    CHECK("target: the default session's procs are not refused",
+          PRTE_SUCCESS == prte_plm_base_check_targets(jdata, NULL, ns));
+    PMIX_RELEASE(jdata);
+    PMIX_PROC_FREE(procs, 2);
+
+    pmix_pointer_array_set_item(prte_job_data, held->index, NULL);
+    pmix_pointer_array_set_item(prte_job_data, open->index, NULL);
+    held->session = NULL;
+    open->session = NULL;
+    PMIX_RELEASE(held);
+    PMIX_RELEASE(open);
+    PMIX_RELEASE(session);
+    PMIX_LIST_DESTRUCT(&prte_pmix_server_globals.users);
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_target_session\n");
+    }
+    return failures;
+}
+
 /* a job that looks like a dynamic spawn: it has an originator, which is what
  * routes setup_virtual_machine down the "only absorb nodes this request
  * added" branch */
@@ -1066,6 +1363,10 @@ static int test_setup_vm(void)
      * started the new daemon as vpid 1 - a rank a live daemon already owns. */
     n3 = pool_node("plm-test-n3", PRTE_NODE_STATE_ADDED);
     jdata = spawn_job("plm-test-job2");
+    CHECK("first pass counted every daemon", 3 == prte_process_info.num_daemons);
+    /* and one of the first two has left meanwhile: the span of vpids does not
+     * shrink for it, but the count of daemons has */
+    --prte_process_info.num_daemons;
     CHECK("setup_vm second pass succeeds",
           PRTE_SUCCESS == prte_plm_base_setup_virtual_machine(jdata));
     CHECK("second pass launches only the added node", 1 == map->num_new_daemons);
@@ -1075,6 +1376,8 @@ static int test_setup_vm(void)
     CHECK("second pass start vpid is not the first pass's",
           map->daemon_vpid_start != first_start);
     CHECK("daemon job spans the new vpid", 4 == daemons->num_procs);
+    CHECK("the count took in the new daemon, not the one that left",
+          3 == prte_process_info.num_daemons);
     PMIX_RELEASE(jdata);
 
     /* A third pass with nothing new: the fast path every component keys off.
@@ -1084,6 +1387,7 @@ static int test_setup_vm(void)
     CHECK("setup_vm third pass succeeds",
           PRTE_SUCCESS == prte_plm_base_setup_virtual_machine(jdata));
     CHECK("third pass launches nothing", 0 == map->num_new_daemons);
+    CHECK("...and counts nothing", 3 == prte_process_info.num_daemons);
     CHECK("third pass start vpid is cleared", PMIX_RANK_INVALID == map->daemon_vpid_start);
     CHECK("third pass marks the daemons reported",
           PRTE_JOB_STATE_DAEMONS_REPORTED == daemons->state);
@@ -1178,6 +1482,98 @@ static int test_late_report_keeps_termination(void)
  * invisible because both types happen to be four bytes wide.  That is
  * precisely why it needs a test rather than a run.
  */
+/*
+ * A launch request whose job object cannot be unpacked is still answered,
+ * and the answer carries the requester's room number.  The room number is
+ * all pmix_server_launch_resp() matches an answer on: one without it is
+ * dropped, and the requester - prterun, or a tool's PMIx_Spawn - waits
+ * forever.  It used to travel only inside the job object, so a job object
+ * that failed to unpack took it down too; it now comes first.  The request
+ * here is sent by this process to itself, as prterun's own is, and carries
+ * nothing after the room number, so the job object cannot be unpacked.
+ */
+static int test_launch_answered_without_job(void)
+{
+    int failures = 0, room = 42, rroom = -1;
+    int32_t count, rstat = 0;
+    prte_plm_cmd_flag_t command = PRTE_PLM_LAUNCH_JOB_CMD;
+    pmix_data_buffer_t *buf;
+    pmix_nspace_t job;
+    pmix_proc_t me;
+    prte_rml_recv_t *got;
+    prte_event_base_t *save_base = prte_event_base;
+    pmix_proc_t save_name = *PRTE_PROC_MY_NAME;
+    pmix_rank_t save_ndmns = prte_rml_base.n_dmns;
+    prte_proc_t *dzero;
+    bool lists_made;
+    pmix_status_t rc;
+
+    prte_event_base = prte_event_base_create();
+    /* the DVM this process is the master of, daemon 0 of it - a command on
+     * this tag is taken only from a daemon the DVM has */
+    if (PRTE_SUCCESS != setup_vm_globals("prte-test-dvm")) {
+        fprintf(stderr, "FAIL [launch answer]: could not build globals\n");
+        return 1;
+    }
+    dzero = PMIX_NEW(prte_proc_t);
+    PMIX_LOAD_PROCID(&dzero->name, PRTE_PROC_MY_NAME->nspace, 0);
+    pmix_pointer_array_set_item(prte_get_job_data_object(PRTE_PROC_MY_NAME->nspace)->procs, 0,
+                                dzero);
+    /* the answer goes back to the sender, which is this daemon */
+    prte_rml_base.n_dmns = 1;
+    lists_made = (NULL == prte_rml_base.unmatched_msgs.super.obj_class);
+    if (lists_made) {
+        PMIX_CONSTRUCT(&prte_rml_base.posted_recvs, pmix_list_t);
+        PMIX_CONSTRUCT(&prte_rml_base.unmatched_msgs, pmix_list_t);
+    }
+
+    PMIX_DATA_BUFFER_CREATE(buf);
+    rc = PMIx_Data_pack(NULL, buf, &command, 1, PMIX_UINT8);
+    CHECK("launch answer: command packs", PMIX_SUCCESS == rc);
+    rc = PMIx_Data_pack(NULL, buf, &room, 1, PMIX_INT);
+    CHECK("launch answer: room number packs", PMIX_SUCCESS == rc);
+    PMIX_LOAD_PROCID(&me, PRTE_PROC_MY_NAME->nspace, 0);
+    prte_plm_base_recv(PRTE_SUCCESS, &me, buf, PRTE_RML_TAG_PLM, NULL);
+    PMIX_DATA_BUFFER_RELEASE(buf);
+    prte_event_loop(prte_event_base, PRTE_EVLOOP_NONBLOCK);
+
+    got = (prte_rml_recv_t *) pmix_list_remove_first(&prte_rml_base.unmatched_msgs);
+    CHECK("launch answer: the request is answered", NULL != got);
+    if (NULL != got) {
+        CHECK("launch answer: on the launch-response tag", PRTE_RML_TAG_LAUNCH_RESP == got->tag);
+        count = 1;
+        rc = PMIx_Data_unpack(NULL, got->dbuf, &rstat, &count, PMIX_INT32);
+        CHECK("launch answer: carries a status", PMIX_SUCCESS == rc);
+        CHECK("launch answer: and it is a failure", PMIX_SUCCESS != rstat);
+        count = 1;
+        rc = PMIx_Data_unpack(NULL, got->dbuf, &job, &count, PMIX_PROC_NSPACE);
+        CHECK("launch answer: carries a namespace", PMIX_SUCCESS == rc);
+        count = 1;
+        rc = PMIx_Data_unpack(NULL, got->dbuf, &rroom, &count, PMIX_INT);
+        CHECK("launch answer: carries the requester's room number", PMIX_SUCCESS == rc);
+        CHECK("launch answer: and it is the one sent", room == rroom);
+        PMIX_RELEASE(got);
+    }
+    CHECK("launch answer: answered once", pmix_list_is_empty(&prte_rml_base.unmatched_msgs));
+
+    if (lists_made) {
+        PMIX_LIST_DESTRUCT(&prte_rml_base.unmatched_msgs);
+        PMIX_DESTRUCT(&prte_rml_base.posted_recvs);
+        memset(&prte_rml_base.unmatched_msgs, 0, sizeof(prte_rml_base.unmatched_msgs));
+        memset(&prte_rml_base.posted_recvs, 0, sizeof(prte_rml_base.posted_recvs));
+    }
+    prte_rml_base.n_dmns = save_ndmns;
+    fresh_array(&prte_job_data);
+    fresh_array(&prte_node_pool);
+    prte_event_base_free(prte_event_base);
+    prte_event_base = save_base;
+    *PRTE_PROC_MY_NAME = save_name;
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_launch_answered_without_job\n");
+    }
+    return failures;
+}
+
 static int test_remote_launch_wire(void)
 {
     int failures = 0;
@@ -1211,6 +1607,660 @@ static int test_remote_launch_wire(void)
     }
     return failures;
 }
+
+/*
+ * What a daemon reports to the HNP when it comes up: its name, contact URI,
+ * node name, aliases, cpus, and (here, since --uniform-nodes is off) its
+ * topology, in a byte object that may be compressed.  prte_plm_base_daemon_
+ * callback() reads it on the HNP, and each of these used to take the HNP down
+ * on a report that was malformed rather than merely failed:
+ *
+ *  - an empty URI or node name unpacks as NULL, which was strdup'd or
+ *    strchr'd;
+ *  - a compressed byte object PMIx will not decompress (too short to hold
+ *    its length) left the output byte object unwritten, and the failure
+ *    branch freed whatever was on the stack;
+ *  - an empty topology string unpacks as success with no topology, which
+ *    went straight to hwloc.
+ *
+ * Each must end the launch as a failed one, without marking the daemon alive
+ * or touching its node.
+ */
+static int recorded_job_state = -1;
+static void record_job_state(prte_job_t *jdata, prte_job_state_t state)
+{
+    PRTE_HIDE_UNUSED_PARAMS(jdata);
+    recorded_job_state = (int) state;
+}
+
+typedef enum {
+    REPORT_NO_URI,
+    REPORT_NO_NODENAME,
+    REPORT_SHORT_COMPRESSED,
+    REPORT_NO_TOPOLOGY,
+    REPORT_BAD_NODENAME,
+    REPORT_BAD_ALIAS
+} report_flaw_t;
+
+static pmix_data_buffer_t *daemon_report(const pmix_proc_t *dname, report_flaw_t flaw)
+{
+    pmix_data_buffer_t *buf, inner;
+    pmix_byte_object_t bo;
+    pmix_topology_t topo;
+    char *uri = (REPORT_NO_URI == flaw) ? "" : "prte-test-uri";
+    char *name = (REPORT_NO_NODENAME == flaw)    ? ""
+                 : (REPORT_BAD_NODENAME == flaw) ? "plm test n1"
+                                                 : "plm-test-n1";
+    char *alias = (REPORT_BAD_ALIAS == flaw) ? "plm-test-a1,-plm-test-a2" : NULL;
+    char *cpus = NULL;
+    bool compressed = (REPORT_SHORT_COMPRESSED == flaw);
+    uint8_t shortbytes[2] = {0, 1};
+
+    PMIX_DATA_BUFFER_CREATE(buf);
+    (void) PMIx_Data_pack(NULL, buf, (void *) dname, 1, PMIX_PROC);
+    (void) PMIx_Data_pack(NULL, buf, &uri, 1, PMIX_STRING);
+    (void) PMIx_Data_pack(NULL, buf, &name, 1, PMIX_STRING);
+    (void) PMIx_Data_pack(NULL, buf, &alias, 1, PMIX_STRING);
+    (void) PMIx_Data_pack(NULL, buf, &cpus, 1, PMIX_STRING);
+    (void) PMIx_Data_pack(NULL, buf, &compressed, 1, PMIX_BOOL);
+    if (compressed) {
+        bo.bytes = (char *) shortbytes;
+        bo.size = sizeof(shortbytes);
+        (void) PMIx_Data_pack(NULL, buf, &bo, 1, PMIX_BYTE_OBJECT);
+        return buf;
+    }
+    /* a topology with nothing in it packs as an empty string */
+    PMIX_DATA_BUFFER_CONSTRUCT(&inner);
+    topo.source = "hwloc";
+    topo.topology = NULL;
+    (void) PMIx_Data_pack(NULL, &inner, &topo, 1, PMIX_TOPO);
+    (void) PMIx_Data_unload(&inner, &bo);
+    (void) PMIx_Data_pack(NULL, buf, &bo, 1, PMIX_BYTE_OBJECT);
+    PMIX_BYTE_OBJECT_DESTRUCT(&bo);
+    PMIX_DATA_BUFFER_DESTRUCT(&inner);
+    return buf;
+}
+
+static int recorded_proc_state = -1;
+static void record_proc_state(pmix_proc_t *proc, prte_proc_state_t state)
+{
+    PRTE_HIDE_UNUSED_PARAMS(proc);
+    recorded_proc_state = (int) state;
+}
+
+/* a PLM command buffer: the command, then a job's reports as `body` gives */
+static pmix_data_buffer_t *plm_cmd(prte_plm_cmd_flag_t cmd)
+{
+    pmix_data_buffer_t *buf;
+
+    PMIX_DATA_BUFFER_CREATE(buf);
+    (void) PMIx_Data_pack(NULL, buf, &cmd, 1, PMIX_UINT8);
+    return buf;
+}
+
+/* one proc's state update, as a daemon's errmgr packs it */
+static pmix_data_buffer_t *state_update(const char *job, pmix_rank_t rank, pid_t pid,
+                                        prte_proc_state_t state)
+{
+    pmix_data_buffer_t *buf = plm_cmd(PRTE_PLM_UPDATE_PROC_STATE);
+    pmix_nspace_t ns;
+    pmix_rank_t end = PMIX_RANK_INVALID;
+    prte_exit_code_t ec = 3;
+
+    PMIX_LOAD_NSPACE(ns, job);
+    (void) PMIx_Data_pack(NULL, buf, &ns, 1, PMIX_PROC_NSPACE);
+    (void) PMIx_Data_pack(NULL, buf, &rank, 1, PMIX_PROC_RANK);
+    (void) PMIx_Data_pack(NULL, buf, &pid, 1, PMIX_PID);
+    (void) PMIx_Data_pack(NULL, buf, &state, 1, PMIX_UINT32);
+    (void) PMIx_Data_pack(NULL, buf, &ec, 1, PMIX_INT32);
+    (void) PMIx_Data_pack(NULL, buf, &end, 1, PMIX_PROC_RANK);
+    return buf;
+}
+
+/* one proc's launch report, as a daemon's state machine packs it */
+static pmix_data_buffer_t *launch_report(const char *job, pmix_rank_t rank, pid_t pid,
+                                         prte_proc_state_t state)
+{
+    pmix_data_buffer_t *buf = plm_cmd(PRTE_PLM_LOCAL_LAUNCH_COMP_CMD);
+    pmix_nspace_t ns;
+    int32_t ec = 0;
+
+    PMIX_LOAD_NSPACE(ns, job);
+    (void) PMIx_Data_pack(NULL, buf, &ns, 1, PMIX_PROC_NSPACE);
+    (void) PMIx_Data_pack(NULL, buf, &rank, 1, PMIX_PROC_RANK);
+    (void) PMIx_Data_pack(NULL, buf, &pid, 1, PMIX_PID);
+    (void) PMIx_Data_pack(NULL, buf, &state, 1, PMIX_UINT32);
+    if (PRTE_PROC_STATE_RUNNING != state) {
+        (void) PMIx_Data_pack(NULL, buf, &ec, 1, PMIX_INT32);
+    }
+    return buf;
+}
+
+/* one proc's registration */
+static pmix_data_buffer_t *registration(const char *job, pmix_rank_t rank)
+{
+    pmix_data_buffer_t *buf = plm_cmd(PRTE_PLM_REGISTERED_CMD);
+    pmix_nspace_t ns;
+
+    PMIX_LOAD_NSPACE(ns, job);
+    (void) PMIx_Data_pack(NULL, buf, &ns, 1, PMIX_PROC_NSPACE);
+    (void) PMIx_Data_pack(NULL, buf, &rank, 1, PMIX_PROC_RANK);
+    return buf;
+}
+
+static void deliver(const pmix_proc_t *from, pmix_data_buffer_t *buf)
+{
+    pmix_proc_t sender = *from;
+
+    prte_plm_base_recv(PRTE_SUCCESS, &sender, buf, PRTE_RML_TAG_PLM, NULL);
+    PMIX_DATA_BUFFER_RELEASE(buf);
+}
+
+/*
+ * A report on a proc is taken only from the daemon of the node the proc was
+ * placed on: only it knows how the proc is doing.  One from another daemon
+ * changes nothing - not the proc's pid, state or exit code, nor the job's
+ * counts - and nor does one from a process that is no daemon of this DVM.
+ * A pid of 1 or below 0, which kill() reads as a whole set of processes,
+ * and a state no proc can be in, are refused from the proc's own daemon
+ * too.  A daemon reports on itself the same way.
+ */
+static int test_reports_from_host_daemon(void)
+{
+    int failures = 0;
+    pmix_proc_t save_me, d1, d2, stranger;
+    prte_job_t *daemons, *app;
+    prte_proc_t *dmn[3], *p;
+    prte_node_t *nd[3];
+    void (*save_job)(prte_job_t *, prte_job_state_t) = prte_state.activate_job_state;
+    void (*save_proc)(pmix_proc_t *, prte_proc_state_t) = prte_state.activate_proc_state;
+    int i;
+
+    memcpy(&save_me, PRTE_PROC_MY_NAME, sizeof(pmix_proc_t));
+    if (PRTE_SUCCESS != setup_vm_globals("plm-test-hosts")) {
+        fprintf(stderr, "FAIL [host reports]: could not build globals\n");
+        memcpy(PRTE_PROC_MY_NAME, &save_me, sizeof(pmix_proc_t));
+        return 1;
+    }
+    daemons = prte_get_job_data_object(PRTE_PROC_MY_NAME->nspace);
+    nd[0] = (prte_node_t *) pmix_pointer_array_get_item(prte_node_pool, 0);
+    nd[1] = pool_node("plm-test-h1", PRTE_NODE_STATE_UP);
+    nd[2] = pool_node("plm-test-h2", PRTE_NODE_STATE_UP);
+    for (i = 0; i < 3; i++) {
+        dmn[i] = PMIX_NEW(prte_proc_t);
+        PMIX_LOAD_PROCID(&dmn[i]->name, PRTE_PROC_MY_NAME->nspace, i);
+        dmn[i]->state = PRTE_PROC_STATE_RUNNING;
+        PMIX_RETAIN(nd[i]);
+        dmn[i]->node = nd[i];
+        PMIX_RETAIN(dmn[i]);
+        nd[i]->daemon = dmn[i];
+        pmix_pointer_array_set_item(daemons->procs, i, dmn[i]);
+    }
+    daemons->num_procs = 3;
+    PMIX_LOAD_PROCID(&d1, PRTE_PROC_MY_NAME->nspace, 1);
+    PMIX_LOAD_PROCID(&d2, PRTE_PROC_MY_NAME->nspace, 2);
+    PMIX_LOAD_PROCID(&stranger, "plm-test-other", 1);
+
+    /* an application job of two procs, rank 0 on daemon 1's node */
+    app = PMIX_NEW(prte_job_t);
+    PMIX_LOAD_NSPACE(app->nspace, "plm-test-app");
+    app->num_procs = 2;
+    prte_set_job_data_object(app);
+    p = PMIX_NEW(prte_proc_t);
+    PMIX_LOAD_PROCID(&p->name, app->nspace, 0);
+    p->state = PRTE_PROC_STATE_INIT;
+    PMIX_RETAIN(nd[1]);
+    p->node = nd[1];
+    pmix_pointer_array_set_item(app->procs, 0, p);
+
+    prte_state.activate_job_state = record_job_state;
+    prte_state.activate_proc_state = record_proc_state;
+
+    deliver(&d2, launch_report("plm-test-app", 0, 4242, PRTE_PROC_STATE_RUNNING));
+    CHECK("another daemon's launch report is refused",
+          0 == p->pid && PRTE_PROC_STATE_INIT == p->state && 0 == app->num_launched);
+    deliver(&stranger, launch_report("plm-test-app", 0, 4242, PRTE_PROC_STATE_RUNNING));
+    CHECK("so is one from no daemon of this DVM",
+          0 == p->pid && PRTE_PROC_STATE_INIT == p->state && 0 == app->num_launched);
+    deliver(&d1, launch_report("plm-test-app", 0, 1, PRTE_PROC_STATE_RUNNING));
+    CHECK("and a pid of 1 from the proc's own daemon",
+          0 == p->pid && PRTE_PROC_STATE_INIT == p->state && 0 == app->num_launched);
+    deliver(&d1, launch_report("plm-test-app", 0, 4242, (prte_proc_state_t) 33));
+    CHECK("and a state no proc can be in",
+          0 == p->pid && PRTE_PROC_STATE_INIT == p->state && 0 == app->num_launched);
+    deliver(&d1, launch_report("plm-test-app", 0, 4242, PRTE_PROC_STATE_RUNNING));
+    CHECK("the proc's own daemon's launch report is taken",
+          4242 == p->pid && PRTE_PROC_STATE_RUNNING == p->state && 1 == app->num_launched);
+
+    deliver(&d2, registration("plm-test-app", 0));
+    CHECK("another daemon's registration is refused",
+          PRTE_PROC_STATE_RUNNING == p->state && 0 == app->num_reported);
+    deliver(&d1, registration("plm-test-app", 0));
+    CHECK("the proc's own daemon's is taken",
+          PRTE_PROC_STATE_REGISTERED == p->state && 1 == app->num_reported);
+
+    recorded_proc_state = -1;
+    deliver(&d2, state_update("plm-test-app", 0, 1, PRTE_PROC_STATE_ABORTED));
+    CHECK("another daemon's state update is refused",
+          -1 == recorded_proc_state && 4242 == p->pid && 0 == p->exit_code);
+    deliver(&d1, state_update("plm-test-app", 0, -1, PRTE_PROC_STATE_ABORTED));
+    CHECK("and a negative pid from the proc's own daemon",
+          -1 == recorded_proc_state && 4242 == p->pid);
+    deliver(&d1, state_update("plm-test-app", 0, 4242, PRTE_PROC_STATE_ANY));
+    CHECK("and the wildcard state", -1 == recorded_proc_state);
+    deliver(&d2, state_update("plm-test-hosts", 1, 9999, PRTE_PROC_STATE_COMM_FAILED));
+    CHECK("a daemon may not report on another daemon",
+          -1 == recorded_proc_state && 0 == dmn[1]->pid);
+    deliver(&d1, state_update("plm-test-app", 0, 4242, PRTE_PROC_STATE_ABORTED));
+    CHECK("the proc's own daemon's state update is taken",
+          PRTE_PROC_STATE_ABORTED == recorded_proc_state && 3 == p->exit_code);
+    recorded_proc_state = -1;
+    deliver(&d2, state_update("plm-test-hosts", 2, 5555, PRTE_PROC_STATE_CALLED_ABORT));
+    CHECK("and a daemon's own", PRTE_PROC_STATE_CALLED_ABORT == recorded_proc_state &&
+                                    5555 == dmn[2]->pid);
+
+    /* a command that names no proc of a job is still taken only from a
+     * daemon of this DVM */
+    {
+        prte_job_t *tool = PMIX_NEW(prte_job_t);
+        pmix_data_buffer_t *buf;
+        pmix_proc_t tname, nodaemon;
+
+        PMIX_LOAD_NSPACE(tool->nspace, "plm-test-tool");
+        PRTE_FLAG_SET(tool, PRTE_JOB_FLAG_TOOL);
+        prte_set_job_data_object(tool);
+        PMIX_LOAD_PROCID(&tname, tool->nspace, 0);
+        PMIX_LOAD_PROCID(&nodaemon, PRTE_PROC_MY_NAME->nspace, 7);
+        recorded_proc_state = -1;
+        buf = plm_cmd(PRTE_PLM_TOOL_DEPARTED_CMD);
+        (void) PMIx_Data_pack(NULL, buf, &tname, 1, PMIX_PROC);
+        deliver(&nodaemon, buf);
+        CHECK("a rank the DVM has no daemon for is not heard", -1 == recorded_proc_state);
+        buf = plm_cmd(PRTE_PLM_TOOL_DEPARTED_CMD);
+        (void) PMIx_Data_pack(NULL, buf, &tname, 1, PMIX_PROC);
+        deliver(&d2, buf);
+        CHECK("a daemon of the DVM is", PRTE_PROC_STATE_TERMINATED == recorded_proc_state);
+    }
+
+    /* On the master, a report naming a proc or job it does not hold, and a
+     * command it has no handler for, are dropped; the rest of a message is
+     * still read.  A message that cannot be read still ends the DVM. */
+    {
+        prte_proc_type_t save_type = prte_process_info.proc_type;
+        pmix_data_buffer_t *buf;
+        pmix_nspace_t ns;
+        pmix_rank_t r, end = PMIX_RANK_INVALID;
+        pid_t pid = 4242;
+        prte_proc_state_t st = PRTE_PROC_STATE_ABORTED_BY_SIG;
+        prte_exit_code_t ec = 9;
+        prte_plm_cmd_flag_t unknown = 99;
+
+        prte_process_info.proc_type = PRTE_PROC_MASTER | PRTE_PROC_DAEMON;
+        PMIX_LOAD_NSPACE(ns, "plm-test-app");
+
+        recorded_job_state = -1;
+        recorded_proc_state = -1;
+        buf = plm_cmd(PRTE_PLM_UPDATE_PROC_STATE);
+        (void) PMIx_Data_pack(NULL, buf, &ns, 1, PMIX_PROC_NSPACE);
+        r = 1;
+        (void) PMIx_Data_pack(NULL, buf, &r, 1, PMIX_PROC_RANK);
+        (void) PMIx_Data_pack(NULL, buf, &pid, 1, PMIX_PID);
+        (void) PMIx_Data_pack(NULL, buf, &st, 1, PMIX_UINT32);
+        (void) PMIx_Data_pack(NULL, buf, &ec, 1, PMIX_INT32);
+        r = 0;
+        (void) PMIx_Data_pack(NULL, buf, &r, 1, PMIX_PROC_RANK);
+        (void) PMIx_Data_pack(NULL, buf, &pid, 1, PMIX_PID);
+        (void) PMIx_Data_pack(NULL, buf, &st, 1, PMIX_UINT32);
+        (void) PMIx_Data_pack(NULL, buf, &ec, 1, PMIX_INT32);
+        (void) PMIx_Data_pack(NULL, buf, &end, 1, PMIX_PROC_RANK);
+        deliver(&d1, buf);
+        CHECK("a state update for a rank the job does not have does not end the DVM",
+              PRTE_JOB_STATE_FORCED_EXIT != recorded_job_state);
+        CHECK("and the update after it is still taken",
+              PRTE_PROC_STATE_ABORTED_BY_SIG == recorded_proc_state && 9 == p->exit_code);
+
+        buf = plm_cmd(PRTE_PLM_READY_FOR_DEBUG_CMD);
+        (void) PMIx_Data_pack(NULL, buf, &ns, 1, PMIX_PROC_NSPACE);
+        r = 1;
+        (void) PMIx_Data_pack(NULL, buf, &r, 1, PMIX_PROC_RANK);
+        (void) PMIx_Data_pack(NULL, buf, &pid, 1, PMIX_PID);
+        (void) PMIx_Data_pack(NULL, buf, &end, 1, PMIX_PROC_RANK);
+        deliver(&d1, buf);
+        CHECK("nor does a ready-for-debug for one",
+              PRTE_JOB_STATE_FORCED_EXIT != recorded_job_state);
+        deliver(&d1, registration("plm-test-app", 1));
+        CHECK("nor a registration", PRTE_JOB_STATE_FORCED_EXIT != recorded_job_state &&
+                                        1 == app->num_reported);
+        deliver(&d1, launch_report("plm-test-app", 1, 4242, PRTE_PROC_STATE_RUNNING));
+        CHECK("nor a launch report", PRTE_JOB_STATE_FORCED_EXIT != recorded_job_state &&
+                                         1 == app->num_launched);
+        deliver(&d1, registration("plm-test-gone", 0));
+        CHECK("nor a registration for a job the DVM does not hold",
+              PRTE_JOB_STATE_FORCED_EXIT != recorded_job_state);
+        deliver(&d1, launch_report("plm-test-gone", 0, 4242, PRTE_PROC_STATE_RUNNING));
+        CHECK("nor a launch report for one",
+              PRTE_JOB_STATE_FORCED_EXIT != recorded_job_state);
+        deliver(&d1, plm_cmd(unknown));
+        CHECK("nor a command with no handler",
+              PRTE_JOB_STATE_FORCED_EXIT != recorded_job_state);
+
+        buf = plm_cmd(PRTE_PLM_UPDATE_PROC_STATE);
+        (void) PMIx_Data_pack(NULL, buf, &ns, 1, PMIX_PROC_NSPACE);
+        r = 0;
+        (void) PMIx_Data_pack(NULL, buf, &r, 1, PMIX_PROC_RANK);
+        deliver(&d1, buf);
+        CHECK("a state update cut short still does",
+              PRTE_JOB_STATE_FORCED_EXIT == recorded_job_state);
+        prte_process_info.proc_type = save_type;
+    }
+
+    prte_state.activate_job_state = save_job;
+    prte_state.activate_proc_state = save_proc;
+    fresh_array(&prte_job_data);
+    fresh_array(&prte_node_pool);
+    memcpy(PRTE_PROC_MY_NAME, &save_me, sizeof(pmix_proc_t));
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_reports_from_host_daemon\n");
+    }
+    return failures;
+}
+
+static int test_malformed_daemon_report(void)
+{
+    int failures = 0;
+    pmix_proc_t save_me, dname, hnp;
+    prte_job_t *daemons;
+    prte_proc_t *dmn;
+    prte_node_t *nd;
+    pmix_data_buffer_t *buf;
+    void (*save_activate)(prte_job_t *, prte_job_state_t) = prte_state.activate_job_state;
+    const char *what[] = {"an empty URI", "an empty node name",
+                          "a compressed topology too short to decompress",
+                          "an empty topology", "a node name holding a space",
+                          "an alias beginning with '-'"};
+
+    memcpy(&save_me, PRTE_PROC_MY_NAME, sizeof(pmix_proc_t));
+    if (PRTE_SUCCESS != setup_vm_globals("plm-test-report")) {
+        fprintf(stderr, "FAIL [daemon report]: could not build globals\n");
+        memcpy(PRTE_PROC_MY_NAME, &save_me, sizeof(pmix_proc_t));
+        return 1;
+    }
+    daemons = prte_get_job_data_object(PRTE_PROC_MY_NAME->nspace);
+    nd = pool_node("plm-test-n1", PRTE_NODE_STATE_ADDED);
+    dmn = PMIX_NEW(prte_proc_t);
+    PMIX_LOAD_PROCID(&dmn->name, PRTE_PROC_MY_NAME->nspace, 1);
+    dmn->state = PRTE_PROC_STATE_INIT;
+    PMIX_RETAIN(nd);
+    dmn->node = nd;
+    PMIX_RETAIN(dmn);
+    nd->daemon = dmn;
+    pmix_pointer_array_set_item(daemons->procs, 1, dmn);
+    daemons->num_procs = 2;
+    PMIX_LOAD_PROCID(&dname, PRTE_PROC_MY_NAME->nspace, 1);
+    PMIX_LOAD_PROCID(&hnp, PRTE_PROC_MY_NAME->nspace, 0);
+
+    prte_state.activate_job_state = record_job_state;
+    for (int flaw = REPORT_NO_URI; flaw <= REPORT_BAD_ALIAS; flaw++) {
+        char label[128];
+
+        recorded_job_state = -1;
+        buf = daemon_report(&dname, (report_flaw_t) flaw);
+        prte_plm_base_daemon_callback(PRTE_SUCCESS, &dname, buf, PRTE_RML_TAG_PRTED_CALLBACK,
+                                      NULL);
+        PMIX_DATA_BUFFER_RELEASE(buf);
+        snprintf(label, sizeof(label), "%s fails the launch", what[flaw]);
+        CHECK(label, PRTE_JOB_STATE_FAILED_TO_START == recorded_job_state);
+        snprintf(label, sizeof(label), "%s does not mark the daemon alive", what[flaw]);
+        CHECK(label, !PRTE_FLAG_TEST(dmn, PRTE_PROC_FLAG_ALIVE) &&
+                     PRTE_PROC_STATE_RUNNING != dmn->state);
+        snprintf(label, sizeof(label), "%s is not counted as a report", what[flaw]);
+        CHECK(label, 0 == daemons->num_reported);
+        snprintf(label, sizeof(label), "%s leaves the node its name", what[flaw]);
+        CHECK(label, NULL != nd->name && 0 == strcmp("plm-test-n1", nd->name));
+        snprintf(label, sizeof(label), "%s records no topology", what[flaw]);
+        CHECK(label, NULL == nd->topology);
+        snprintf(label, sizeof(label), "%s keeps none of its aliases", what[flaw]);
+        {
+            bool kept = false;
+
+            for (int a = 0; NULL != nd->aliases && NULL != nd->aliases[a]; a++) {
+                if (NULL != strstr(nd->aliases[a], "plm-test-a")) {
+                    kept = true;
+                }
+            }
+            CHECK(label, !kept);
+        }
+    }
+    prte_state.activate_job_state = save_activate;
+
+    memcpy(PRTE_PROC_MY_NAME, &save_me, sizeof(pmix_proc_t));
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_malformed_daemon_report\n");
+    }
+    return failures;
+}
+
+static int daemons_reported = 0;
+static void count_daemons_reported(prte_job_t *jdata, prte_job_state_t state)
+{
+    PRTE_HIDE_UNUSED_PARAMS(jdata);
+    if (PRTE_JOB_STATE_DAEMONS_REPORTED == state) {
+        daemons_reported++;
+    }
+}
+
+/*
+ * progress_daemons() moves a launch along once num_reported meets num_procs,
+ * the span of ranks handed out - which a failed grow leaves where it was.  A
+ * daemon the failed grow gave up on has to be counted all the same, or no
+ * later grow gets past its own daemons reporting.  And should it report after
+ * all, that must not count it twice, nor touch the node it was taken off.
+ */
+static int test_grow_after_failed_grow(void)
+{
+    int failures = 0;
+    pmix_proc_t save_me, dname;
+    prte_job_t *daemons;
+    prte_proc_t *dmn[5];
+    prte_node_t *nd[5];
+    prte_grow_campaign_t *camp;
+    pmix_data_buffer_t *buf;
+    bool save_elastic = prte_elastic_mode, save_started = prte_dvm_started;
+    int save_fence = prte_dvm_launch_fence;
+    pmix_rank_t save_num = prte_process_info.num_daemons;
+    void (*save_job)(prte_job_t *, prte_job_state_t) = prte_state.activate_job_state;
+    void (*save_proc)(pmix_proc_t *, prte_proc_state_t) = prte_state.activate_proc_state;
+
+    memcpy(&save_me, PRTE_PROC_MY_NAME, sizeof(pmix_proc_t));
+    if (PRTE_SUCCESS != setup_vm_globals("plm-test-regrow")) {
+        fprintf(stderr, "FAIL [regrow]: could not build globals\n");
+        memcpy(PRTE_PROC_MY_NAME, &save_me, sizeof(pmix_proc_t));
+        return 1;
+    }
+    prte_state.activate_job_state = count_daemons_reported;
+    prte_state.activate_proc_state = record_proc_state;
+    prte_elastic_mode = true;
+    prte_dvm_started = true;
+    /* the tree repair runs every subsystem's fault handler, and none of them
+     * is up here - a teardown repairs nothing.  That the ranks are recorded
+     * as gone is the dockerswarm case's to check */
+    prte_abnormal_term_ordered = true;
+    PMIX_CONSTRUCT(&prte_grow_campaigns, pmix_list_t);
+    PMIX_CONSTRUCT(&prte_oob_base.peers, pmix_list_t);
+    prte_held_jobs = PMIX_NEW(pmix_pointer_array_t);
+    pmix_pointer_array_init(prte_held_jobs, 1, INT_MAX, 1);
+    daemons = prte_get_job_data_object(PRTE_PROC_MY_NAME->nspace);
+    daemons->num_reported = 1;
+    for (int n = 1; n < 5; n++) {
+        char name[32];
+
+        snprintf(name, sizeof(name), "plm-test-n%d", n);
+        nd[n] = pool_node(name, PRTE_NODE_STATE_ADDED);
+        dmn[n] = PMIX_NEW(prte_proc_t);
+        PMIX_LOAD_PROCID(&dmn[n]->name, PRTE_PROC_MY_NAME->nspace, n);
+        dmn[n]->state = PRTE_PROC_STATE_RUNNING;
+        PRTE_FLAG_SET(dmn[n], PRTE_PROC_FLAG_ALIVE);
+        dmn[n]->node = nd[n];
+        PMIX_RETAIN(dmn[n]);
+        nd[n]->daemon = dmn[n];
+        pmix_pointer_array_set_item(daemons->procs, n, dmn[n]);
+    }
+    /* two grows in flight: 1 and 2, neither of which has reported, and 3,
+     * which has */
+    daemons->num_procs = 4;
+    prte_process_info.num_daemons = 4;
+    for (int c = 0; c < 2; c++) {
+        camp = PMIX_NEW(prte_grow_campaign_t);
+        camp->ntargets = (0 == c) ? 2 : 1;
+        camp->targets = (pmix_rank_t *) malloc(camp->ntargets * sizeof(pmix_rank_t));
+        camp->targets[0] = (0 == c) ? 1 : 3;
+        if (0 == c) {
+            camp->targets[1] = 2;
+        }
+        prte_dvm_launch_fence += camp->ntargets;
+        pmix_list_append(&prte_grow_campaigns, &camp->super);
+    }
+    dmn[3]->rml_uri = strdup("prte-test-uri");
+    daemons->num_reported++;
+
+    /* 1 fails, as the errmgr leaves it */
+    PRTE_FLAG_UNSET(dmn[1], PRTE_PROC_FLAG_ALIVE);
+    dmn[1]->state = PRTE_PROC_STATE_FAILED_TO_START;
+    --prte_process_info.num_daemons;
+    daemons_reported = 0;
+    CHECK("regrow: the failure is the grow's", prte_plm_base_grow_target_failed(1));
+    CHECK("regrow: both its daemons are given up", prte_plm_base_daemon_given_up(dmn[1]) &&
+                                                       prte_plm_base_daemon_given_up(dmn[2]));
+    CHECK("regrow: and counted", 4 == daemons->num_reported && 4 == daemons->num_procs);
+    CHECK("regrow: and out of the daemon count", 2 == prte_process_info.num_daemons);
+    CHECK("regrow: the other grow's daemon is not", !prte_plm_base_daemon_given_up(dmn[3]) &&
+                                                        nd[3]->daemon == dmn[3]);
+    CHECK("regrow: and that grow, which waited for no other, goes on", 1 == daemons_reported);
+
+    /* 2 reports after all */
+    PMIX_LOAD_PROCID(&dname, PRTE_PROC_MY_NAME->nspace, 2);
+    daemons_reported = 0;
+    buf = daemon_report(&dname, REPORT_NO_URI);
+    prte_plm_base_daemon_callback(PRTE_SUCCESS, &dname, buf, PRTE_RML_TAG_PRTED_CALLBACK, NULL);
+    PMIX_DATA_BUFFER_RELEASE(buf);
+    CHECK("regrow: a late report is not counted again",
+          4 == daemons->num_reported && 0 == daemons_reported);
+    CHECK("regrow: nor makes a daemon of it", !PRTE_FLAG_TEST(dmn[2], PRTE_PROC_FLAG_ALIVE) &&
+                                                  prte_plm_base_daemon_given_up(dmn[2]));
+    CHECK("regrow: nor touches its old node", NULL == nd[2]->daemon &&
+              !PRTE_FLAG_TEST(nd[2], PRTE_NODE_FLAG_DAEMON_LAUNCHED));
+
+    PMIX_LIST_DESTRUCT(&prte_grow_campaigns);
+    PMIX_LIST_DESTRUCT(&prte_oob_base.peers);
+    PMIX_RELEASE(prte_held_jobs);
+    prte_held_jobs = NULL;
+    prte_abnormal_term_ordered = false;
+    prte_dvm_launch_fence = save_fence;
+    prte_elastic_mode = save_elastic;
+    prte_dvm_started = save_started;
+    prte_process_info.num_daemons = save_num;
+    prte_state.activate_job_state = save_job;
+    prte_state.activate_proc_state = save_proc;
+    fresh_array(&prte_job_data);
+    fresh_array(&prte_node_pool);
+    memcpy(PRTE_PROC_MY_NAME, &save_me, sizeof(pmix_proc_t));
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_grow_after_failed_grow\n");
+    }
+    return failures;
+}
+
+#if PRTE_TEST_PLM_SSH
+/*
+ * What plm/ssh reads from Grid Engine to decide whether to warn that
+ * "qrsh -inherit" - which carries each daemon's DVM key - is unencrypted:
+ * the rsh_command in force (the host's own over the cell's, "builtin" when
+ * neither sets it) and, for the builtin transport, the cell's
+ * security_mode.
+ */
+static int ge_case(const char *label, const char *global, const char *host,
+                   const char *bootstrap, bool want_plain, const char *want_transport,
+                   const char *want_mode)
+{
+    int failures = 0;
+    char *transport = NULL, *mode = NULL;
+    bool plain;
+
+    plain = prte_plm_ssh_ge_plaintext(global, host, bootstrap, &transport, &mode);
+    if (plain != want_plain) {
+        fprintf(stderr, "FAIL [ge %s]: plaintext %d, wanted %d\n", label, plain, want_plain);
+        failures++;
+    }
+    if (NULL == transport || 0 != strcmp(transport, want_transport)) {
+        fprintf(stderr, "FAIL [ge %s]: transport \"%s\", wanted \"%s\"\n", label,
+                (NULL == transport) ? "(null)" : transport, want_transport);
+        failures++;
+    }
+    if (NULL == mode || 0 != strcmp(mode, want_mode)) {
+        fprintf(stderr, "FAIL [ge %s]: mode \"%s\", wanted \"%s\"\n", label,
+                (NULL == mode) ? "(null)" : mode, want_mode);
+        failures++;
+    }
+    free(transport);
+    free(mode);
+    return failures;
+}
+
+static int test_ge_transport(void)
+{
+    int failures = 0;
+    /* as "qconf -sconf" prints the cell's configuration */
+    const char *g_builtin = "#global:\n"
+                            "execd_spool_dir              /opt/sge/default/spool\n"
+                            "qlogin_command               builtin\n"
+                            "rsh_daemon                   builtin\n"
+                            "rsh_command                  builtin\n"
+                            "rlogin_command               builtin\n";
+    const char *g_ssh = "#global:\n"
+                        "rsh_daemon                   /usr/sbin/sshd -i\n"
+                        "rsh_command                  /usr/bin/ssh -o BatchMode=yes\n";
+    const char *g_unset = "#global:\n"
+                          "execd_spool_dir              /opt/sge/default/spool\n"
+                          "rsh_daemon                   builtin\n"
+                          "rsh_command_extra            /usr/bin/ssh\n";
+    const char *g_rsh = "#global:\nrsh_command /usr/bin/rsh\n";
+    const char *g_none = "#global:\nrsh_command NONE\n";
+    const char *g_cont = "#global:\r\n"
+                         "execd_params                 ENABLE_ADDGRP_KILL=true \\\n"
+                         "                             H_MEMORYLOCKED=infinity\r\n"
+                         "rsh_command                  /usr/bin/ssh \\\n"
+                         "                             -x\r\n";
+    const char *h_ssh = "#node1:\nrsh_command /usr/bin/ssh\n";
+    const char *h_builtin = "#node1:\nrsh_command builtin\n";
+    /* the cell's bootstrap file */
+    const char *b_none = "# Version: 8.1.9\nadmin_user sgeadmin\nsecurity_mode none\n";
+    const char *b_csp = "admin_user sgeadmin\nsecurity_mode         csp\n";
+    const char *b_list = "security_mode afs, CSP\n";
+    const char *b_tls = "security_mode tls\n";
+    const char *b_munge = "security_mode munge\n";
+
+    failures += ge_case("builtin, mode none", g_builtin, NULL, b_none, true, "builtin", "none");
+    failures += ge_case("builtin, no bootstrap", g_builtin, NULL, NULL, true, "builtin", "none");
+    failures += ge_case("unset is builtin", g_unset, NULL, b_none, true, "builtin", "none");
+    failures += ge_case("no configuration", NULL, NULL, NULL, true, "builtin", "none");
+    failures += ge_case("builtin, csp", g_builtin, NULL, b_csp, false, "builtin", "csp");
+    failures += ge_case("builtin, csp in a list", g_builtin, NULL, b_list, false, "builtin",
+                        "afs, CSP");
+    failures += ge_case("builtin, tls", g_builtin, NULL, b_tls, false, "builtin", "tls");
+    failures += ge_case("builtin, munge", g_builtin, NULL, b_munge, true, "builtin", "munge");
+    failures += ge_case("ssh", g_ssh, NULL, b_none, false, "/usr/bin/ssh -o BatchMode=yes",
+                        "none");
+    failures += ge_case("host ssh over cell builtin", g_builtin, h_ssh, b_none, false,
+                        "/usr/bin/ssh", "none");
+    failures += ge_case("host builtin over cell ssh", g_ssh, h_builtin, b_none, true, "builtin",
+                        "none");
+    failures += ge_case("rsh, even under csp", g_rsh, NULL, b_csp, true, "/usr/bin/rsh", "csp");
+    failures += ge_case("NONE starts nothing", g_none, NULL, b_none, false, "NONE", "none");
+    failures += ge_case("continued lines, CRLF", g_cont, NULL, b_none, false, "/usr/bin/ssh",
+                        "none");
+    return failures;
+}
+#endif
 
 int main(void)
 {
@@ -1262,9 +2312,17 @@ int main(void)
     failures += test_append_basic_args();
     failures += test_naming();
     failures += test_job_owner();
+    failures += test_target_session();
     failures += test_state_update_wire();
     failures += test_remote_launch_wire();
+    failures += test_launch_answered_without_job();
     failures += test_late_report_keeps_termination();
+    failures += test_malformed_daemon_report();
+    failures += test_grow_after_failed_grow();
+    failures += test_reports_from_host_daemon();
+#if PRTE_TEST_PLM_SSH
+    failures += test_ge_transport();
+#endif
     /* leaves the global job/node pools populated, so run it last */
     failures += test_setup_vm();
 

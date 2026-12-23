@@ -60,6 +60,8 @@
  */
 
 #include "prte_config.h"
+
+#include <math.h>
 #include <limits.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -194,6 +196,9 @@ static int setup_globals(void)
      * test does not reach; prte_finalize() destructs them on the way out */
     PMIX_CONSTRUCT(&prte_shrink_campaigns, pmix_list_t);
     PMIX_CONSTRUCT(&prte_grow_campaigns, pmix_list_t);
+    /* the users the access checks look up - constructed by the server's
+     * initialization, which this test does not run */
+    PMIX_CONSTRUCT(&prte_pmix_server_globals.users, pmix_list_t);
 
     /* the daemon job -- node_insert looks it up to test DO_NOT_LAUNCH */
     djob = PMIX_NEW(prte_job_t);
@@ -325,6 +330,46 @@ static int test_node_insert(void)
          * would fabricate a second entry for the same machine */
         CHECK("fqdn: long name resolves too",
               found == prte_node_match(NULL, "unittest-n03.example.com"));
+    }
+
+    /* --- every resource manager's names are checked here, all before any
+     * goes in: a name that is empty, over 255 bytes, holds a space or a
+     * control character, or begins with '-' refuses the whole list, and
+     * anything else is taken as the resource manager gives it --- */
+    {
+        char longname[300];
+        const char *bad[] = {"", "unittest bad", "unittest\tbad", "unittest\nbad",
+                             "-unittest-bad", "unittest\x01" "bad", longname};
+        const char *odd[] = {"unittest-odd&<>\"'", "unittest-odd+x:y@z%w"};
+        size_t b;
+
+        memset(longname, 'a', 256);
+        longname[256] = '\0';
+        fprintf(stdout, "-- the next cases are refused; the messages they print are expected --\n");
+        for (b = 0; b < sizeof(bad) / sizeof(bad[0]); b++) {
+            before = pool_count();
+            PMIX_CONSTRUCT(&nodes, pmix_list_t);
+            mknode(&nodes, "unittest-goodfirst", 1);
+            mknode(&nodes, bad[b], 1);
+            rc = prte_ras_base_node_insert(&nodes, NULL);
+            PMIX_LIST_DESTRUCT(&nodes);
+            CHECK("badname: refused", PRTE_ERR_SILENT == rc);
+            CHECK("badname: nothing inserted", pool_count() == before);
+            CHECK("badname: not even the good one before it",
+                  NULL == prte_node_match(NULL, "unittest-goodfirst"));
+        }
+        /* 255 bytes is a name a host may have */
+        longname[255] = '\0';
+        before = pool_count();
+        PMIX_CONSTRUCT(&nodes, pmix_list_t);
+        mknode(&nodes, longname, 1);
+        for (b = 0; b < sizeof(odd) / sizeof(odd[0]); b++) {
+            mknode(&nodes, odd[b], 1);
+        }
+        rc = prte_ras_base_node_insert(&nodes, NULL);
+        PMIX_LIST_DESTRUCT(&nodes);
+        CHECK("oddname: taken", PRTE_SUCCESS == rc);
+        CHECK("oddname: all three inserted", pool_count() == before + 3);
     }
 
     /* --- an empty list is a no-op, not an error --- */
@@ -1343,9 +1388,9 @@ static int test_pmix_gate(void)
         }
 
         /* With a scheduler, modify() sends it a relay copy of the request -
-         * the requester's PMIX_USERID and PMIX_GRPID renamed to their
-         * PMIX_ORIGIN_ forms, and PMIX_REQUESTOR added - and the request
-         * itself must keep its own info. The request is completed here once
+         * the requester's PMIX_USERID and PMIX_GRPID as PMIx gave them, and
+         * PMIX_REQUESTOR added - and the request itself must keep its own
+         * info. The request is completed here once
          * the scheduler answers, and a release by allocation id checks the
          * requester's PMIX_USERID there: when modify() pointed the request
          * at the copy, that check found none, and the release was refused
@@ -1756,6 +1801,7 @@ static int test_slurm_allocation(void)
     setenv("SLURM_NODELIST", "node[01-04]", 1);
     setenv("SLURM_TASKS_PER_NODE", "4(x4)", 1);
     unsetenv("SLURM_CPUS_PER_TASK");
+    unsetenv("SLURM_NNODES");
     PMIX_CONSTRUCT(&nodes, pmix_list_t);
     rc = mod->allocate(jdata, &nodes);
     CHECK("slurm allocate: rc", PRTE_SUCCESS == rc);
@@ -1835,6 +1881,67 @@ static int test_slurm_allocation(void)
                   NULL != ss && prte_process_info.euid == ss->owner_uid &&
                   prte_process_info.egid == ss->owner_gid);
         }
+    }
+
+    /* SLURM_CPUS_PER_TASK changes nothing PRRTE does with an allocation,
+     * so a value of it is no reason to refuse one - "0" and "2x" each did */
+    {
+        static const char *cpt[] = {"0", "2x", "2"};
+        static const char *ids[] = {"20021", "20022", "20023"};
+        size_t c;
+
+        for (c = 0; c < sizeof(cpt) / sizeof(cpt[0]); c++) {
+            setenv("SLURM_JOBID", ids[c], 1);
+            setenv("SLURM_NODELIST", "c[1-2]", 1);
+            setenv("SLURM_TASKS_PER_NODE", "2(x2)", 1);
+            setenv("SLURM_CPUS_PER_TASK", cpt[c], 1);
+            PMIX_CONSTRUCT(&nodes, pmix_list_t);
+            rc = mod->allocate(jdata, &nodes);
+            if (PRTE_SUCCESS != rc) {
+                fprintf(stderr, "  refused SLURM_CPUS_PER_TASK=%s\n", cpt[c]);
+            }
+            CHECK("slurm allocate: SLURM_CPUS_PER_TASK does not refuse it",
+                  PRTE_SUCCESS == rc && 2 == pmix_list_get_size(&nodes));
+            PMIX_LIST_DESTRUCT(&nodes);
+        }
+        unsetenv("SLURM_CPUS_PER_TASK");
+    }
+
+    /* SLURM_NNODES bounds how many names SLURM_NODELIST may expand to; a
+     * range was otherwise held only at INT_MAX, and expanded name by name */
+    {
+        static const struct {
+            const char *jobid, *nodelist, *tasks, *nnodes;
+            bool good;
+            const char *what;
+        } nn[] = {
+            {"20031", "q[1-4]", "1(x4)", "4", true, "exactly the job's nodes"},
+            {"20032", "q[1-4]", "1(x4)", "3", false, "a range past the node count"},
+            {"20033", "q[1-2],r1", "1(x3)", "2", false, "a name past the node count"},
+            {"20034", "q[1-2],q[5-6]", "1(x4)", "3", false, "a second range past it"},
+            {"20035", "q[0-2147483647]", "1", "4", false, "a huge range"},
+            {"20036", "q[1-2]", "1(x2)", "2x", false, "a malformed SLURM_NNODES"},
+            {"20037", "q[1-2]", "1(x2)", "0", false, "a zero SLURM_NNODES"},
+            {"20038", "q1", "4", "30", true, "fewer names than nodes"},
+        };
+        size_t b;
+
+        for (b = 0; b < sizeof(nn) / sizeof(nn[0]); b++) {
+            setenv("SLURM_JOBID", nn[b].jobid, 1);
+            setenv("SLURM_NODELIST", nn[b].nodelist, 1);
+            setenv("SLURM_TASKS_PER_NODE", nn[b].tasks, 1);
+            setenv("SLURM_NNODES", nn[b].nnodes, 1);
+            PMIX_CONSTRUCT(&nodes, pmix_list_t);
+            rc = mod->allocate(jdata, &nodes);
+            if (nn[b].good != (PRTE_SUCCESS == rc)) {
+                fprintf(stderr, "  %s %s\n", (PRTE_SUCCESS == rc) ? "accepted" : "refused",
+                        nn[b].what);
+            }
+            CHECK("slurm allocate: SLURM_NNODES bounds the nodelist",
+                  nn[b].good == (PRTE_SUCCESS == rc));
+            PMIX_LIST_DESTRUCT(&nodes);
+        }
+        unsetenv("SLURM_NNODES");
     }
 
     /* The jobid reaches scontrol/sbatch command lines, so it is a taint
@@ -2064,15 +2171,20 @@ static void resize_cb(pmix_status_t status, pmix_info_t *info, size_t ninfo,
     PMIX_RELEASE(req);
 }
 
+/* a request naming a node, or else asking for one node by count - a NEW
+ * has to ask for something to be a request at all */
 static pmix_status_t resize_request(pmix_alloc_directive_t dir, bool with_nodes)
 {
     prte_pmix_server_req_t *req = PMIX_NEW(prte_pmix_server_req_t);
+    uint64_t one = 1;
 
     req->allocdir = dir;
+    req->ninfo = 1;
+    req->info = PMIx_Info_create(1);
     if (with_nodes) {
-        req->ninfo = 1;
-        req->info = PMIx_Info_create(1);
         PMIX_INFO_LOAD(&req->info[0], PMIX_ALLOC_NODE_LIST, "resize-nosuch", PMIX_STRING);
+    } else {
+        PMIX_INFO_LOAD(&req->info[0], PMIX_ALLOC_NUM_NODES, &one, PMIX_UINT64);
     }
     /* not added to prte_pmix_server_globals.local_reqs: nothing here
      * initializes that array, and growing an uninitialized one divides by
@@ -2923,6 +3035,37 @@ static int test_alloc_owner(void)
           req_owner(req, &uid, &gid) && me == uid && mygrp == gid);
     PMIX_RELEASE(req);
 
+    /* hosts added to the DVM are no one's allocation: nothing is filled in
+     * for them - but an owner they name is judged as any other is */
+    PMIX_INFO_LOAD(&x[0], PMIX_ADD_HOST, "", PMIX_STRING);
+    req = mkalloc_req(PMIX_ALLOC_NEW, me, mygrp, x, 1);
+    rc = prte_ras_base_alloc_owner(req);
+    CHECK("alloc_owner: an add-host naming no owner is accepted",
+          PMIX_SUCCESS == rc && !req_owner(req, &uid, &gid));
+    PMIX_RELEASE(req);
+    {
+        /* requested by an ordinary user, whoever runs this test */
+        uint32_t ord = 4242, ordgrp = 4242, ordother = 4243;
+
+        PMIX_INFO_LOAD(&x[1], PMIX_ALLOC_UID, &ordother, PMIX_UINT32);
+        PMIX_INFO_LOAD(&x[2], PMIX_ALLOC_GID, &ordgrp, PMIX_UINT32);
+        req = mkalloc_req(PMIX_ALLOC_NEW, ord, ordgrp, x, 3);
+        rc = prte_ras_base_alloc_owner(req);
+        CHECK("alloc_owner: an add-host may not name another user either",
+              PMIX_ERR_NO_PERMISSIONS == rc);
+        PMIX_RELEASE(req);
+        PMIX_INFO_DESTRUCT(&x[1]);
+        PMIX_INFO_DESTRUCT(&x[2]);
+        PMIX_INFO_LOAD(&x[1], PMIX_ALLOC_GID, &nogrp, PMIX_UINT32);
+        req = mkalloc_req(PMIX_ALLOC_NEW, ord, ordgrp, x, 2);
+        rc = prte_ras_base_alloc_owner(req);
+        CHECK("alloc_owner: nor a group its requester is not in",
+              PMIX_ERR_NO_PERMISSIONS == rc);
+        PMIX_RELEASE(req);
+    }
+    PMIX_INFO_DESTRUCT(&x[1]);
+    PMIX_INFO_DESTRUCT(&x[0]);
+
     /* what allocates nothing is left alone */
     req = mkalloc_req(PMIX_ALLOC_RELEASE, me, mygrp, NULL, 0);
     rc = prte_ras_base_alloc_owner(req);
@@ -2996,6 +3139,328 @@ static pmix_status_t time_extend(uint32_t ruid, uint32_t rgid, uint32_t ouid, ui
     return time_change(PMIX_ALLOC_EXTEND, ruid, rgid, ouid, ogid, aid, PMIX_ALLOC_TIME, time);
 }
 
+/* A NEW or EXTEND that a resource manager grants in the DVM's own name -
+ * under any scheduler-owned module but ras/pmix - is for whoever may change
+ * the DVM, whether or not it names nodes: the nodes join the DVM and the
+ * allocation is the DVM's. ras/slurm runs salloc as the DVM's user for one
+ * asking only for a count of nodes. */
+static pmix_status_t count_request(pmix_alloc_directive_t dir, uint32_t ruid, uint32_t rgid)
+{
+    prte_pmix_server_req_t *req;
+    pmix_info_t x[1];
+    uint64_t nnodes = 2;
+
+    PMIX_INFO_LOAD(&x[0], PMIX_ALLOC_NUM_NODES, &nnodes, PMIX_UINT64);
+    req = mkalloc_req(dir, ruid, rgid, x, 1);
+    PMIX_INFO_DESTRUCT(&x[0]);
+    req->infocbfunc = resize_cb;
+    resize_answered = false;
+    resize_status = PMIX_SUCCESS;
+    prte_ras_base_modify(0, 0, req);
+    return resize_answered ? resize_status : PMIX_ERR_TIMEOUT;
+}
+
+static int test_count_grow_judged(void)
+{
+    int failures = 0;
+    bool saved_elastic = prte_elastic_mode;
+    bool saved_owned = prte_ras_base.scheduler_owned;
+    uint32_t me = (uint32_t) prte_process_info.euid;
+    uint32_t mygrp = (uint32_t) prte_process_info.egid;
+    uint32_t user = (0 == me) ? 4242 : me + 1;
+    pmix_list_t saved_mods;
+
+    /* no module selected: what is not refused falls through to "not
+     * supported", which is what tells the two apart. With none selected,
+     * no scheduler decides. */
+    PMIX_CONSTRUCT(&saved_mods, pmix_list_t);
+    pmix_list_join(&saved_mods, pmix_list_get_first(&saved_mods), &prte_ras_base.selected_modules);
+    prte_elastic_mode = true;
+    prte_ras_base.scheduler_owned = true;
+    fprintf(stdout, "-- the next test refuses requests for nodes; the messages it "
+                    "prints are expected --\n");
+    CHECK("count-grow: a NEW for a count of nodes is refused to an ordinary user",
+          PMIX_ERR_NO_PERMISSIONS == count_request(PMIX_ALLOC_NEW, user, 4242));
+    CHECK("count-grow: ...and so is an EXTEND",
+          PMIX_ERR_NO_PERMISSIONS == count_request(PMIX_ALLOC_EXTEND, user, 4242));
+    CHECK("count-grow: the DVM's own user may ask",
+          PMIX_ERR_NO_PERMISSIONS != count_request(PMIX_ALLOC_NEW, me, mygrp));
+    /* a request names its allocation and its node list once */
+    {
+        prte_pmix_server_req_t *req;
+        pmix_info_t x[4];
+        uint64_t one = 1;
+
+        PMIX_INFO_LOAD(&x[0], PMIX_ALLOC_NODE_LIST, "nodeA", PMIX_STRING);
+        PMIX_INFO_LOAD(&x[1], PMIX_ALLOC_NODE_LIST, "nodeB", PMIX_STRING);
+        req = mkalloc_req(PMIX_ALLOC_RELEASE, me, mygrp, x, 2);
+        req->infocbfunc = resize_cb;
+        resize_answered = false;
+        prte_ras_base_modify(0, 0, req);
+        CHECK("repeated: a release naming two node lists is refused",
+              resize_answered && PMIX_ERR_BAD_PARAM == resize_status);
+        PMIX_INFO_DESTRUCT(&x[0]);
+        PMIX_INFO_DESTRUCT(&x[1]);
+        PMIX_INFO_LOAD(&x[0], PMIX_ALLOC_ID, "a.1", PMIX_STRING);
+        PMIX_INFO_LOAD(&x[1], PMIX_ALLOC_ID, "a.2", PMIX_STRING);
+        req = mkalloc_req(PMIX_ALLOC_EXTEND, me, mygrp, x, 2);
+        req->infocbfunc = resize_cb;
+        resize_answered = false;
+        prte_ras_base_modify(0, 0, req);
+        CHECK("repeated: an extend naming two allocations is refused",
+              resize_answered && PMIX_ERR_BAD_PARAM == resize_status);
+        PMIX_INFO_DESTRUCT(&x[0]);
+        PMIX_INFO_DESTRUCT(&x[1]);
+        PMIX_INFO_LOAD(&x[0], PMIX_ALLOC_UID, &me, PMIX_UINT32);
+        PMIX_INFO_LOAD(&x[1], PMIX_ALLOC_UID, &me, PMIX_UINT32);
+        PMIX_INFO_LOAD(&x[2], PMIX_ALLOC_GID, &mygrp, PMIX_UINT32);
+        /* each asks for a node, so is refused for what it repeats */
+        PMIX_INFO_LOAD(&x[3], PMIX_ALLOC_NUM_NODES, &one, PMIX_UINT64);
+        req = mkalloc_req(PMIX_ALLOC_NEW, me, mygrp, x, 4);
+        req->infocbfunc = resize_cb;
+        resize_answered = false;
+        prte_ras_base_modify(0, 0, req);
+        CHECK("repeated: a request naming its user twice is refused",
+              resize_answered && PMIX_ERR_BAD_PARAM == resize_status);
+        PMIX_INFO_DESTRUCT(&x[0]);
+        PMIX_INFO_DESTRUCT(&x[1]);
+        PMIX_INFO_DESTRUCT(&x[2]);
+        PMIX_INFO_LOAD(&x[0], PMIX_ALLOC_GID, &mygrp, PMIX_UINT32);
+        PMIX_INFO_LOAD(&x[1], PMIX_ALLOC_GID, &mygrp, PMIX_UINT32);
+        PMIX_INFO_DESTRUCT(&x[2]);
+        PMIX_INFO_LOAD(&x[2], PMIX_ALLOC_NUM_NODES, &one, PMIX_UINT64);
+        req = mkalloc_req(PMIX_ALLOC_NEW, me, mygrp, x, 3);
+        req->infocbfunc = resize_cb;
+        resize_answered = false;
+        prte_ras_base_modify(0, 0, req);
+        CHECK("repeated: ...or a group twice, even the same one",
+              resize_answered && PMIX_ERR_BAD_PARAM == resize_status);
+        PMIX_INFO_DESTRUCT(&x[0]);
+        PMIX_INFO_DESTRUCT(&x[1]);
+        PMIX_INFO_DESTRUCT(&x[2]);
+        PMIX_INFO_DESTRUCT(&x[3]);
+    }
+
+    /* with no resource manager, a NEW by count reserves nodes the DVM has */
+    prte_ras_base.scheduler_owned = false;
+    CHECK("count-grow: without a resource manager a NEW by count is not judged",
+          PMIX_ERR_NO_PERMISSIONS != count_request(PMIX_ALLOC_NEW, user, 4242));
+
+    pmix_list_join(&prte_ras_base.selected_modules,
+                   pmix_list_get_first(&prte_ras_base.selected_modules), &saved_mods);
+    PMIX_DESTRUCT(&saved_mods);
+    prte_elastic_mode = saved_elastic;
+    prte_ras_base.scheduler_owned = saved_owned;
+
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_count_grow_judged\n");
+    }
+    return failures;
+}
+
+/* The check prte_ras_base_modify makes of a request before anything acts on
+ * it: each directive of the type the standard gives it and a value it can
+ * take, a job only with the apps of a new allocation, a time limit only for
+ * one that exists, and a new allocation asking for some resource.  Whether
+ * what is asked for can be had is not its business: no module is selected
+ * here, so a request it passes falls through to "not supported". */
+static pmix_status_t check_one(pmix_alloc_directive_t dir, const pmix_info_t *x, size_t nx)
+{
+    prte_pmix_server_req_t *req;
+
+    req = mkalloc_req(dir, (uint32_t) prte_process_info.euid,
+                      (uint32_t) prte_process_info.egid, x, nx);
+    req->infocbfunc = resize_cb;
+    resize_answered = false;
+    resize_status = PMIX_SUCCESS;
+    prte_ras_base_modify(0, 0, req);
+    return resize_answered ? resize_status : PMIX_ERR_TIMEOUT;
+}
+
+static int test_request_check(void)
+{
+    int failures = 0;
+    bool saved_elastic = prte_elastic_mode;
+    bool saved_owned = prte_ras_base.scheduler_owned;
+    pmix_list_t saved_mods;
+    pmix_info_t x[2];
+    pmix_data_array_t darray;
+    pmix_app_t app;
+    uint64_t u64;
+    uint32_t u32;
+    int32_t i32;
+    float fl;
+    pmix_status_t ok;
+    size_t k;
+
+#define CLEAR_X()                          \
+    do {                                   \
+        for (k = 0; k < 2; k++) {          \
+            PMIX_INFO_DESTRUCT(&x[k]);     \
+            PMIX_INFO_CONSTRUCT(&x[k]);    \
+        }                                  \
+    } while (0)
+
+    PMIX_CONSTRUCT(&saved_mods, pmix_list_t);
+    pmix_list_join(&saved_mods, pmix_list_get_first(&saved_mods), &prte_ras_base.selected_modules);
+    prte_elastic_mode = true;
+    prte_ras_base.scheduler_owned = false;
+    PMIX_INFO_CONSTRUCT(&x[0]);
+    PMIX_INFO_CONSTRUCT(&x[1]);
+    fprintf(stdout, "-- the next test refuses malformed requests; the messages it "
+                    "prints are expected --\n");
+
+    /* what a request the check passes comes to */
+    u64 = 2;
+    PMIX_INFO_LOAD(&x[0], PMIX_ALLOC_NUM_NODES, &u64, PMIX_UINT64);
+    ok = check_one(PMIX_ALLOC_NEW, x, 1);
+    CHECK("check: a NEW for two nodes passes", PMIX_ERR_BAD_PARAM != ok);
+
+    /* a NEW has to ask for some resource */
+    CLEAR_X();
+    CHECK("check: a NEW asking for nothing is refused",
+          PMIX_ERR_BAD_PARAM == check_one(PMIX_ALLOC_NEW, NULL, 0));
+    PMIX_INFO_LOAD(&x[0], PMIX_ALLOC_EXCLUDE, "nodeA", PMIX_STRING);
+    PMIX_INFO_LOAD(&x[1], PMIX_ALLOC_TIME, "60", PMIX_STRING);
+    CHECK("check: ...as is one naming only hosts to leave out and a time",
+          PMIX_ERR_BAD_PARAM == check_one(PMIX_ALLOC_NEW, x, 2));
+    CLEAR_X();
+    u64 = 0;
+    PMIX_INFO_LOAD(&x[0], PMIX_ALLOC_NUM_NODES, &u64, PMIX_UINT64);
+    CHECK("check: ...or for no nodes", PMIX_ERR_BAD_PARAM == check_one(PMIX_ALLOC_NEW, x, 1));
+    CLEAR_X();
+    fl = 1.5f;
+    PMIX_INFO_LOAD(&x[0], PMIX_ALLOC_MEM_SIZE, &fl, PMIX_FLOAT);
+    CHECK("check: memory alone is something", ok == check_one(PMIX_ALLOC_NEW, x, 1));
+    CLEAR_X();
+    u64 = 3;
+    PMIX_INFO_LOAD(&x[0], PMIX_ALLOC_NUM_BLOCKS, &u64, PMIX_UINT64);
+    CHECK("check: so is a number of blocks with no block named",
+          ok == check_one(PMIX_ALLOC_NEW, x, 1));
+    PMIX_INFO_LOAD(&x[1], PMIX_ALLOC_NUM_NODES, &u64, PMIX_UINT64);
+    CHECK("check: blocks and nodes together are the scheduler's to judge",
+          ok == check_one(PMIX_ALLOC_NEW, x, 2));
+    CLEAR_X();
+    u32 = 5;
+    PMIX_INFO_LOAD(&x[0], PMIX_ALLOC_NUM_CPUS, &u32, PMIX_UINT32);
+    CHECK("check: a count of another unsigned type is a count",
+          ok == check_one(PMIX_ALLOC_NEW, x, 1));
+
+    /* each directive of its own type, with a value it can take */
+    CLEAR_X();
+    PMIX_INFO_LOAD(&x[0], PMIX_ALLOC_NUM_NODES, "foo", PMIX_STRING);
+    CHECK("check: num_nodes=foo is refused", PMIX_ERR_BAD_PARAM == check_one(PMIX_ALLOC_NEW, x, 1));
+    CLEAR_X();
+    i32 = -1;
+    PMIX_INFO_LOAD(&x[0], PMIX_ALLOC_NUM_NODES, &i32, PMIX_INT32);
+    CHECK("check: ...and so is a negative count",
+          PMIX_ERR_BAD_PARAM == check_one(PMIX_ALLOC_NEW, x, 1));
+    CLEAR_X();
+    u64 = (uint64_t) INT_MAX + 1;
+    PMIX_INFO_LOAD(&x[0], PMIX_ALLOC_NUM_CPUS, &u64, PMIX_UINT64);
+    CHECK("check: ...and one past INT_MAX", PMIX_ERR_BAD_PARAM == check_one(PMIX_ALLOC_NEW, x, 1));
+    /* with a node asked for too, so that only the size can be wrong */
+    CLEAR_X();
+    u64 = 1;
+    PMIX_INFO_LOAD(&x[0], PMIX_ALLOC_NUM_NODES, &u64, PMIX_UINT64);
+    fl = -1.0f;
+    PMIX_INFO_LOAD(&x[1], PMIX_ALLOC_MEM_SIZE, &fl, PMIX_FLOAT);
+    CHECK("check: a negative memory size is refused",
+          PMIX_ERR_BAD_PARAM == check_one(PMIX_ALLOC_NEW, x, 2));
+    PMIX_INFO_DESTRUCT(&x[1]);
+    fl = NAN;
+    PMIX_INFO_LOAD(&x[1], PMIX_ALLOC_MEM_SIZE, &fl, PMIX_FLOAT);
+    CHECK("check: ...and so is one that is not a number",
+          PMIX_ERR_BAD_PARAM == check_one(PMIX_ALLOC_NEW, x, 2));
+    CLEAR_X();
+    u64 = 0;
+    PMIX_INFO_LOAD(&x[0], PMIX_ALLOC_NUM_BLOCKS, &u64, PMIX_UINT64);
+    CHECK("check: no blocks is refused", PMIX_ERR_BAD_PARAM == check_one(PMIX_ALLOC_NEW, x, 1));
+    CLEAR_X();
+    u32 = 7;
+    PMIX_INFO_LOAD(&x[0], PMIX_ALLOC_NODE_LIST, &u32, PMIX_UINT32);
+    CHECK("check: a node list that is not one is refused",
+          PMIX_ERR_BAD_PARAM == check_one(PMIX_ALLOC_NEW, x, 1));
+    CLEAR_X();
+    u64 = 1;
+    PMIX_INFO_LOAD(&x[0], PMIX_ALLOC_NUM_NODES, &u64, PMIX_UINT64);
+    u32 = 1;
+    PMIX_INFO_LOAD(&x[1], PMIX_ALLOC_SHARE, &u32, PMIX_UINT32);
+    CHECK("check: a boolean that is not one is refused",
+          PMIX_ERR_BAD_PARAM == check_one(PMIX_ALLOC_NEW, x, 2));
+    PMIX_INFO_DESTRUCT(&x[1]);
+    PMIX_INFO_LOAD(&x[1], PMIX_ALLOC_REQ_ID, &u32, PMIX_UINT32);
+    CHECK("check: a request id that is not a string is refused",
+          PMIX_ERR_BAD_PARAM == check_one(PMIX_ALLOC_NEW, x, 2));
+    PMIX_INFO_DESTRUCT(&x[1]);
+    PMIX_INFO_LOAD(&x[1], PMIX_ALLOC_TIME, "soon", PMIX_STRING);
+    CHECK("check: a time that is not one is refused",
+          PMIX_ERR_BAD_PARAM == check_one(PMIX_ALLOC_NEW, x, 2));
+#if defined(PMIX_ALLOC_INHERITANCE)
+    {
+        pmix_alloc_inheritance_t inh = 9;
+
+        PMIX_INFO_DESTRUCT(&x[1]);
+        PMIX_INFO_LOAD(&x[1], PMIX_ALLOC_INHERITANCE, &inh, PMIX_ALLOC_INHERIT);
+        CHECK("check: an inheritance rule that is not one is refused",
+              PMIX_ERR_BAD_PARAM == check_one(PMIX_ALLOC_NEW, x, 2));
+    }
+#endif
+
+#if defined(PMIX_ALLOC_TIME_LIMIT)
+    /* a time limit is set on an allocation that exists, by itself */
+    PMIX_INFO_DESTRUCT(&x[1]);
+    PMIX_INFO_LOAD(&x[1], PMIX_ALLOC_TIME_LIMIT, "60", PMIX_STRING);
+    CHECK("check: a NEW with a time limit is refused",
+          PMIX_ERR_BAD_PARAM == check_one(PMIX_ALLOC_NEW, x, 2));
+    CLEAR_X();
+    PMIX_INFO_LOAD(&x[0], PMIX_ALLOC_TIME, "60", PMIX_STRING);
+    PMIX_INFO_LOAD(&x[1], PMIX_ALLOC_TIME_LIMIT, "60", PMIX_STRING);
+    CHECK("check: ...and an EXTEND giving it with a time",
+          PMIX_ERR_BAD_PARAM == check_one(PMIX_ALLOC_EXTEND, x, 2));
+#endif
+
+    /* a job comes with the apps of a new allocation */
+    CLEAR_X();
+    PMIX_APP_CONSTRUCT(&app);
+    app.cmd = strdup("hostname");
+    darray.type = PMIX_APP;
+    darray.size = 1;
+    darray.array = &app;
+    PMIX_INFO_LOAD(&x[0], PMIX_SESSION_APP, &darray, PMIX_DATA_ARRAY);
+    CHECK("check: apps with an EXTEND are refused",
+          PMIX_ERR_BAD_PARAM == check_one(PMIX_ALLOC_EXTEND, x, 1));
+    u64 = 1;
+    PMIX_INFO_LOAD(&x[1], PMIX_ALLOC_NUM_NODES, &u64, PMIX_UINT64);
+    CHECK("check: ...but not with a NEW", ok == check_one(PMIX_ALLOC_NEW, x, 2));
+    CLEAR_X();
+    darray.type = PMIX_INFO;
+    darray.size = 0;
+    darray.array = NULL;
+    PMIX_INFO_LOAD(&x[0], PMIX_SESSION_JOB, &darray, PMIX_DATA_ARRAY);
+    PMIX_INFO_LOAD(&x[1], PMIX_ALLOC_NUM_NODES, &u64, PMIX_UINT64);
+    CHECK("check: job info with no apps is refused",
+          PMIX_ERR_BAD_PARAM == check_one(PMIX_ALLOC_NEW, x, 2));
+    CHECK("check: ...where the same NEW without it passes",
+          ok == check_one(PMIX_ALLOC_NEW, &x[1], 1));
+    CLEAR_X();
+    PMIX_APP_DESTRUCT(&app);
+
+    PMIX_INFO_DESTRUCT(&x[0]);
+    PMIX_INFO_DESTRUCT(&x[1]);
+#undef CLEAR_X
+    pmix_list_join(&prte_ras_base.selected_modules,
+                   pmix_list_get_first(&prte_ras_base.selected_modules), &saved_mods);
+    PMIX_DESTRUCT(&saved_mods);
+    prte_elastic_mode = saved_elastic;
+    prte_ras_base.scheduler_owned = saved_owned;
+
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_request_check\n");
+    }
+    return failures;
+}
+
 static int test_alloc_time(void)
 {
     int failures = 0;
@@ -3021,6 +3486,13 @@ static int test_alloc_time(void)
     CHECK("alloc_time: an allocation with no limit may be extended in time",
           PMIX_SUCCESS == time_extend(user, ugrp, user, ugrp, aid, "60"));
     CHECK("alloc_time: ...and keeps no limit", NULL == s->timer);
+
+    /* a limit as long as a long holds - what an extend that saturates gives -
+     * is one nobody will reach, not one already past */
+    prte_pmix_server_session_set_limit(s, LONG_MAX, false);
+    CHECK("alloc_time: the longest limit is in the future",
+          NULL != s->timer && s->expires > time(NULL) + 3600);
+    prte_pmix_server_session_set_limit(s, 0, false);
 
     /* the limit the owner asked for with the allocation */
     prte_pmix_server_session_set_limit(s, 60, false);
@@ -3676,6 +4148,163 @@ static int test_adopt_session(void)
     return failures;
 }
 
+/*
+ * The numeric keys of prte.conf are whole decimal numbers in range. They
+ * were read with strtoul() and no end check, so "abc" was 0, "80x" was 80
+ * and "-1" a huge number, and DVMPort went on to a 16-bit port unchecked.
+ * Each case is one extra line; it holds either the value it must yield or
+ * nothing, when the file must be refused.
+ */
+/*
+ * --display alloc:parseable: each <host> closes itself - no </host> ever
+ * followed it, so the document did not parse - and a node's name is
+ * escaped, since a resource manager's may hold any of & < > " '. The pool
+ * holds such a name from test_node_insert.
+ */
+static int test_display_alloc_xml(void)
+{
+    int failures = 0;
+    char path[] = "/tmp/prte_alloc_xml_XXXXXX";
+    char *line = NULL;
+    size_t cap = 0;
+    int fd, saved;
+    bool save_persistent = prte_persistent, found = false, open_host = false;
+    prte_job_t *jdata = prte_get_job_data_object(PRTE_PROC_MY_NAME->nspace);
+    FILE *fp;
+
+    if (NULL == jdata || 0 > (fd = mkstemp(path))) {
+        fprintf(stderr, "FAIL [alloc xml]: setup\n");
+        return 1;
+    }
+    prte_set_bool_attribute(&jdata->attributes, PRTE_JOB_DISPLAY_PARSEABLE_OUTPUT,
+                            PRTE_ATTR_LOCAL, true);
+    prte_remove_attribute(&jdata->attributes, PRTE_JOB_ALLOC_DISPLAYED);
+    /* the persistent DVM writes it to stdout itself */
+    prte_persistent = true;
+    fflush(stdout);
+    saved = dup(STDOUT_FILENO);
+    dup2(fd, STDOUT_FILENO);
+    prte_ras_base_display_alloc(jdata);
+    fflush(stdout);
+    dup2(saved, STDOUT_FILENO);
+    close(saved);
+    close(fd);
+    prte_persistent = save_persistent;
+    prte_remove_attribute(&jdata->attributes, PRTE_JOB_DISPLAY_PARSEABLE_OUTPUT);
+    prte_remove_attribute(&jdata->attributes, PRTE_JOB_ALLOC_DISPLAYED);
+
+    fp = fopen(path, "r");
+    while (NULL != fp && 0 < getline(&line, &cap, fp)) {
+        if (NULL != strstr(line, "<host ")) {
+            size_t n = strlen(line);
+
+            while (0 < n && ('\n' == line[n - 1] || '\r' == line[n - 1])) {
+                line[--n] = '\0';
+            }
+            if (2 > n || 0 != strcmp(line + n - 2, "/>")) {
+                open_host = true;
+                fprintf(stderr, "  not closed: %s\n", line);
+            }
+            if (NULL != strstr(line, "name=\"unittest-odd&amp;&lt;&gt;&quot;&apos;\"")) {
+                found = true;
+            }
+        }
+    }
+    if (NULL != fp) {
+        fclose(fp);
+    }
+    free(line);
+    unlink(path);
+    CHECK("alloc xml: every <host> closes itself", !open_host);
+    CHECK("alloc xml: a name's & < > \" ' are escaped", found);
+    return failures;
+}
+
+static int test_bootstrap_values(void)
+{
+    int failures = 0;
+    char dir[] = "/tmp/prte_bootval_test_XXXXXX";
+    char *savedir = prte_install_dirs.sysconfdir, *conf = NULL;
+    prte_bootstrap_config_t cfg;
+    const struct {
+        const char *line;
+        bool good;
+    } cases[] = {
+        {"DVMPort=7000", true},
+        {"DVMPort=1", true},
+        {"DVMPort=65535", true},
+        {"DVMPort=65536", false},
+        {"DVMPort=0", false},
+        {"DVMPort=abc", false},
+        {"DVMPort=80x", false},
+        {"DVMPort=-1", false},
+        {"DVMPort=+80", false},
+        {"DVMPort= 80", false},
+        {"DVMIPVersion=6", true},
+        {"DVMIPVersion=6x", false},
+        {"DVMIPVersion=5", false},
+        {"DVMRadix=16", true},
+        {"DVMRadix=1.5", false},
+        {"DVMConnectMaxTime=0", true},
+        {"DVMConnectMaxTime=2147483647", true},
+        {"DVMConnectMaxTime=2147483648", false},
+        {"DVMRetryMaxDelay=10", true},
+        {"DVMRetryMaxDelay=10s", false},
+    };
+    size_t n;
+
+    if (NULL == mkdtemp(dir)) {
+        fprintf(stderr, "FAIL [bootvalues]: mkdtemp\n");
+        return 1;
+    }
+    prte_install_dirs.sysconfdir = dir;
+    if (0 > pmix_asprintf(&conf, "%s/prte.conf", dir) || NULL == conf) {
+        prte_install_dirs.sysconfdir = savedir;
+        rmdir(dir);
+        fprintf(stderr, "FAIL [bootvalues]: asprintf\n");
+        return 1;
+    }
+    for (n = 0; n < sizeof(cases) / sizeof(cases[0]); n++) {
+        char label[96];
+        FILE *fp = fopen(conf, "w");
+        int rc;
+
+        snprintf(label, sizeof(label), "bootvalues: %s", cases[n].line);
+        if (NULL == fp) {
+            CHECK(label, false);
+            continue;
+        }
+        fprintf(fp, "DVMControllerHost=ctrl\nDVMNodes=ctrl\n%s\n", cases[n].line);
+        fclose(fp);
+        chmod(conf, 0644);
+        rc = prte_bootstrap_parse(&cfg);
+        CHECK(label, cases[n].good == (PRTE_SUCCESS == rc));
+        prte_bootstrap_config_free(&cfg);
+    }
+    /* and a value read is the value written */
+    {
+        FILE *fp = fopen(conf, "w");
+
+        if (NULL != fp) {
+            fprintf(fp, "DVMControllerHost=ctrl\nDVMNodes=ctrl\nDVMPort=65535\n"
+                        "DVMIPVersion=6\nDVMRadix=16\nDVMConnectMaxTime=7\n"
+                        "DVMRetryMaxDelay=9\n");
+            fclose(fp);
+            chmod(conf, 0644);
+        }
+        CHECK("bootvalues: values read as written",
+              NULL != fp && PRTE_SUCCESS == prte_bootstrap_parse(&cfg) &&
+              65535 == cfg.port && 6 == cfg.ip_version && 16 == cfg.radix &&
+              7 == cfg.connect_max_time && 9 == cfg.retry_max_delay);
+        prte_bootstrap_config_free(&cfg);
+    }
+    prte_install_dirs.sysconfdir = savedir;
+    unlink(conf);
+    free(conf);
+    rmdir(dir);
+    return failures;
+}
+
 int main(void)
 {
     int rc, failures = 0;
@@ -3719,8 +4348,10 @@ int main(void)
     failures += test_module_contract();
     failures += test_select();
     failures += test_node_insert();
+    failures += test_display_alloc_xml();
     failures += test_bootstrap_ranks();
     failures += test_bootstrap_nodelist();
+    failures += test_bootstrap_values();
     failures += test_bootstrap_file_refused();
     failures += test_preassigned_index();
     failures += test_hnp_dedup();
@@ -3728,6 +4359,8 @@ int main(void)
     failures += test_flag_string();
     failures += test_dvm_growing();
     failures += test_resize_requires_elastic();
+    failures += test_count_grow_judged();
+    failures += test_request_check();
     failures += test_modify_stamps_submit_time();
     failures += test_activate_hosts();
     failures += test_activate_nodes();

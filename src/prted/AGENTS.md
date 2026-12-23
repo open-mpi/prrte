@@ -314,8 +314,16 @@ a string in `get_prted_comm_cmd_str()`.
 | `EXIT_CMD` | Orderly shutdown once our children and routing children are gone. |
 | `HALT_VM_CMD` | Abnormal shutdown; notify attached tools, then terminate. |
 | `SHRINK_CMD` | We are being removed from the DVM (see below). |
-| `DVM_CLEANUP_JOB_CMD` | A job finished; deregister its nspace and clear pending server ops. |
+| `DVM_CLEANUP_JOB_CMD` | A job finished; end the collectives waiting for it, deregister its nspace and clear pending server ops. Sent under `prterun` too while another job runs. |
 | `GET_STACK_TRACES` | Run `gstack` on each local proc of a job and ship the output to the HNP. |
+
+**Only the master commands a daemon.** `prte_daemon_recv()` takes a
+command from the master directly, or by a broadcast, which grpcomm hands to
+this tag as a message from the daemon itself; it ignores a command from any
+other daemon before it reads the command byte. A daemon that needs a
+command carried out across the DVM - `pmix_server_job_ctrl.c` forwarding a
+kill or signal a local tool asked for - sends it to the master, and the
+master broadcasts it.
 
 Rules that this switch has broken before and will break again:
 
@@ -327,14 +335,17 @@ Rules that this switch has broken before and will break again:
 - **`PMIX_NEW` objects need `PMIX_RELEASE`, not `free()`.** A
   `prte_proc_t` built to carry a name still has a destructor.
 - **`break` inside a `for` inside a `case` leaves the loop, not the
-  switch.** The `GET_STACK_TRACES` case relies on this deliberately;
-  read carefully before adding one.
-- **`GET_STACK_TRACES` is the one command that does block the loop**, and
-  knowingly: it `popen`s `gstack` against each local proc and reads it to
-  EOF, on the progress thread. It is a diagnostic reached from
-  `--timeout --get-stack-traces`, when the daemon is already in trouble
-  and the traces matter more than its latency. Do not take it as licence
-  for anything else here, and do not add work to it.
+  switch.** Read carefully before adding one.
+- **`GET_STACK_TRACES` runs `gstack` through `prte_child`**, one local
+  proc of the job at a time (`traces_start` / `traces_next`), and sends
+  the reply when the last has ended. gstack is found on the daemon's own
+  `PATH`, in the parent, and run with no shell, as the daemon's user - it
+  has to be able to attach to the procs - from the daemon's environment
+  and from `/`, in a process group of its own so that stopping it stops
+  its gdb. The HNP stops waiting after `prte_timeout_for_stack_trace` and
+  prints nothing it has not been sent by then, so the daemon sends what it
+  has after three quarters of that: a gstack still running is stopped,
+  and the procs not reached get a line saying so.
 - **Do not block.** See the thread rule above — a command that must wait
   on PMIx is written as a continuation, not as a wait on a lock.
 - **Do not assume the daemon job object exists.** `prte_get_job_data_object`
@@ -586,9 +597,16 @@ lookup and would otherwise wait must consult it — `dmodex_req()` (a local
 client's get), `pmix_server_dmdx_recv()` (another daemon's), and the
 retry cycle. Departures are recorded where the job object is released,
 which is in two different places: a daemon does it under
-`PRTE_DAEMON_CONT_CLEANUP_JOB`, and the master in `state_dvm.c`'s
-`cleanup_job()`, because the master runs its own job lifecycle. Adding a
-release site means adding a `prte_pmix_server_job_departed()` beside it.
+`PRTE_DAEMON_CONT_CLEANUP_JOB` (`prte_daemon_job_done()`), and the master
+in `state_dvm.c`'s `cleanup_job()`, because the master runs its own job
+lifecycle. Adding a release site means adding a
+`prte_pmix_server_job_departed()` beside it - and a
+`prte_pmix_server_psets_drop()`: every daemon that registers a job with a
+named process set keeps an entry holding a reference to the job, and only
+those two sites let it go. The daemon side once lacked it, so on every
+daemon but the master the job outlived its end for the life of the DVM,
+and its stale entry answered a pset-membership query for a later job of
+the same pset name.
 
 **Multi-node — `contrib/dockerswarm/`.** Most of what is interesting in
 this directory only exists across nodes: a daemon that hosts none of a

@@ -74,6 +74,7 @@ PMIX_CLASS_INSTANCE(prte_filem_base_process_set_t, pmix_list_item_t, process_set
 static void file_set_construct(prte_filem_base_file_set_t *req)
 {
     req->local_target = NULL;
+    req->local_dir = NULL;
     req->local_hint = PRTE_FILEM_HINT_NONE;
 
     req->remote_target = NULL;
@@ -84,6 +85,8 @@ static void file_set_construct(prte_filem_base_file_set_t *req)
 
 static void file_set_destruct(prte_filem_base_file_set_t *req)
 {
+    free(req->local_dir);
+    req->local_dir = NULL;
     if (NULL != req->local_target) {
         free(req->local_target);
         req->local_target = NULL;
@@ -337,39 +340,6 @@ done:
     return ok;
 }
 
-/* Wrap a path for use in a shell command line. The archive commands and
- * the archive listing both go through a shell, and the path came from the
- * user's --preload-files list - a perfectly ordinary "my data.tar.gz"
- * would otherwise be handed to tar as two arguments.
- */
-char *prte_filem_base_shell_quote(const char *path)
-{
-    size_t len = strlen(path);
-    size_t i, j = 0;
-    char *q;
-
-    /* worst case every character is a quote, which costs four bytes */
-    q = (char *) malloc(4 * len + 3);
-    if (NULL == q) {
-        return NULL;
-    }
-    q[j++] = '\'';
-    for (i = 0; i < len; i++) {
-        if ('\'' == path[i]) {
-            /* close the quote, emit an escaped one, reopen */
-            q[j++] = '\'';
-            q[j++] = '\\';
-            q[j++] = '\'';
-            q[j++] = '\'';
-        } else {
-            q[j++] = path[i];
-        }
-    }
-    q[j++] = '\'';
-    q[j] = '\0';
-    return q;
-}
-
 /* Is a directory that is already there one the user may place files in?
  * Their own, or one whose group they belong to - a project directory shared
  * with the rest of a group. */
@@ -602,4 +572,9 @@ int prte_filem_base_none_link_local_files(prte_job_t *jdata, prte_app_context_t 
 {
     PRTE_HIDE_UNUSED_PARAMS(jdata, app);
     return PRTE_SUCCESS;
+}
+
+void prte_filem_base_none_job_complete(const pmix_nspace_t job)
+{
+    PRTE_HIDE_UNUSED_PARAMS(job);
 }

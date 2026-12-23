@@ -52,7 +52,16 @@ due to no DVM being available". See :ref:`label-prun-local-daemon` for
 details.
 
 The connection options below select which of this node's daemons
-``prun`` connects to.
+``prun`` connects to. ``prun`` connects only to a daemon run by its own
+user, or by a user the site allows, unless ``--dvm-user`` names the
+user the DVM runs as: a DVM run by root, as one shared between users
+usually is, is reached only with ``--dvm-user root``.
+
+``prun`` sends its own resource limits (those ``ulimit -a`` shows) with
+the job, and the job's processes run under the lower of those and the
+daemons' own, for each resource: run ``prun`` with the limits the job is
+to have. See :ref:`label-multi-user-dvm` for what this means on a DVM
+shared between users.
 
 Each application context on the command line is separated by a ``:``.
 The options that precede a context's program apply to that context.
@@ -115,6 +124,11 @@ Print version and exit.
 ^^^^^^^^^^^^^^^^^^^
 
 .. include:: /prrte-rst-content/cli-dvm-uri.rst
+
+``--dvm-user <user>``
+^^^^^^^^^^^^^^^^^^^^^
+
+.. include:: /prrte-rst-content/cli-dvm-user.rst
 
 ``--namespace <name>``
 ^^^^^^^^^^^^^^^^^^^^^^

@@ -997,6 +997,84 @@ static bool slice_rendezvous(prte_odls_jcaddy_t *cd)
     return true;
 }
 
+/* A launch message for a job this daemon already holds is a grow
+ * (PMIx_Spawn with PMIX_SPAWN_ADD_TO_NSPACE): it carries the whole job as it
+ * now is, and the ranks from first_rank on are the ones being added.  Those,
+ * and the apps they belong to, join the job object we have - which is the
+ * one our local children, our PMIx registration and everything else here
+ * already point at - and the copy that brought them is dropped.  The procs
+ * are wired to their nodes by the caller, like those of any launch.
+ *
+ * We may have finished with the job already: once the last of its procs here
+ * has gone, state/prted reports that to the master, releases the job's map and
+ * takes the namespace out of our PMIx server, keeping only the object. The
+ * message reaches every daemon, so this is so whether or not any of the new
+ * procs are ours. The job then starts over here, which "rejoined" tells the
+ * caller: it takes the map that came with the message, every proc is wired to
+ * its node again - our registration describes them all, those that have ended
+ * included - and the end of the procs it has here from now on is there to be
+ * reported. */
+static int merge_grow(prte_job_t *jdata, prte_job_t *update, uint32_t first_rank,
+                      bool *rejoined)
+{
+    prte_app_context_t *app;
+    prte_proc_t *pptr;
+    int n, rc;
+
+    *rejoined = PRTE_ATTR_IS_TRUE(&jdata->attributes, PRTE_JOB_TERM_NOTIFIED);
+    if (*rejoined) {
+        if (NULL == update->map) {
+            return PRTE_ERR_BAD_PARAM;
+        }
+        if (NULL != jdata->map) {
+            PMIX_RELEASE(jdata->map);
+        }
+        jdata->map = update->map;
+        update->map = NULL;
+        /* the nodes are counted as the procs are wired to them */
+        jdata->map->num_nodes = 0;
+        for (n = 0; n < jdata->procs->size; n++) {
+            pptr = (prte_proc_t *) pmix_pointer_array_get_item(jdata->procs, n);
+            if (NULL != pptr) {
+                /* the backpointer is borrowed, not retained */
+                pptr->node = NULL;
+            }
+        }
+        prte_remove_attribute(&jdata->attributes, PRTE_JOB_TERM_NOTIFIED);
+    }
+
+    for (n = 0; n < update->apps->size; n++) {
+        app = (prte_app_context_t *) pmix_pointer_array_get_item(update->apps, n);
+        if (NULL == app || NULL != pmix_pointer_array_get_item(jdata->apps, app->idx)) {
+            continue;
+        }
+        PMIX_RETAIN(app);
+        rc = pmix_pointer_array_set_item(jdata->apps, app->idx, app);
+        if (PMIX_SUCCESS != rc) {
+            PMIX_RELEASE(app);
+            return prte_pmix_convert_status(rc);
+        }
+        jdata->num_apps++;
+    }
+    for (n = 0; n < update->procs->size; n++) {
+        pptr = (prte_proc_t *) pmix_pointer_array_get_item(update->procs, n);
+        if (NULL == pptr || pptr->name.rank < first_rank ||
+            NULL != pmix_pointer_array_get_item(jdata->procs, pptr->name.rank)) {
+            continue;
+        }
+        PMIX_RETAIN(pptr);
+        rc = pmix_pointer_array_set_item(jdata->procs, pptr->name.rank, pptr);
+        if (PMIX_SUCCESS != rc) {
+            PMIX_RELEASE(pptr);
+            return prte_pmix_convert_status(rc);
+        }
+    }
+    jdata->num_procs = update->num_procs;
+    prte_set_attribute(&jdata->attributes, PRTE_JOB_GROW_RANK, PRTE_ATTR_LOCAL,
+                       &first_rank, PMIX_UINT32);
+    return PRTE_SUCCESS;
+}
+
 int prte_odls_base_default_construct_child_list(pmix_data_buffer_t *buffer, pmix_nspace_t *job,
                                                 prte_odls_base_fork_local_proc_fn_t fork_local)
 {
@@ -1017,6 +1095,9 @@ int prte_odls_base_default_construct_child_list(pmix_data_buffer_t *buffer, pmix
     pmix_envar_t envt;
     char *tmp;
     prte_job_pack_mode_t mode = PRTE_JOB_PACK_ALL;
+    prte_job_t *existing = NULL;
+    uint32_t grow_rank, *grptr = &grow_rank;
+    bool grow, rejoined = false;
 
     PMIX_OUTPUT_VERBOSE((5, prte_odls_base_framework.framework_output,
                          "%s odls:constructing child list", PRTE_NAME_PRINT(PRTE_PROC_MY_NAME)));
@@ -1069,15 +1150,31 @@ int prte_odls_base_default_construct_child_list(pmix_data_buffer_t *buffer, pmix
             rc = PRTE_ERR_NOT_FOUND;
             goto REPORT_ERROR;
         }
+        /* the job we hold is the one our PMIx server was given when it
+         * launched, should it now be growing */
+        existing = jdata;
         if (NULL == jdata->schizo) {
             prte_show_help_job(jdata, "help-schizo-base.txt", "no-proxy", true,
                                prte_tool_basename, "NULL");
             rc = PRTE_ERR_NOT_FOUND;
             goto REPORT_ERROR;
         }
+    } else if (NULL != (existing = prte_get_job_data_object(jdata->nspace)) &&
+               prte_get_attribute(&jdata->attributes, PRTE_JOB_GROW_RANK,
+                                  (void **) &grptr, PMIX_UINT32)) {
+        /* procs being added to a job we already hold - see merge_grow */
+        rc = merge_grow(existing, jdata, grow_rank, &rejoined);
+        jdata->index = -1;
+        PMIX_RELEASE(jdata);
+        jdata = existing;
+        if (PRTE_SUCCESS != rc) {
+            PRTE_ERROR_LOG(rc);
+            goto REPORT_ERROR;
+        }
     } else {
         /* The launch message is what gives a daemon this job, so the
-         * namespace has to be free.  If it is not, the copy we just unpacked
+         * namespace has to be free - unless the job is growing, above.  If
+         * it is not, the copy we just unpacked
          * - the one holding our procs - is not the one the rest of the launch
          * will find by name: launch_local looks the job up, gets the other
          * copy, sees no local procs and forks nothing, and the job waits
@@ -1093,6 +1190,9 @@ int prte_odls_base_default_construct_child_list(pmix_data_buffer_t *buffer, pmix
         if (NULL == jdata->map) {
             jdata->map = PMIX_NEW(prte_job_map_t);
         }
+        /* it came with the master's count of its nodes, but with none of
+         * them: they are counted as the procs are wired to them */
+        jdata->map->num_nodes = 0;
         /* get the associated schizo module */
         if (NULL != jdata->personality) {
             tmp = PMIx_Argv_join(jdata->personality, ',');
@@ -1113,6 +1213,9 @@ int prte_odls_base_default_construct_child_list(pmix_data_buffer_t *buffer, pmix
             free(tmp);
         }
     }
+
+    /* procs being added to a job that is running - see merge_grow */
+    grow = prte_get_attribute(&jdata->attributes, PRTE_JOB_GROW_RANK, NULL, PMIX_UINT32);
 
     /* unpack the byte object containing any application setup info - there
      * might not be any, so it isn't an error if we don't find things */
@@ -1136,7 +1239,7 @@ int prte_odls_base_default_construct_child_list(pmix_data_buffer_t *buffer, pmix
             rc = PRTE_ERROR;
             goto REPORT_ERROR;
         }
-        if (!prte_pmix_count_fits(&pbuf, ninfo)) {
+        if (!prte_pmix_count_fits_type(&pbuf, ninfo, PMIX_INFO)) {
             ret = PMIX_ERR_BAD_PARAM;
             PMIX_ERROR_LOG(ret);
             PMIX_DATA_BUFFER_DESTRUCT(&pbuf);
@@ -1165,6 +1268,12 @@ int prte_odls_base_default_construct_child_list(pmix_data_buffer_t *buffer, pmix
          * applied in is the value the process ends up with. */
         for (m = ninfo; m > 0; m--) {
             size_t idx = m - 1;
+            /* a job we already hold was given these when it launched, and
+             * still has them: adding them again would apply a prepend or
+             * append twice to the procs it is now adding */
+            if (grow && NULL != existing) {
+                break;
+            }
             pmix_info_t *iptr = &info[idx];
             bool is_unset = (0 == strcmp(iptr->key, PMIX_UNSET_ENVAR));
             bool is_envar = (0 == strcmp(iptr->key, PMIX_SET_ENVAR)
@@ -1213,6 +1322,19 @@ int prte_odls_base_default_construct_child_list(pmix_data_buffer_t *buffer, pmix
         }
     }
 
+    /* A growing job has procs here already, wired to their nodes when they
+     * were launched, and nodes in its map.  Only the procs being added are
+     * wired below, and a node they land on that the job already uses is
+     * already in its map. */
+    if (grow && !PRTE_PROC_IS_MASTER) {
+        for (n = 0; n < jdata->map->nodes->size; n++) {
+            node = (prte_node_t *) pmix_pointer_array_get_item(jdata->map->nodes, n);
+            if (NULL != node) {
+                PRTE_FLAG_SET(node, PRTE_NODE_FLAG_MAPPED);
+            }
+        }
+    }
+
     /* now that the node array in the job map and jdata are completely filled out,
      * we need to "wireup" the procs to their nodes so other utilities can
      * locate them */
@@ -1224,7 +1346,7 @@ int prte_odls_base_default_construct_child_list(pmix_data_buffer_t *buffer, pmix
             /* not ready for use yet */
             continue;
         }
-        if (!PRTE_PROC_IS_MASTER) {
+        if (!PRTE_PROC_IS_MASTER && NULL == pptr->node) {
             /* connect the proc to its node here */
             pmix_output_verbose(5, prte_odls_base_framework.framework_output,
                                 "%s GETTING DAEMON FOR PROC %s WITH PARENT %s",
@@ -1253,10 +1375,16 @@ int prte_odls_base_default_construct_child_list(pmix_data_buffer_t *buffer, pmix
                 jdata->map->num_nodes++;
                 PRTE_FLAG_SET(pptr->node, PRTE_NODE_FLAG_MAPPED);
             }
-            /* add this proc to that node */
+            /* add this proc to that node - a tool's apart, as the master
+             * counted it */
             PMIX_RETAIN(pptr);
             pmix_pointer_array_add(pptr->node->procs, pptr);
-            pptr->node->num_procs++;
+            if (prte_app_is_tool(jdata, (prte_app_context_t *)
+                                 pmix_pointer_array_get_item(jdata->apps, pptr->app_idx))) {
+                pptr->node->num_tool_procs++;
+            } else {
+                pptr->node->num_procs++;
+            }
         }
         /* see if it belongs to us */
         if (pptr->parent == PRTE_PROC_MY_NAME->rank) {
@@ -1292,6 +1420,14 @@ int prte_odls_base_default_construct_child_list(pmix_data_buffer_t *buffer, pmix
         if (NULL != node) {
             PRTE_FLAG_UNSET(node, PRTE_NODE_FLAG_MAPPED);
         }
+    }
+
+    /* our PMIx server holds this job already, so what it is told now is
+     * an update of it - unless we had finished with the job, and it was
+     * told to forget it */
+    if (grow && NULL != existing && !rejoined) {
+        prte_set_bool_attribute(&jdata->attributes, PRTE_JOB_NSPACE_UPDATE,
+                                PRTE_ATTR_LOCAL, true);
     }
 
     /* create the caddy that carries the launch through the
@@ -1795,6 +1931,47 @@ static void kill_batch_fire(int fd, short sd, void *cbdata)
     PMIX_RELEASE(kb);
 }
 
+/* The child has ended, but its launch has yet to report: the fork's worker
+ * thread and the SIGCHLD reaper reach the progress thread by separate paths,
+ * and nothing makes the first arrive first. Until it does nobody can say what
+ * the end means - a child whose exec failed exits too, and would be taken for
+ * a program that ran and returned an error. Keep the tracker, and with it the
+ * reference it holds on the child, for spawn_done to act on. */
+static bool hold_early_exit(prte_wait_tracker_t *t2)
+{
+    if (PRTE_PROC_LAUNCH_IN_FLIGHT != t2->child->launch) {
+        return false;
+    }
+    PMIX_OUTPUT_VERBOSE((5, prte_odls_base_framework.framework_output,
+                         "%s odls:wait_local_proc child %s ended before its launch reported",
+                         PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
+                         PRTE_NAME_PRINT(&t2->child->name)));
+    pmix_list_append(&prte_odls_globals.early_exits, &t2->super);
+    return true;
+}
+
+/* Act on what was held for this child, now that its launch has reported.
+ * Returns whether the child is known to be gone. errmgr/prted hands us a lost
+ * connection as if it were an exit, so there can be two of these - and that
+ * one, which no waitpid registration made, does not mean the process ended. */
+static bool release_early_exits(prte_proc_t *child)
+{
+    prte_wait_tracker_t *t2, *next;
+    bool gone = false;
+
+    PMIX_LIST_FOREACH_SAFE(t2, next, &prte_odls_globals.early_exits, prte_wait_tracker_t)
+    {
+        if (t2->child == child) {
+            pmix_list_remove_item(&prte_odls_globals.early_exits, &t2->super);
+            if (NULL != t2->cbfunc) {
+                gone = true;
+            }
+            prte_odls_base_default_wait_local_proc(-1, 0, t2);
+        }
+    }
+    return gone;
+}
+
 static void spawn_done(int fd, short sd, void *cbdata)
 {
     prte_odls_spawn_result_t *res = (prte_odls_spawn_result_t *) cbdata;
@@ -1823,14 +2000,24 @@ static void spawn_done(int fd, short sd, void *cbdata)
             prte_wait_cb_cancel(child);
         }
         if (PRTE_PROC_STATE_TERMINATED != res->state) {
+            /* from here on the reaper leaves the exit code alone */
+            child->launch = PRTE_PROC_LAUNCH_FAILED;
             child->exit_code = res->rc;
+        } else {
+            child->launch = PRTE_PROC_LAUNCH_UNKNOWN;
         }
         PRTE_ACTIVATE_PROC_STATE(&child->name, res->state);
+        (void) release_early_exits(child);
         PMIX_RELEASE(res);
         return;
     }
 
+    child->launch = PRTE_PROC_LAUNCH_STARTED;
     PRTE_ACTIVATE_PROC_STATE(&child->name, PRTE_PROC_STATE_RUNNING);
+    if (release_early_exits(child)) {
+        /* nothing is left to kill */
+        kill_now = false;
+    }
     if (kill_now) {
         PMIX_OUTPUT_VERBOSE((5, prte_odls_base_framework.framework_output,
                              "%s odls:spawn_done child %s was ordered to die during its launch",
@@ -2353,6 +2540,34 @@ static int spawn_caddy_credentials(prte_odls_spawn_caddy_t *cd, prte_job_t *jobd
     return PRTE_SUCCESS;
 }
 
+/* The resource limits the job's requester asked for, parsed for the child
+ * to apply (see prte_odls_spawn_caddy_t). The spawn checked them, so a
+ * value that will not parse is one no daemon should have been sent: it is
+ * refused, and the job with it, rather than run under limits nobody asked
+ * for. Progress thread only. */
+static int spawn_caddy_rlimits(prte_odls_spawn_caddy_t *cd, prte_job_t *jobdat)
+{
+    char *spec = NULL;
+    int rc;
+
+    if (NULL != cd->rlimits) {
+        free(cd->rlimits);
+        cd->rlimits = NULL;
+    }
+    cd->nrlimits = 0;
+    if (!prte_get_attribute(&jobdat->attributes, PRTE_JOB_RLIMITS, (void **) &spec, PMIX_STRING) ||
+        NULL == spec) {
+        return PRTE_SUCCESS;
+    }
+    rc = prte_rlimits_parse(spec, &cd->rlimits, &cd->nrlimits);
+    if (PRTE_ERR_BAD_PARAM == rc) {
+        prte_show_help_job(jobdat, "help-prte-runtime.txt", "spawn-rlimits-bad", true, spec);
+        rc = PRTE_ERR_SILENT;
+    }
+    free(spec);
+    return rc;
+}
+
 /* Decide whether this child is to be run inside an xterm and, if so,
  * build the command to do it.  "--xterm" is a directive of the job, not of
  * the DVM: a persistent DVM's daemons were started long before the job that
@@ -2448,6 +2663,15 @@ static int spawn_caddy_copy(prte_odls_spawn_caddy_t *dst, prte_odls_spawn_caddy_
         dst->cred_ngids = src->cred_ngids;
         dst->cred_switch = true;
     }
+    if (0 < src->nrlimits) {
+        /* nor one that cannot be held to the limits it was asked for */
+        dst->rlimits = (prte_rlimit_t *) malloc(src->nrlimits * sizeof(prte_rlimit_t));
+        if (NULL == dst->rlimits) {
+            return PRTE_ERR_OUT_OF_RESOURCE;
+        }
+        memcpy(dst->rlimits, src->rlimits, src->nrlimits * sizeof(prte_rlimit_t));
+        dst->nrlimits = src->nrlimits;
+    }
     return PRTE_SUCCESS;
 }
 
@@ -2457,8 +2681,11 @@ static void launch_reset(prte_job_t *jobdat, prte_proc_t *child)
 {
     child->exit_code = 0;
     child->pid = 0;
+    child->launch = PRTE_PROC_LAUNCH_UNKNOWN;
     PRTE_FLAG_UNSET(child, PRTE_PROC_FLAG_WAITPID);
     PRTE_FLAG_UNSET(child, PRTE_PROC_FLAG_KILL_PENDING);
+    /* its next end is its own to report */
+    PRTE_FLAG_UNSET(child, PRTE_PROC_FLAG_TERM_REPORTED);
     /* if we are not forwarding output for this job, then
      * flag iof as complete */
     if (PRTE_FLAG_TEST(jobdat, PRTE_JOB_FLAG_FORWARD_OUTPUT)) {
@@ -2597,7 +2824,8 @@ void prte_odls_base_default_launch_local(int fd, short sd, void *cbdata)
      * (see prte_odls_spawn_caddy_t) - resolved here, past the retries above,
      * which return without passing the cleanup below */
     spawn_caddy_resolve(&proto, jobdat);
-    if (PRTE_SUCCESS != (rc = spawn_caddy_credentials(&proto, jobdat))) {
+    if (PRTE_SUCCESS != (rc = spawn_caddy_credentials(&proto, jobdat)) ||
+        PRTE_SUCCESS != (rc = spawn_caddy_rlimits(&proto, jobdat))) {
         PRTE_ODLS_SET_ERROR(job, rc, UINT_MAX);
         PRTE_ACTIVATE_JOB_STATE(jobdat, PRTE_JOB_STATE_FAILED_TO_LAUNCH);
         goto GETOUT;
@@ -2809,6 +3037,7 @@ void prte_odls_base_default_launch_local(int fd, short sd, void *cbdata)
             /* set the waitpid callback here for thread protection and
              * to ensure we can capture the callback on shortlived apps */
             PRTE_FLAG_SET(child, PRTE_PROC_FLAG_ALIVE);
+            child->launch = PRTE_PROC_LAUNCH_IN_FLIGHT;
             prte_wait_cb(child, prte_odls_base_default_wait_local_proc, NULL);
 
             /* dispatch this child to the next available launch thread */
@@ -2996,10 +3225,25 @@ void prte_odls_base_default_wait_local_proc(int fd, short sd, void *cbdata)
 
     PMIX_ACQUIRE_OBJECT(t2);
 
+    if (hold_early_exit(t2)) {
+        return;
+    }
+
     pmix_output_verbose(5, prte_odls_base_framework.framework_output,
                         "%s odls:wait_local_proc child process %s pid %ld terminated",
                         PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_NAME_PRINT(&proc->name),
                         (long) proc->pid);
+
+    /* The child we forked for a proc that could not be started. Its exit says
+     * nothing the failed launch did not, and its exit code is the reason for
+     * that failure and not a wait status. It is still reported as an abnormal
+     * end: a daemon passes on a failed start by itself only once every local
+     * proc of the job is accounted for, and this is what tells the HNP of one
+     * whose siblings are running. */
+    if (PRTE_PROC_LAUNCH_FAILED == proc->launch) {
+        state = PRTE_PROC_STATE_TERM_NON_ZERO;
+        goto MOVEON;
+    }
 
     /* if the child was previously flagged as dead, then just
      * update its exit status and
@@ -3300,6 +3544,7 @@ int prte_odls_base_default_kill_local_procs(pmix_pointer_array_t *procs,
     int i, j;
     pmix_pointer_array_t procarray, *procptr;
     bool do_cleanup;
+    bool never_launched = false;
     prte_odls_quick_caddy_t *cd;
     struct timespec tp = {0, 250000000};
 
@@ -3400,8 +3645,11 @@ int prte_odls_base_default_kill_local_procs(pmix_pointer_array_t *procs,
                     PRTE_PROC_STATE_INIT == child->state ||
                     PRTE_PROC_STATE_RUNNING == child->state) {
                     /* we can't be sure what happened, but make sure we
-                     * at least have a value that will let us eventually wakeup
+                     * at least have a value that will let us eventually wakeup.
+                     * Note first whether it ran: one that did still has
+                     * output of its own to finish
                      */
+                    never_launched = (PRTE_PROC_STATE_RUNNING != child->state);
                     child->state = PRTE_PROC_STATE_TERMINATED;
                     child->pid = 0;
                     goto CLEANUP;
@@ -3439,11 +3687,17 @@ int prte_odls_base_default_kill_local_procs(pmix_pointer_array_t *procs,
 
         CLEANUP:
             /* the waitpid will never come for a proc that never started, so
-             * report it as having fired - that completes the join, and the
-             * state machine removes the child from our local list
+             * report it as having fired.  Nor will its IOF ever complete: the
+             * kill got here ahead of the launch, so no pipes were opened for
+             * anything to read to their end.  Report that half as well, or
+             * the join never completes, the proc is never counted as
+             * terminated, and its job holds its slots for the life of the DVM
              */
             if (!prte_finalizing) {
                 PRTE_ACTIVATE_PROC_STATE(&child->name, PRTE_PROC_STATE_WAITPID_FIRED);
+                if (never_launched) {
+                    PRTE_ACTIVATE_PROC_STATE(&child->name, PRTE_PROC_STATE_IOF_COMPLETE);
+                }
             }
         }
     }
@@ -3599,6 +3853,7 @@ int prte_odls_base_default_restart_proc(prte_proc_t *child,
     spawn_caddy_resolve(cd, jobdat);
     cd->membind_memattr = membind_resolve(jobdat, app);
     if (PRTE_SUCCESS != (rc = spawn_caddy_credentials(cd, jobdat)) ||
+        PRTE_SUCCESS != (rc = spawn_caddy_rlimits(cd, jobdat)) ||
         PRTE_SUCCESS != (rc = xterm_select(cd, jobdat, child))) {
         child->exit_code = rc;
         PMIX_RELEASE(cd);
@@ -3678,6 +3933,7 @@ int prte_odls_base_default_restart_proc(prte_proc_t *child,
      * would have been decoded down the already-dead path, skipping the
      * sync/exit-status interpretation entirely. */
     PRTE_FLAG_SET(child, PRTE_PROC_FLAG_ALIVE);
+    child->launch = PRTE_PROC_LAUNCH_IN_FLIGHT;
     prte_wait_cb(child, prte_odls_base_default_wait_local_proc, NULL);
 
     PMIX_OUTPUT_VERBOSE((5, prte_odls_base_framework.framework_output, "%s restarting app %s",
@@ -3704,4 +3960,9 @@ CLEANUP:
     }
 
     return rc;
+}
+
+bool prte_odls_base_child_pid_ok(pid_t pid)
+{
+    return 1 < pid && getpid() != pid && getpgrp() != pid;
 }

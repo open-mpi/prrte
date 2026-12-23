@@ -50,6 +50,7 @@
 #include "types.h"
 
 #include "src/mca/errmgr/errmgr.h"
+#include "src/mca/plm/base/plm_private.h"
 #include "src/mca/rmaps/base/base.h"
 #include "src/runtime/prte_globals.h"
 #include "src/runtime/prte_wait.h"
@@ -128,6 +129,28 @@ static void regcbfunc(pmix_status_t status, void *cbdata)
     prte_event_active(&cd->ev, PRTE_EV_WRITE, 1);
 }
 
+/* Nothing waits to hear that PMIx has let go of a proc that had ended */
+static void ended_client_done(pmix_status_t status, void *cbdata)
+{
+    PRTE_HIDE_UNUSED_PARAMS(status, cbdata);
+}
+
+/* how many of the job's procs here have yet to end */
+static int count_unended(prte_job_t *jdata)
+{
+    prte_proc_t *pptr;
+    int i, count = 0;
+
+    for (i = 0; i < prte_local_children->size; i++) {
+        pptr = (prte_proc_t *) pmix_pointer_array_get_item(prte_local_children, i);
+        if (NULL != pptr && PMIX_CHECK_NSPACE(jdata->nspace, pptr->name.nspace) &&
+            PRTE_PROC_STATE_UNTERMINATED > pptr->state) {
+            ++count;
+        }
+    }
+    return count;
+}
+
 /* stuff proc attributes for sending back to a proc. The
  * registration completes asynchronously: a PRTE_SUCCESS return
  * means the provided callback will be invoked (on the PRRTE
@@ -167,8 +190,9 @@ int prte_pmix_server_register_nspace(prte_job_t *jdata,
     pmix_topology_t topo;
     prte_job_t *parent = NULL;
     pmix_data_array_t darray, lparray;
-    bool flag, newpset;
+    bool flag, newpset, rejoined;
     prte_attr_state_t astate;
+    int nlocal;
 
     pmix_output_verbose(2, prte_pmix_server_globals.output,
                         "%s register nspace for %s",
@@ -186,6 +210,12 @@ int prte_pmix_server_register_nspace(prte_job_t *jdata,
         PRTE_ERROR_LOG(PRTE_ERR_NOT_FOUND);
         return PRTE_ERR_NOT_FOUND;
     }
+
+    /* A job that has grown and is not an update of what PMIx holds is one it
+     * is given whole: we either had finished with the job and are taking it
+     * up again, or never held it */
+    rejoined = prte_get_attribute(&jdata->attributes, PRTE_JOB_GROW_RANK, NULL, PMIX_UINT32) &&
+               !PRTE_ATTR_IS_TRUE(&jdata->attributes, PRTE_JOB_NSPACE_UPDATE);
 
     /* setup the info list */
     PMIX_INFO_LIST_START(info);
@@ -337,9 +367,17 @@ int prte_pmix_server_register_nspace(prte_job_t *jdata,
                         nm = PMIX_NEW(prte_namelist_t);
                         PMIX_LOAD_PROCID(&nm->name, pptr->name.nspace, pptr->name.rank);
                         pmix_list_append(&local_procs, &nm->super);
-                        if (PMIX_CHECK_NSPACE(jdata->nspace, pptr->name.nspace)) {
-                            /* Go ahead and register this client.  Handing it no
-                             * callback asks for the blocking form: PMIx runs the
+                        if (PMIX_CHECK_NSPACE(jdata->nspace, pptr->name.nspace) &&
+                            PRTE_PROC_STATE_UNTERMINATED > pptr->state) {
+                            /* Go ahead and register this client.  Not one
+                             * that has already ended: that happens only when
+                             * a running job is registered again because it
+                             * grew, and PMIx has already been told this rank
+                             * is gone - registering it again would bring it
+                             * back as a participant in the job's
+                             * collectives, which would then wait for it.
+                             *
+                             * Handing it no callback asks for the blocking form: PMIx runs the
                              * registration on its own progress thread and returns
                              * here when it is done, so the status below is the
                              * registration's own and the rank is on record before
@@ -390,6 +428,24 @@ int prte_pmix_server_register_nspace(prte_job_t *jdata,
                                 rc = prte_pmix_convert_status(ret);
                                 goto errout;
                             }
+                        } else if (rejoined &&
+                                   PMIX_CHECK_NSPACE(jdata->nspace, pptr->name.nspace)) {
+                            /* One that has ended, in a namespace PMIx forgot
+                             * when the last proc here ended and is now being
+                             * given again. It would take a request for this
+                             * proc's data for one that came ahead of the
+                             * proc, and hold it. So let it know the proc and
+                             * then that it has gone, which is what it is told
+                             * of any other. The two and the registration
+                             * below are taken in the order they are made. */
+                            ret = PMIx_server_register_client(&pptr->name, uid, gid,
+                                                              (void*)pptr, NULL, NULL);
+                            if (PMIX_SUCCESS != ret && PMIX_OPERATION_SUCCEEDED != ret) {
+                                PMIX_ERROR_LOG(ret);
+                            } else {
+                                PMIx_server_deregister_client(&pptr->name, ended_client_done,
+                                                              NULL);
+                            }
                         }
                     }
                 }
@@ -427,8 +483,9 @@ int prte_pmix_server_register_nspace(prte_job_t *jdata,
              * field. The extra two are the padding before node->procs -
              * PMIX_NEW does not zero its allocation - so the value the
              * client is told is num_procs with heap garbage in its upper
-             * half. */
-            nodesize = node->num_procs;
+             * half.  Every proc on the node, a tool's too, as it has
+             * always been told. */
+            nodesize = (uint32_t) node->num_procs + (uint32_t) node->num_tool_procs;
             PMIX_INFO_LIST_ADD(ret, iarray, PMIX_NODE_SIZE, &nodesize, PMIX_UINT32);
             /* add local size for this job */
             PMIX_INFO_LIST_ADD(ret, iarray, PMIX_LOCAL_SIZE, &ui32, PMIX_UINT32);
@@ -995,6 +1052,12 @@ int prte_pmix_server_register_nspace(prte_job_t *jdata,
             devarray = NULL;
             if (prte_get_attribute(&pptr->attributes, PRTE_PROC_DEVICE_ID,
                                    (void **) &devarray, PMIX_DATA_ARRAY)) {
+                /* the mapper read the UUIDs from a topology that may be
+                 * another node's - for a proc we host, ours has the right
+                 * ones */
+                if (PRTE_PROC_MY_NAME->rank == node->daemon->name.rank) {
+                    prte_rmaps_base_devices_localize(devarray, prte_hwloc_topology, node->name);
+                }
                 PMIX_INFO_LIST_ADD(ret, pmap, PMIX_DEVICE_ID, devarray, PMIX_DATA_ARRAY);
                 PMIX_DATA_ARRAY_FREE(devarray);
             }
@@ -1043,6 +1106,27 @@ int prte_pmix_server_register_nspace(prte_job_t *jdata,
      * unchecked failure hands PMIx is a registration carrying no info at all
      * - a job whose every job-level key is silently missing, reported to
      * nobody. */
+    /* A job that has grown is registered again with everything it now is,
+     * and PMIx is told that this is an update of the namespace it holds.
+     * Its count of the job's procs here is then the ones still running plus
+     * the ones it is about to be given - a proc that has ended has already
+     * left that count, and would otherwise be waited for. The same goes for
+     * a job we had finished with, though PMIx is given that one anew. */
+    nlocal = rejoined ? count_unended(jdata) : (int) jdata->num_local_procs;
+    if (PRTE_ATTR_IS_TRUE(&jdata->attributes, PRTE_JOB_NSPACE_UPDATE)) {
+#if PRTE_PMIX_NSPACE_UPDATE
+        flag = true;
+        PMIX_INFO_LIST_ADD(ret, info, PMIX_NSPACE_UPDATE, &flag, PMIX_BOOL);
+        if (PMIX_SUCCESS != ret) {
+            PMIX_ERROR_LOG(ret);
+            PMIX_INFO_LIST_RELEASE(info);
+            return prte_pmix_convert_status(ret);
+        }
+        nlocal = count_unended(jdata);
+#endif
+        prte_remove_attribute(&jdata->attributes, PRTE_JOB_NSPACE_UPDATE);
+    }
+
     PMIX_INFO_LIST_CONVERT(ret, info, &darray);
     PMIX_INFO_LIST_RELEASE(info);
     if (PMIX_SUCCESS != ret) {
@@ -1075,7 +1159,7 @@ int prte_pmix_server_register_nspace(prte_job_t *jdata,
      * not wait for us have no reason to keep the job alive for our sake */
     PMIX_RETAIN(jdata);
     cd->jdata = jdata;
-    ret = PMIx_server_register_nspace(pproc.nspace, jdata->num_local_procs,
+    ret = PMIx_server_register_nspace(pproc.nspace, nlocal,
                                       cd->pinfo, cd->ninfo, regcbfunc, cd);
     if (PMIX_SUCCESS != ret) {
         PMIX_ERROR_LOG(ret);
@@ -1131,17 +1215,26 @@ errout:
  * A namespace we hold is also the job's owner's: whatever later asks who a
  * request came from by its namespace - the job a spawn belongs to, the
  * process a data-server request names - takes the joining tool for that
- * job. So uid, the user the tool's PMIx server established for its
- * connection, must be one permitted on the job
- * (prte_pmix_server_job_permitted). A tool refused for that is told the
+ * job, and what it does is done as that job's owner. So uid, the user the
+ * tool's PMIx server established for its connection, must be one that may
+ * act as the job's owner (prte_pmix_server_job_owner_permitted) - being on
+ * the job's access list is not enough. A tool refused for that is told the
  * name exists, as for a rank it may not add, so one that took the name
- * from its environment is connected again under a namespace of its own. */
-int prte_pmix_server_tool_may_join(prte_job_t *jdata, pmix_rank_t rank, uid_t uid)
+ * from its environment is connected again under a namespace of its own.
+ *
+ * The scheduler's namespace is held by the scheduler alone, which holds no
+ * job object here, so no tool may join it under any rank: a request in that
+ * namespace is taken for the scheduler's (prte_pmix_server_is_scheduler). */
+int prte_pmix_server_tool_may_join(const char *nspace, prte_job_t *jdata, pmix_rank_t rank,
+                                   uid_t uid)
 {
     if (PMIX_RANK_VALID <= rank || (pmix_rank_t) INT_MAX < rank) {
         return PRTE_ERR_BAD_PARAM;
     }
-    if (NULL != jdata && !prte_pmix_server_job_permitted(uid, jdata)) {
+    if (prte_pmix_server_scheduler_nspace(nspace)) {
+        return PRTE_EXISTS;
+    }
+    if (NULL != jdata && !prte_pmix_server_job_owner_permitted(uid, jdata)) {
         return PRTE_EXISTS;
     }
     if (NULL == jdata || PRTE_FLAG_TEST(jdata, PRTE_JOB_FLAG_TOOL)) {
@@ -1153,6 +1246,83 @@ int prte_pmix_server_tool_may_join(prte_job_t *jdata, pmix_rank_t rank, uid_t ui
     if (NULL == pmix_pointer_array_get_item(jdata->procs, rank)) {
         return PRTE_EXISTS;
     }
+    return PRTE_SUCCESS;
+}
+
+/* May a connecting tool that named itself take this namespace?  jdata is
+ * the namespace's job, or NULL for one not yet known.  The DVM's own names
+ * - "base@N" - are the DVM's to hand out: a job is given one when its
+ * request arrives but is entered in prte_job_data only when it reaches
+ * INIT, and a tool that took the name meanwhile left the job unable to
+ * register.  So a tool may name itself into that family only to join a job
+ * that is already there; one asking for a name the DVM has not yet handed
+ * out is told it exists, which sends a tool that took the name from its
+ * environment back under a namespace of its own.  A name the DVM assigns
+ * a tool is not asked about. */
+int prte_pmix_server_tool_may_name(const char *nspace, const prte_job_t *jdata)
+{
+    if (NULL == jdata && prte_plm_base_dvm_nspace(nspace)) {
+        return PRTE_EXISTS;
+    }
+    return PRTE_SUCCESS;
+}
+
+/* Record a tool that joins a job we already hold. A tool's namespace may
+ * be shared by several tools of different ranks, connected through any of
+ * the DVM's daemons, and lasts until the last of them departs - so each has
+ * to be counted, or the first to go takes the job with it. One that left
+ * and is back is counted as present again. An application job's processes
+ * are its own: a tool takes the place of one (prte_pmix_server_tool_may_join)
+ * and changes nothing here. The node is where the tool connected, or NULL
+ * if that is not known. */
+int prte_pmix_server_tool_joined(prte_job_t *jdata, const pmix_proc_t *tool, pid_t pid,
+                                 prte_node_t *node)
+{
+    prte_app_context_t *app;
+    prte_proc_t *proc;
+
+    if (!PRTE_FLAG_TEST(jdata, PRTE_JOB_FLAG_TOOL)) {
+        return PRTE_SUCCESS;
+    }
+    if (0 < jdata->num_terminated && jdata->num_terminated == jdata->num_procs) {
+        /* the last of its tools has gone and the job is on its way out:
+         * leave the counts its completion is judged by alone */
+        return PRTE_SUCCESS;
+    }
+    app = (prte_app_context_t *) pmix_pointer_array_get_item(jdata->apps, 0);
+    proc = (prte_proc_t *) pmix_pointer_array_get_item(jdata->procs, tool->rank);
+    if (NULL == proc) {
+        proc = PMIX_NEW(prte_proc_t);
+        if (NULL == proc) {
+            return PRTE_ERR_OUT_OF_RESOURCE;
+        }
+        PMIX_XFER_PROCID(&proc->name, tool);
+        if (PMIX_SUCCESS != pmix_pointer_array_set_item(jdata->procs, tool->rank, proc)) {
+            PMIX_RELEASE(proc);
+            return PRTE_ERR_OUT_OF_RESOURCE;
+        }
+        jdata->num_procs++;
+        if (NULL != app) {
+            app->num_procs++;
+            if (tool->rank < app->first_rank) {
+                app->first_rank = tool->rank;
+            }
+        }
+    } else if (PRTE_FLAG_TEST(proc, PRTE_PROC_FLAG_RECORDED)) {
+        /* its departure was counted (prte_state_base_track_procs) */
+        PRTE_FLAG_UNSET(proc, PRTE_PROC_FLAG_RECORDED);
+        jdata->num_terminated--;
+        if (NULL != app) {
+            app->num_terminated--;
+        }
+    } else {
+        /* already here */
+        return PRTE_SUCCESS;
+    }
+    proc->pid = pid;
+    proc->state = PRTE_PROC_STATE_RUNNING;
+    /* the node backpointer is borrowed, not retained */
+    proc->node = node;
     return PRTE_SUCCESS;
 }
 
@@ -1176,13 +1346,29 @@ int prte_pmix_server_register_tool(prte_pmix_server_req_t *cd)
 
     // see if we already did this
     jdata = prte_get_job_data_object(cd->target.nspace);
-    rc = prte_pmix_server_tool_may_join(jdata, cd->target.rank, cd->uid);
+    rc = prte_pmix_server_tool_may_join(cd->target.nspace, jdata, cd->target.rank, cd->uid);
     if (PRTE_SUCCESS != rc) {
         return rc;
     }
+
+    // find the node it is on - the tool is on our node, and our node is
+    // whichever one carries our own daemon proc. Our vpid is not a subscript
+    // into the node pool: the pool is indexed by node identity, and in a DVM
+    // that has shrunk the two diverge (a departed daemon's vpid is retired,
+    // its node's pool slot is not).
+    node = NULL;
+    dmns = prte_get_job_data_object(PRTE_PROC_MY_NAME->nspace);
+    if (NULL != dmns) {
+        dproc = (prte_proc_t *) pmix_pointer_array_get_item(dmns->procs,
+                                                            PRTE_PROC_MY_NAME->rank);
+        if (NULL != dproc) {
+            node = dproc->node;
+        }
+    }
+
     if (NULL != jdata) {
-        // we did
-        return PRTE_SUCCESS;
+        // we did - but perhaps not for this rank
+        return prte_pmix_server_tool_joined(jdata, &cd->target, cd->pid, node);
     }
 
     /* The tool's rank is its own to choose, and it is not always zero - PMIx
@@ -1254,20 +1440,6 @@ int prte_pmix_server_register_tool(prte_pmix_server_req_t *cd)
         PMIX_RELEASE(proc);
         PMIX_RELEASE(jdata);
         return PRTE_ERR_OUT_OF_RESOURCE;
-    }
-    // find the node it is on - the tool is on our node, and our node is
-    // whichever one carries our own daemon proc. Our vpid is not a subscript
-    // into the node pool: the pool is indexed by node identity, and in a DVM
-    // that has shrunk the two diverge (a departed daemon's vpid is retired,
-    // its node's pool slot is not).
-    node = NULL;
-    dmns = prte_get_job_data_object(PRTE_PROC_MY_NAME->nspace);
-    if (NULL != dmns) {
-        dproc = (prte_proc_t *) pmix_pointer_array_get_item(dmns->procs,
-                                                            PRTE_PROC_MY_NAME->rank);
-        if (NULL != dproc) {
-            node = dproc->node;
-        }
     }
     if (NULL == node) {
         PRTE_ERROR_LOG(PRTE_ERR_NOT_FOUND);

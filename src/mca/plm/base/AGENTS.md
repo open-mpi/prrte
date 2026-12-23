@@ -134,12 +134,35 @@ a shrink's completion marks its targets. The comm failure each exit raises is
 then the errmgr's echo, not a node that died, and an srun whose daemons have
 all gone this way has exited as expected (see `plm/slurm`).
 
+A target that has **not reported** (`rml_uri` still NULL - `ALIVE` says only
+that its launch was recorded) has no address to be told at. `grow_rollback`
+gives up on it instead: it leaves `num_daemons`, its rank is recorded as gone,
+and it is added to `num_reported`. That last is what lets a later grow finish.
+`num_procs` is the span of ranks handed out and never comes down, so the gate
+in `progress_daemons()` is met only if every rank is accounted for - and since
+counting them can be what meets it, `prte_plm_base_grow_target_failed()` runs
+the gate again when another grow is in flight.
+`prte_plm_base_daemon_given_up()` recognizes such a daemon afterwards: the
+WIREUP packer leaves it out, plm/ssh does not start it if it was still queued,
+and the daemon callback ignores a report from it rather than counting it twice.
+What makes such a daemon exit is losing the HNP, so its connection is closed: by
+`grow_rollback` if it has one, and by `prte_oob_tcp_peer_accept()` if it dials
+in later. Waiting for its report would not do - once a later grow's WIREUP has
+gone out, its rank is a gone one inside the tree, and RELM drops what it sends.
+
 A grow whose daemons all came up can fail too: under `--uniform-nodes`,
 `uniform_topology()` refuses a node that may use different cpus, and calls
 `grow_campaign_failed()` with no trigger (`PMIX_RANK_INVALID`), so nothing is
 routed around.
 
 ### When the HNP's routing tree moves
+
+In the HNP `num_daemons` is a count of the daemons there are, and the daemon
+job's `num_procs` is the span of ranks handed out, which goes on including those
+that left. A grow therefore *adds* its new daemons to the first rather than
+copying the second into it: `filem/raw` and the stack-trace collector wait to
+hear from `num_daemons` daemons. Whatever means the span - the nidmap, the
+routing tree, a new daemon's command line - takes `num_procs`.
 
 `setup_virtual_machine` updates `num_daemons` at once, but it recomputes the
 routing tree **only on the DVM's first launch** (`prte_rml_base.n_dmns` still
@@ -148,12 +171,12 @@ be misled. A grow leaves the HNP's tree alone; `state/dvm`'s `vm_ready()`
 recomputes it immediately before the WIREUP xcast, over `num_procs` (the span
 the nidmap hands every daemon - `num_daemons` may have lost a daemon since).
 
-Switching early is a real bug, not a matter of taste. Existing daemons switch
-only when the WIREUP reaches them, and a grow can place one *under* a new
-daemon. With the grown tree in hand early, the HNP forwarded every broadcast
-of the window to new children it could not reach yet, `forward_lost` wrote off
-their subtrees, and the existing daemons in them never got the broadcast - a
-session signal was accepted and never delivered. Nothing in a grow needs the
+Existing daemons switch only when the WIREUP reaches them, and the HNP switches
+with them. With the grown tree in hand early, it forwarded every broadcast of
+the window to new children it could not reach yet, and `forward_lost` wrote off
+their subtrees. A grow could then place an existing daemon *under* a new one -
+it no longer can, see `src/rml/AGENTS.md` - and a session signal to such a
+daemon was accepted and never delivered. Nothing in a grow needs the
 tree early: secondary launches are never tree-spawned, and new daemons report
 to the HNP directly. For the same reason `grow_rollback` sends its
 `PRTE_DAEMON_SHRINK_CMD` **directly** to each started target - a failed grow
@@ -189,6 +212,15 @@ Everything the loop records lands on `daemon->node`, so it checks that
 the proc *has* a node before it starts. `setup_vm` links the two when it
 creates a daemon, so a report naming a rank with no node is a report from
 something we did not launch — a diagnostic, not a segfault in the HNP.
+
+A report that cannot be used fails the launch rather than being used: an
+empty URI or node name (either may unpack as NULL), a compressed topology
+PMIx will not decompress (it can return false without writing the output
+byte object, which is therefore constructed first), and a topology string
+that unpacks as success with no topology. The daemon is marked `RUNNING`
+and alive — and a returning one restored to the daemon count — only after
+its whole report has been read, so a report that fails part way leaves the
+daemon as it was. `test_malformed_daemon_report` sends one of each.
 
 ---
 
@@ -273,6 +305,17 @@ shrunk away), while vpids go only to nodes that get a daemon. And not
 knowing where a tool sits is no reason to make the DVM exit, which is
 what the old `NOT_FOUND` did by falling into the master's `CLEANUP`
 (→ `FORCED_EXIT`).
+
+### What ends the DVM from here, and what does not
+
+The master's `CLEANUP` still activates `FORCED_EXIT` for a message it cannot
+read: a report cut short leaves the rest of its buffer meaningless. A report
+that can be read but names a proc or job the master does not hold
+(`report_unknown()`), and a command with no handler, are logged at verbosity
+1 and dropped, and a message's other entries are still taken: there is no
+state for them to change, and a job can end before its last report arrives.
+`LOCAL_LAUNCH_COMP` reads an entry's pid, state and exit code before it
+looks at the proc, so a dropped entry does not leave the buffer mid-entry.
 
 ### Two handlers that used to live here
 
@@ -399,7 +442,7 @@ reads it.
 
 | Layer | What it reaches |
 |-------|-----------------|
-| [`test/unit/plm`](../../../../test/unit/plm/) | `plm_types.h` code uniqueness, the module vtable, `wrap_args`, `setup_prted_cmd`, the full `prted_append_basic_args` command line, `set_hnp_name`/`create_jobid`, the `UPDATE_PROC_STATE` round trip, and `setup_virtual_machine`'s per-launch accounting (`test_setup_vm`, which builds the global job/node pools by hand as `test/unit/ras` does) |
+| [`test/unit/plm`](../../../../test/unit/plm/) | `plm_types.h` code uniqueness, the module vtable, `wrap_args`, `setup_prted_cmd`, the full `prted_append_basic_args` command line, `set_hnp_name`/`create_jobid`, the `UPDATE_PROC_STATE` round trip, the sender checks on the proc reports (`test_reports_from_host_daemon`), and `setup_virtual_machine`'s per-launch accounting (`test_setup_vm`, which builds the global job/node pools by hand as `test/unit/ras` does) |
 | [`test/offline`](../../../../test/offline/) | `setup_virtual_machine` on the `DO_NOT_LAUNCH` path, across the mapper matrix |
 | [`contrib/dockerswarm`](../../../../contrib/dockerswarm/) | everything that needs daemons to actually come up: tree-spawn, throttling, the `=`-bearing MCA value, alias reconciliation, and a second launch adding a daemon to a running DVM |
 

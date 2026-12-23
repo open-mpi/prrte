@@ -41,10 +41,10 @@ static bool ranks_differ(const pmix_data_array_t* a, const pmix_data_array_t* b)
  * pass of prte_rml_update_ancestors walks past it. Returns false, and sets
  * *why, when this rank must not be inferred dead at all:
  *
- *  - An out-of-range rank. PMIX_RANK_INVALID is the value an ancestor slot
- *    holds when the walk found no living inheritor at all. The bitmap would
- *    refuse that one - it takes an int, and the rank arrives negative - but it
- *    grows to fit any other rank past the daemon count, so neither is marked.
+ *  - An out-of-range rank. PMIX_RANK_INVALID is the value an unfilled slot of
+ *    a rank array holds. The bitmap would refuse that one - it takes an int,
+ *    and the rank arrives negative - but it grows to fit any other rank past
+ *    the daemon count, so neither is marked.
  *
  *  - The root. Rank 0 is every daemon's first ancestor and has no inheritor to
  *    be routed around, which is why update_ancestors starts its walk at index
@@ -102,14 +102,10 @@ prte_rml_ancestry_t prte_rml_reconcile_ancestry(pmix_data_array_t* report,
     // failure knowledge accounts for is not new information.
     //
     // Note what is deliberately NOT done here: the report is not first padded
-    // out to our own length. update_ancestors fills an empty slot with "the
-    // previous ancestor's next inheritor", which is meaningful for a hole in
-    // the middle of a real list and nonsense for a slot invented past its end -
-    // padding a report of [0] (all the HNP sends when it adopts a grandchild
-    // directly) produced [0,2] at radix 2, rank 2 being the root's OTHER child
-    // and no ancestor of ours at all. That reconciled against nothing and
-    // forced the DVM to exit, in exactly the race the notice exists to
-    // settle. A legitimately shorter report is what the tail loop below is for.
+    // out to our own length. A shorter report is a legitimate one - [0] is all
+    // the HNP sends when it adopts a grandchild directly - and says that every
+    // ancestor we count past its end is gone, which is what the tail loop below
+    // reads from it. A slot invented past the end of it says nothing.
     prte_rml_update_ancestors(report);
 
     if (!ranks_differ(report, &prte_rml_base.ancestors)) {
@@ -367,6 +363,9 @@ void prte_rml_recv_failures_notice(
     cnt = 1;
     pmix_data_array_t failed_ranks = PMIX_DATA_ARRAY_STATIC_INIT;
     ret = PMIx_Data_unpack(NULL, buf, &failed_ranks, &cnt, PMIX_DATA_ARRAY);
+    if (PMIX_SUCCESS == ret && !prte_rml_ranks_ok(&failed_ranks)) {
+        ret = PMIX_ERR_BAD_PARAM;
+    }
     if (PMIX_SUCCESS != ret) {
         PMIX_ERROR_LOG(ret);
         PRTE_ACTIVATE_JOB_STATE(NULL, PRTE_JOB_STATE_FORCED_EXIT);
@@ -394,6 +393,9 @@ void prte_rml_recv_failures_notice(
         pmix_data_array_t report = PMIX_DATA_ARRAY_STATIC_INIT;
         cnt = 1;
         ret = PMIx_Data_unpack(NULL, buf, &report, &cnt, PMIX_DATA_ARRAY);
+        if (PMIX_SUCCESS == ret && !prte_rml_ranks_ok(&report)) {
+            ret = PMIX_ERR_BAD_PARAM;
+        }
         if (PMIX_SUCCESS != ret) {
             /* Advisory payload: losing it costs us the early convergence, not
              * the DVM, and the failures above have already been applied. */
@@ -414,6 +416,9 @@ void prte_rml_recv_adoption_notice(
     int cnt = 1;
     pmix_data_array_t report = PMIX_DATA_ARRAY_STATIC_INIT;
     int ret = PMIx_Data_unpack(NULL, buf, &report, &cnt, PMIX_DATA_ARRAY);
+    if (PMIX_SUCCESS == ret && !prte_rml_ranks_ok(&report)) {
+        ret = PMIX_ERR_BAD_PARAM;
+    }
     if (PMIX_SUCCESS != ret) {
         PMIX_ERROR_LOG(ret);
         PRTE_ACTIVATE_JOB_STATE(NULL, PRTE_JOB_STATE_FORCED_EXIT);

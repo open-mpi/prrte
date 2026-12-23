@@ -48,6 +48,7 @@ int prte_util_nidmap_create(pmix_pointer_array_t *pool, pmix_data_buffer_t *buff
     pmix_byte_object_t bo;
     size_t sz;
     pmix_status_t rc;
+    prte_job_t *daemons;
 
     /* pack a flag indicating if the HNP was included in the allocation */
     if (prte_hnp_is_allocated) {
@@ -69,16 +70,15 @@ int prte_util_nidmap_create(pmix_pointer_array_t *pool, pmix_data_buffer_t *buff
      * the same rank space the HNP uses, and so they can identify the holes as
      * permanently-dead ranks to route around (#2491).
      *
-     * The span must cover every vpid we actually pack below. num_daemons is
-     * normally that span, but it can transiently lag the pool: a bootstrap
-     * daemon that departed and rebooted still has its node->daemon entry (so it
-     * is packed), yet num_daemons is not restored until the daemon formally
-     * reports its (re)launch. Encoding num_daemons as the span in that window
-     * would exclude the top vpid, corrupting the receiver's routing tree. So
-     * pre-scan the pool for the highest daemon vpid and use span =
-     * max(num_daemons, highest_vpid + 1) - large enough to cover every packed
-     * daemon while still preserving a top-of-range shrink hole. */
-    span = prte_process_info.num_daemons;
+     * The daemon job's num_procs is that span: it covers every vpid handed
+     * out, and stays put when a daemon leaves. num_daemons is the live count,
+     * so it falls short of the span by however many have left.
+     *
+     * The span must also cover every vpid we actually pack below - one it
+     * excluded would corrupt the receiver's routing tree - so scan the pool
+     * for the highest daemon vpid as well. */
+    daemons = prte_get_job_data_object(PRTE_PROC_MY_NAME->nspace);
+    span = (NULL == daemons) ? prte_process_info.num_daemons : daemons->num_procs;
     for (n = 0; n < pool->size; n++) {
         nptr = (prte_node_t *) pmix_pointer_array_get_item(pool, n);
         if (NULL == nptr || NULL == nptr->daemon) {
@@ -306,6 +306,58 @@ int prte_util_nidmap_create(pmix_pointer_array_t *pool, pmix_data_buffer_t *buff
     return rc;
 }
 
+/* The largest node-pool index, daemon vpid and vpid span a nidmap may name.
+ * Each is used to size an array on the receiver - the node pool, the daemon
+ * job's proc table, the failure bitmaps - and the message says nothing that
+ * bounds them: the sender's node pool may hold far more nodes than carry a
+ * daemon, and its vpid span may hold holes the node list does not mention.
+ * 2^22 is several times the largest machine PRRTE runs on, and caps each of
+ * those arrays at a few tens of MiB. */
+#define PRTE_NIDMAP_INDEX_MAX (1 << 22)
+
+/* Take a string list out of a nidmap byte object.  Uncompressed, PMIx hands
+ * back exactly the bytes sent, which the sender NUL-terminates - but nothing
+ * else does, so check it rather than split past the end.  Compressed, PMIx
+ * terminates what it inflates. */
+static char *nidmap_string(pmix_byte_object_t *pbo, bool compressed)
+{
+    char *raw = NULL;
+    size_t sz;
+
+    if (compressed) {
+        if (!PMIx_Data_decompress((uint8_t *) pbo->bytes, pbo->size, (uint8_t **) &raw, &sz)) {
+            return NULL;
+        }
+        return raw;
+    }
+    if (NULL == pbo->bytes || 0 == pbo->size || '\0' != pbo->bytes[pbo->size - 1]) {
+        return NULL;
+    }
+    raw = (char *) pbo->bytes;
+    pbo->bytes = NULL; // protect the data
+    pbo->size = 0;
+    return raw;
+}
+
+/* How many entries splitting a list on sep would give, without splitting it:
+ * a list with more than a map can hold is refused before it costs a string
+ * per entry.  Counts separators, so it may exceed what the split keeps (which
+ * drops empty fields) but never falls short of it. */
+static size_t nidmap_entries(const char *raw, char sep)
+{
+    size_t n = 1;
+
+    if ('\0' == *raw) {
+        return 0;
+    }
+    for (; '\0' != *raw; raw++) {
+        if (sep == *raw) {
+            ++n;
+        }
+    }
+    return n;
+}
+
 int prte_util_decode_nidmap(pmix_data_buffer_t *buf)
 {
     uint8_t u8;
@@ -316,7 +368,9 @@ int prte_util_decode_nidmap(pmix_data_buffer_t *buf)
     bool compressed;
     size_t sz, isz;
     pmix_byte_object_t pbo;
-    char *raw = NULL, **names = NULL, **aliases = NULL;
+    char **names = NULL, **aliases = NULL;
+    char *rawnames = NULL, *rawaliases = NULL;
+    size_t nvpids;
     char *seen = NULL;
     prte_node_t *nd;
     prte_job_t *daemons;
@@ -362,22 +416,15 @@ int prte_util_decode_nidmap(pmix_data_buffer_t *buf)
         goto cleanup;
     }
 
-    /* if compressed, decompress */
-    if (compressed) {
-        if (!PMIx_Data_decompress((uint8_t *) pbo.bytes, pbo.size, (uint8_t **) &raw, &sz)) {
-            PRTE_ERROR_LOG(PRTE_ERROR);
-            PMIX_BYTE_OBJECT_DESTRUCT(&pbo);
-            rc = PRTE_ERROR;
-            goto cleanup;
-        }
-    } else {
-        raw = (char *) pbo.bytes;
-        pbo.bytes = NULL; // protect the data
-        pbo.size = 0;
-    }
+    /* if compressed, decompress - and hold it unsplit until the vpid list
+     * says how many names a map of this size can hold */
+    rawnames = nidmap_string(&pbo, compressed);
     PMIX_BYTE_OBJECT_DESTRUCT(&pbo);
-    names = PMIx_Argv_split(raw, ',');
-    free(raw);
+    if (NULL == rawnames) {
+        PRTE_ERROR_LOG(PRTE_ERR_BAD_PARAM);
+        rc = PRTE_ERR_BAD_PARAM;
+        goto cleanup;
+    }
 
     /* unpack compression flag for node aliases */
     cnt = 1;
@@ -395,22 +442,14 @@ int prte_util_decode_nidmap(pmix_data_buffer_t *buf)
         goto cleanup;
     }
 
-    /* if compressed, decompress */
-    if (compressed) {
-        if (!PMIx_Data_decompress((uint8_t *) pbo.bytes, pbo.size, (uint8_t **) &raw, &sz)) {
-            PRTE_ERROR_LOG(PRTE_ERROR);
-            PMIX_BYTE_OBJECT_DESTRUCT(&pbo);
-            rc = PRTE_ERROR;
-            goto cleanup;
-        }
-    } else {
-        raw = (char *) pbo.bytes;
-        pbo.bytes = NULL; // protect the data
-        pbo.size = 0;
-    }
+    /* if compressed, decompress - held unsplit, as the names are */
+    rawaliases = nidmap_string(&pbo, compressed);
     PMIX_BYTE_OBJECT_DESTRUCT(&pbo);
-    aliases = PMIx_Argv_split(raw, ';');
-    free(raw);
+    if (NULL == rawaliases) {
+        PRTE_ERROR_LOG(PRTE_ERR_BAD_PARAM);
+        rc = PRTE_ERR_BAD_PARAM;
+        goto cleanup;
+    }
 
     /* unpack compression flag for daemon vpids */
     cnt = 1;
@@ -491,6 +530,22 @@ int prte_util_decode_nidmap(pmix_data_buffer_t *buf)
         goto cleanup;
     }
 
+    /* One name and one alias entry per node, and one vpid per node: a list
+     * holding more entries than there are vpids is not one of ours, and is
+     * refused before it is split into a string per entry.  The vpid span
+     * sizes the daemon tables and failure bitmaps below, so it is bounded
+     * too. */
+    nvpids = (NULL == vpid) ? 0 : sz / sizeof(pmix_rank_t);
+    if (PRTE_NIDMAP_INDEX_MAX < ndmns ||
+        nidmap_entries(rawnames, ',') > nvpids ||
+        nidmap_entries(rawaliases, ';') > nvpids) {
+        PRTE_ERROR_LOG(PRTE_ERR_BAD_PARAM);
+        rc = PRTE_ERR_BAD_PARAM;
+        goto cleanup;
+    }
+    names = PMIx_Argv_split(rawnames, ',');
+    aliases = PMIx_Argv_split(rawaliases, ';');
+
     /* the four arrays are built in lockstep by nidmap_create, so anything
      * shorter than the node-name list means the message is not one of ours -
      * and the loop below indexes all four by the same subscript */
@@ -524,7 +579,11 @@ int prte_util_decode_nidmap(pmix_data_buffer_t *buf)
      * daemons->procs had a hole where odls looks up the parent of every proc
      * in a job, and that daemon launched nothing (#2616). */
     for (n = 0; n < nnodes; n++) {
-        if (0 > ndidx[n]) {
+        /* each index sizes the node pool and each vpid the daemon table, and
+         * a vpid outside the span the message itself declares names no
+         * daemon of this DVM */
+        if (0 > ndidx[n] || PRTE_NIDMAP_INDEX_MAX <= ndidx[n] ||
+            vpid[n] >= ndmns) {
             PRTE_ERROR_LOG(PRTE_ERR_BAD_PARAM);
             rc = PRTE_ERR_BAD_PARAM;
             goto cleanup;
@@ -535,7 +594,12 @@ int prte_util_decode_nidmap(pmix_data_buffer_t *buf)
             nd = PMIX_NEW(prte_node_t);
             nd->name = strdup(names[n]);
             nd->index = ndidx[n];
-            pmix_pointer_array_set_item(prte_node_pool, ndidx[n], nd);
+            if (PMIX_SUCCESS != pmix_pointer_array_set_item(prte_node_pool, ndidx[n], nd)) {
+                PMIX_RELEASE(nd);
+                PRTE_ERROR_LOG(PRTE_ERR_OUT_OF_RESOURCE);
+                rc = PRTE_ERR_OUT_OF_RESOURCE;
+                goto cleanup;
+            }
             /* set the topology - always default to homogeneous
              * as that is the most common scenario. Retain it: the node holds a
              * counted reference so the topology cannot go away underneath it */
@@ -566,8 +630,13 @@ int prte_util_decode_nidmap(pmix_data_buffer_t *buf)
             PMIX_LOAD_PROCID(&proc->name, PRTE_PROC_MY_NAME->nspace, vpid[n]);
             proc->state = PRTE_PROC_STATE_RUNNING;
             PRTE_FLAG_SET(proc, PRTE_PROC_FLAG_ALIVE);
+            if (PMIX_SUCCESS != pmix_pointer_array_set_item(daemons->procs, proc->name.rank, proc)) {
+                PMIX_RELEASE(proc);
+                PRTE_ERROR_LOG(PRTE_ERR_OUT_OF_RESOURCE);
+                rc = PRTE_ERR_OUT_OF_RESOURCE;
+                goto cleanup;
+            }
             daemons->num_procs++;
-            pmix_pointer_array_set_item(daemons->procs, proc->name.rank, proc);
         }
         /* the node backpointer is borrowed, not retained (see
          * prte_proc_destruct) */
@@ -648,6 +717,12 @@ int prte_util_decode_nidmap(pmix_data_buffer_t *buf)
 
 
 cleanup:
+    if (NULL != rawnames) {
+        free(rawnames);
+    }
+    if (NULL != rawaliases) {
+        free(rawaliases);
+    }
     if (NULL != vpid) {
         free(vpid);
     }
@@ -756,7 +831,13 @@ int prte_util_pack_job_catchup(pmix_data_buffer_t *buffer, prte_job_t *exclude)
          * one that did not already know the job (the decoder discards a job
          * it has), and a daemon that was not in the DVM when the job was
          * launched hosts none of its procs.  So the bindings would be
-         * carried to the one place that cannot use them. */
+         * carried to the one place that cannot use them.
+         *
+         * That holds for a daemon started on a node the DVM released and
+         * then took back, only because the release took every proc off the
+         * node (release_node_procs in ras/base): the job's map no longer
+         * places anything there, so nothing here can name the new daemon as
+         * the parent of a proc an earlier one ran. */
         rc = prte_job_pack(buffer, jptr, PRTE_JOB_PACK_NO_CPUSETS);
         if (PRTE_SUCCESS != rc) {
             PRTE_ERROR_LOG(rc);
@@ -812,6 +893,9 @@ int prte_util_decode_job_catchup(pmix_data_buffer_t *buffer)
         if (NULL == jptr->map) {
             jptr->map = PMIX_NEW(prte_job_map_t);
         }
+        /* it came with the master's count of its nodes, but with none of
+         * them: they are counted as the procs are wired to them */
+        jptr->map->num_nodes = 0;
 
         for (v = 0; v < jptr->procs->size; v++) {
             pptr = (prte_proc_t *) pmix_pointer_array_get_item(jptr->procs, v);
@@ -833,10 +917,16 @@ int prte_util_decode_job_catchup(pmix_data_buffer_t *buffer)
                 jptr->map->num_nodes++;
                 PRTE_FLAG_SET(pptr->node, PRTE_NODE_FLAG_MAPPED);
             }
-            /* add this proc to that node */
+            /* add this proc to that node - a tool's apart, as the master
+             * counted it */
             PMIX_RETAIN(pptr);
             pmix_pointer_array_add(pptr->node->procs, pptr);
-            pptr->node->num_procs++;
+            if (prte_app_is_tool(jptr, (prte_app_context_t *)
+                                 pmix_pointer_array_get_item(jptr->apps, pptr->app_idx))) {
+                pptr->node->num_tool_procs++;
+            } else {
+                pptr->node->num_procs++;
+            }
         }
         /* reset the mapped flags */
         for (v = 0; v < jptr->map->nodes->size; v++) {

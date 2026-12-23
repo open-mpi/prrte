@@ -217,7 +217,8 @@ The most intricate file. `prte_grpcomm_xcast()` is just
 
 ### Message flow
 
-1. **Originate (`xcast_nb`).** Any daemon can originate. Builds an `op_t`,
+1. **Originate (`xcast_nb`).** Any daemon can originate, though the master
+   broadcasts only some tags for another daemon (step 3). Builds an `op_t`,
    stashes the (possibly compressed) message and tag, records the optional
    completion callback, thread-shifts to `begin_xcast`.
 2. **`begin_xcast`.** Packs the op and reliably sends it **to the HNP**.
@@ -227,6 +228,24 @@ The most intricate file. `prte_grpcomm_xcast()` is just
    `++op_id_inited` for the tree the broadcast travels — unique and
    monotonic **within that tree**, not across trees. A non-zero op-id
    arriving at the HNP is a bug (`PRTE_ERR_DUPLICATE_MSG`).
+   **Before** numbering it, the HNP decides whether to broadcast it at all
+   (`relay_permitted()`), because step 5 delivers every broadcast as a
+   message from the receiving daemon itself, so this is the one place who
+   asked for it can be told apart. Its own relays go out to any tag.
+   Another daemon's go out only if that daemon is a live one of this DVM (strict
+   namespace, a proc in the daemon job, not in `failed_dmns`), and only to
+   the three tags a daemon originates: `DAEMON` (a job-control command a
+   local tool asked for, `pmix_server_job_ctrl.c`), `MONITOR_REQUEST`
+   (`pmix_server_monitor.c`) and `NOTIFICATION` (`pmix_server_notify.c`,
+   `pmix_server_connect.c`). Every other tag - `WIREUP`, the fault and
+   revival notices, launch, file staging, IOF, the collective releases -
+   only the master broadcasts. **A daemon that starts broadcasting a new
+   tag must add it there.** A refused relay is logged at verbosity 1 and
+   dropped; nothing waits on it, since the originator discarded its op in
+   step 2. It must not be numbered first: a tree retires its ids strictly
+   in order, so an id that never completes holds up every later broadcast.
+   The tag is read with `peek_relay_tag()`, which puts the read pointer
+   back rather than copying a payload that can be a whole modex.
 4. **Forward down the tree** to each routing-tree child, then process
    locally.
 5. **Process locally (`process_msg`).** Decompresses and delivers to
@@ -260,12 +279,14 @@ records both the attempt and why it was withdrawn.
 
 ### Compression, and why the threshold is not a size
 
-`xcast_nb()` compresses the payload **once, at the originator**, via
-`PMIx_Data_compress`; the compressed bytes are what every hop forwards, and
-only the local delivery in `process_msg()` inflates. So the DVM pays one
-deflate and one inflate per daemon, the latter off the forwarding path. The
-`msg_compressed` bool travels beside the byte object so the receiver knows
-which it got.
+`xcast_nb()` compresses the payload **once, at the originator**, in pieces
+(`prte_grpcomm_xcast_compress()`, see "Compressed in pieces" below); the
+compressed bytes are what every hop forwards, and only the local delivery in
+`process_msg()` inflates. So the DVM pays one deflate and one inflate per
+daemon, the latter off the forwarding path. A recovery re-send forwards the
+same compressed bytes - the op holds them until the broadcast completes - so
+nothing is compressed again after a fault. The `msg_compressed` bool travels
+beside the byte object so the receiver knows which it got.
 
 Whether that is worth doing is not a property of the payload's size alone.
 Five quantities decide it, and it is worth naming them before the arithmetic:
@@ -333,6 +354,56 @@ So compression is not marginal here — it is the difference between a
   level, during which the HNP services no RML message, no PMIx connection and no
   tool request. The wire time it buys back is larger, so the trade is right, but
   the cost lands as one stall rather than as evenly spread bandwidth.
+
+### Compressed in pieces
+
+PMIx's compressed blob records its uncompressed length in four bytes, so
+`PMIx_Data_compress` declines an input of 4 GiB or more, and a receiver's
+`PMIx_Data_decompress` refuses a blob claiming more than its
+`pcompress_base_max_size`. A fence release carrying the gathered modex of a
+large job can pass both. So the payload is compressed a piece at a time, each
+no larger than the smaller of 64 MiB and `pcompress_base_max_size` - read from
+PMIx's own parameter, so the two always agree - and what travels is a piece
+list: the payload's length, the number of pieces, and for each a flag and its
+bytes, compressed or as they were. With `msg_compressed` false the byte object
+is the payload itself, as before.
+
+- **A piece that does not shrink travels as it was**, and if no piece shrinks
+  no list is made: the payload goes whole and uncompressed.
+- **The window makes the pieces free.** deflate's window is 32 KB (see the
+  next section), so cutting at 64 MiB loses nothing a single pass would find.
+- **The receiver grows the payload as pieces arrive**, doubling up to the
+  length it records rather than allocating that length first: the length
+  is what the list says, and nothing has yet shown the pieces will make it
+  up. It refuses a list whose pieces do not make up its length, an empty
+  piece, a piece over `PIECE_MAX` once decompressed, a count of more pieces
+  than a third of the list's bytes (a packed piece is at least its flag, a
+  one-byte length and a byte), a length more pieces than it holds could not
+  make up, and a length over the message limit (`prte_oob_tcp_msg_limit()`,
+  so `prte_msg_size_ceiling` at the least). The list is a fraction of the
+  payload, so having passed the limit as a message says nothing about the
+  payload. A refusal is the `failed-to-uncompress` path, as a failed
+  decompress was.
+- **Over 2 GiB the byte object needs PMIx v7.** The piece list - or a payload
+  that went uncompressed - is packed as one `PMIX_BYTE_OBJECT`, and PMIx packs
+  one of 2 GiB or more only from v7 on, which PRRTE requires.
+
+`test_xcast_pieces` in `test/unit/grpcomm` lowers
+`prte_grpcomm_xcast_piece_size` - the test's hook, not a parameter - to hold
+the list to these rules.
+
+**An oversize broadcast is refused at its origin.** Before compressing,
+`prte_grpcomm_xcast_topo()` holds the payload - its uncompressed size, which
+is what every daemon holds to the limit when it restores it - to the limit
+(`prte_oob_tcp_msg_limit()`, see "Message-size bound" in
+[`../rml/oob/AGENTS.md`](../rml/oob/AGENTS.md)) and returns
+`PRTE_ERR_VALUE_OUT_OF_BOUNDS` before anything is sent. The transport
+would refuse it on every hop, but the originator's own copy is delivered
+without the transport, so without this check PMIx's unpack refused it
+there and the DVM force-exited. Refused here, a fence release reaches
+the controller's `abort_fence_op()` path and the fence fails to its
+participants. The few bytes of framing around the payload are not
+counted. `test_xcast_refused_over_limit` drives the refusal.
 
 ### The fence path compresses twice, and that is correct — do not "fix" it
 
@@ -499,7 +570,12 @@ list. Anything that looks an op up or places it must compare **both**:
   ordinary broadcast takes, so keep that case free of the walk.
 
 `test_xcast_tree_identity` (`test/unit/grpcomm`) drives the controller's
-receive and ack paths with one op of each tree held in flight.
+receive and ack paths with one op of each tree held in flight. `test_xcast_relay_origin` drives
+the controller's relay check: what each sender may have broadcast, and that
+a refused relay leaves no gap in the numbering. `test_xcast_ack_awaited`
+drives a relay daemon's ack count: repeated, stranger's and other-namespace
+acks, and the round a repair opens on the routing tree and on the release
+tree.
 
 ### Ordering and fault tolerance
 
@@ -520,6 +596,25 @@ The in-file comments are the real spec — read them. The load-bearing ideas:
   invalidates upward ack-ids, resets `nexpected`, starts new ack rounds,
   and holds replays (`replay_pending_parent`) after a promotion until the
   parent replays in order.
+- **What ends the DVM.** A forward or relay that cannot be read
+  (`forward_unreadable()`), and an undecodable payload or wireup in
+  `process_msg()`, activate `FORCED_EXIT`: the broadcast is lost to this
+  daemon's whole subtree and every later op retires behind it. An ack or a
+  poll that cannot be read is logged and dropped, as one lost with its
+  sender would be. The unpack helpers (`DIRECT_XCAST_UNPACK`) only report;
+  the caller decides.
+- **Who an ack counts from.** The round's id alone says nothing of who
+  sent the ack, so each op also records the daemons its current round
+  awaits (`awaited`): every one it forwarded the op to or polled since the
+  round began (`awaited_add()`, in `forward_payload_to()` and in the fault
+  handler's walk of the children), less every one that has acked
+  (`awaited_take()`). An ack counts only from a daemon of this DVM that the
+  round awaits, and only once; a forward that fails late takes a place off
+  the count only for a daemon still awaited. The record restarts wherever
+  the count does (`forward_op()`, `release_tree_fault()`, the routing
+  repair). It is deliberately **not** "our children now": a grow can move a
+  child under a new daemon without opening a round, and the ack of the
+  forward we sent it before the grow is still owed to us.
 - **`op_id_completed_at_promotion`** stops a promoted daemon wrongly
   assuming its *newly-acquired* subtree finished ops it completed before
   promotion.
@@ -568,7 +663,8 @@ So `forward_payload_to()` and `send_ack_msg()` route their sends through
 *is* the route), and every other tree gets
 `prte_rml_send_payload_direct_cb_nb()` / `prte_rml_send_buffer_direct_cb_nb()`.
 Both fall back to a routed send on their own when contact information is
-missing, so no caller handles "no direct route".
+missing, or when connecting to a peer that is only a lateral link has failed,
+so no caller handles "no direct route".
 
 A peer reached that way and not also a tree neighbour is registered with
 `prte_rml_lateral_register()`. That is about faults, not delivery: losing a
@@ -583,7 +679,10 @@ forward is covered by `forward_lost`, but a link that drops **after** the
 forward landed produces no send completion at all, and the operation then
 waits on an ack that is never coming. The handler re-derives and re-forwards,
 and deliberately concludes nothing about the peer being dead — the RML reached
-it precisely because it decided the loss was not a tree fault.
+it precisely because it decided the loss was not a tree fault. It skips an
+operation held for news of a departure (`awaiting_news`): a dropped link is not
+that news, and a daemon that still counts no children would complete the
+operation having forwarded it nowhere.
 
 **Check this when measuring.** `--prtemca rml_base_verbose 2` names the macro
 each send used; a release-tree forward from a non-controller must appear as
@@ -617,9 +716,10 @@ added here inherits them:
   promoted into a dead ancestor's slot leaves its own slot vacated but alive,
   and its successor must climb into that one too, or that slot's other
   children name a parent that does not list them (#2850). Occupancy is
-  decided top-down — a slot holds the first living daemon of its subtree, in
-  depth-first order, not already holding a slot above it — and both halves
-  are read off that. `test_release_tree` (`test/unit/rml`) brute-forces every
+  decided top-down — a slot holds the lowest living rank of its subtree not
+  already holding a slot above it, the rule the routing tree follows
+  (`radix_slot_holder`, see `src/rml/AGENTS.md`) — and both halves are read off
+  that. `test_release_tree` (`test/unit/rml`) brute-forces every
   failure subset up to 14 daemons, samples larger DVMs, and requires one tree
   rooted at 0 covering exactly the living daemons — run it before believing
   any change here.
@@ -631,23 +731,23 @@ added here inherits them:
   and the ack-request screens are therefore asked only of
   `PRTE_GRPCOMM_TOPO_ROUTING`.
 
-  Even there a grow breaks the ordering: a grown daemon can take over an old
-  one's slot and become its parent, and the grow's WIREUP then arrives
-  through that new parent. The displaced daemon falls back into a slot of its
-  own subtree and displaces *that* slot's holder, so the new parent may just
-  as well be a daemon the child already knows (radix 2, 12 → 14 daemons with
-  1, 5 and 9 departed: 7 goes from 11 to 3). Neither is told apart from a
-  superseded forward by who the sender is, so every forward and every ack
-  carries the daemon span its sender's tree was computed over (`pack_span()`,
-  next to the tree version), and the screen (`from_old_routing_parent()`)
-  passes any sender whose span exceeds ours. The span only grows — vpids are
-  never reused and a departure keeps its slot — so a larger one is always the
-  newer tree. `test_xcast_grow_new_parent` (`test/unit/grpcomm`),
-  `test_grow_reparents_existing_daemon` (`test/unit/rml`) and the dockerswarm
-  cases *"a grow that hands an existing daemon a new parent"* cover it.
+  Even there, the screen does not judge a sender that is ahead of us by a
+  grow. Every forward and every ack carries the daemon span its sender's tree
+  was computed over (`pack_span()`, next to the tree version), and the screen
+  (`from_old_routing_parent()`) passes any sender whose span exceeds ours. The
+  span only grows — vpids are never reused and a departure keeps its slot — so
+  a larger one is always the newer tree. This was written for a grown daemon
+  taking over an existing one's slot, whose children then heard of the grow
+  through a parent they did not know; a grow no longer moves anybody (see "Who
+  holds a slot" in `src/rml/AGENTS.md`). `test_xcast_sender_span`
+  (`test/unit/grpcomm`) covers the screen, `test_grow_keeps_existing_daemons`
+  (`test/unit/rml`) the rule, and the dockerswarm cases *"a grow into a DVM
+  with holes"* that every daemon still hears of a grow.
 - **Ack whoever asked** (`send_ack_to`, `op->upstream`), not whoever this
   daemon's own derivation currently calls its parent. Answering the wrong
   daemon costs nothing; failing to answer the right one hangs the broadcast.
+  If the one that asked has since failed there is nobody to answer, and the
+  ack is dropped: whoever has its place replays the op and is acked for that.
 - **Nobody defers.** `replay_pending_parent` is a routing-tree device; here a
   daemon deferring to a parent that has already replayed waits for a second
   replay that never comes, and strands its subtree. It is also unnecessary: an
@@ -700,11 +800,14 @@ destination. Two consequences are easy to get wrong:
 **A forward that fails synchronously ends the DVM; one that fails
 asynchronously only costs the op that subtree.** `forward_payload_to()`
 force-exits on a non-success return, while `forward_lost()` deliberately
-just drops `nexpected` — the same event, opposite reactions. What makes
-that safe is an invariant that lives in `src/rml`: `update_descendants()`
-replaces any child found in `failed_dmns` with its next living descendant,
-and it runs *after* `prte_rml_repair_routing_tree()` has marked the new
-failures — so a rank in `prte_rml_base.children` is never one
+just drops `nexpected` — the same event, opposite reactions. (Except for
+`PRTE_ERR_COMM_FAILURE`: the connection dropped or could not be made, and that
+is about to be reported, so the op is left as it is for the repair, which counts the children
+again and replays to the lost one's descendants. Dropping the child first could
+complete the op and leave the repair nothing to replay.) What makes
+that safe is an invariant that lives in `src/rml`: the child array names only
+living daemons, `prte_rml_repair_routing_tree()` rebuilding it *after* it has
+marked the new failures — so a rank in `prte_rml_base.children` is never one
 `prte_rml_is_node_up()` calls down, and `PRTE_ERR_NODE_DOWN` is not a
 return this loop can actually see. A change on either side of that (a
 child set that can hold a failed rank, or a marking that moves after the
@@ -847,14 +950,29 @@ The rules, and each earns its place:
   nothing, because the tests drove the counter directly instead of through
   the path that has to start it.
 
-- **`PRTE_GRPCOMM_FENCE_GEN_UNKNOWN` is for a daemon a grow added, and only
-  for one.**  It has released none of the earlier rounds, so it cannot claim
-  0 — every daemon that has been present is past it and would drop a 0 as
-  ancient, hanging the fence.  It says it does not know instead, which a
-  receiver takes into whatever round is current.  Safe because a joiner has
+- **`PRTE_GRPCOMM_FENCE_GEN_UNKNOWN` is for a daemon a grow added, and only for
+  one.**  It has released none of the earlier rounds, so it cannot claim 0 —
+  every daemon that has been present is past it and would drop a 0 as ancient,
+  hanging the fence.  It says it does not know instead, which a receiver that
+  has numbers takes into whatever round is current.  Safe because a joiner has
   no earlier round over that signature to have straggled from, so its first
   contribution cannot be one: the window is **one contribution per signature
   per joiner**, and after its first release it holds a real number.
+
+- **On a daemon that does not know the number, UNKNOWN and a name can be one
+  round.**  Its own participants open a round under UNKNOWN, or a child that
+  joined late with it does, and the next child contributes to the same round by
+  name.  Two trackers would each wait for what the other holds, for good.  So
+  `find_tracker()` matches them: a name is adopted onto the UNKNOWN tracker,
+  and an UNKNOWN contribution joins the named one — the earliest, if there are
+  several.  What it must not match is the child's *next* round (see "The early
+  contribution" below), and it tells by whether the tracker already has the
+  contribution of the slot this one came from: nobody contributes twice to a
+  round.  A daemon that has numbers is unaffected, since two named rounds are
+  never matched.  Our own contribution needs this as much as a child's: it is
+  stamped before it is sent to ourselves, and a child can name the round while
+  it is on its way.  The group collective follows the same rule, and
+  `test_round_matching` gives both every order that matters.
 
 - **Which of the two a daemon is, it is told rather than derives**
   (`prte_grpcomm_fence_note_join()`), on the first wireup it receives, and
@@ -867,11 +985,18 @@ The rules, and each earns its place:
   sufficient on its own either, which is why it is checked on arrival rather
   than only counted; Slurm's `kvs_seq` carries it in both directions for the
   same reason.
-- **The memo is bounded** (`PRTE_GRPCOMM_FENCE_MEMO_MAX`).  Eviction is a
-  graceful loss: that signature returns to the pre-generation behaviour, where
-  a straggler and a new round are indistinguishable.  It does not corrupt
-  anything, and an entry only has to outlive its own fence's in-flight
-  messages.
+- **An entry lives as long as the jobs in its signature.**  The master tells
+  every daemon when a job is over (`PRTE_DAEMON_DVM_CLEANUP_JOB_CMD`), and
+  `prte_grpcomm_job_done()` then drops every entry whose signature names it:
+  no fence over that signature can follow.  A release that arrives after that
+  records nothing if every job in it has ended, since nothing would drop the
+  entry.  Do not put a cap on the table.
+  There was one, of 64, oldest out first, on the reasoning that an entry only
+  has to outlive its own fence's in-flight messages.  It has to outlive the
+  *next* fence too: dropped with that fence under way, it leaves those that
+  have contributed on round k and sends the rest to round 0, and both wait for
+  good.  Sixty-four other multi-node jobs, each fencing once, were enough.
+  The *"a fence outlasts the other jobs' fences"* case drives it.
 
 The other half of this was already in place: `0d9dde1c8a` retires the tracker
 *before* delivering, at both sites, because a client may fence again over the
@@ -1053,7 +1178,12 @@ and payload.
 
 - **Cancel short-circuit** (`#if PRTE_PMIX_HAVE_GROUP_FT`): a
   `PMIX_GROUP_CANCEL` op is not a rollup collective — it routes straight
-  to the HNP via `request_group_cancel()` and returns.
+  to the HNP via `request_group_cancel()` and returns. The HNP acts on it
+  only for `prte_grpcomm_group_cancel_permitted()`: from a live daemon (or
+  itself), and where the construct lists its members, from one hosting a
+  member. A bootstrap, follower or add-members construct builds its
+  membership up as calls arrive, so there the daemon is all there is to
+  check.
 - Otherwise it builds the signature from `grpid` + `procs` (a NULL `procs`
   marks a bootstrap **follower**), scans the directives
   (`prte_grpcomm_group_parse_directives()`), gets-or-creates the tracker,
@@ -1082,6 +1212,22 @@ ID, not by membership. It used to be sorted, and
 `PMIX_GROUP_FINAL_MEMBERSHIP_ORDER` existed only to undo that; both are
 gone.
 
+**The union is indexed, not searched.** Contributions are merged into the
+tracker's `members`/`addmembers` (`prte_grpcomm_merge_procs()`, from
+`get_tracker`), and the release builds the final list from those. Both
+dedupe under `PMIX_CHECK_PROCID`: an empty namespace and a WILDCARD rank
+each match anything, and an entry an incoming WILDCARD matches is widened to
+WILDCARD. The procs come off the wire, and a bootstrap merges once per
+leader, so both used to search the list end to end for every proc. Now a
+`prte_grpcomm_procidx_t` answers "the first entry matched" from four hash
+lookups: `{nspace, rank}`, `{nspace}`, rank, and the first WILDCARD. The
+tracker keeps one per array (`members_idx`, `addmembers_idx`), made at the
+first merge. **Anything that changes those arrays other than through
+`prte_grpcomm_merge_procs()` must drop the index**, or later merges will
+answer from a list that no longer exists. `test_member_merge_matches` runs
+the old loops against the index over random lists drawn from few enough
+names that every kind of match occurs.
+
 **Completion** is `nleaders_reported >= nleaders && nfollowers_reported >=
 nfollowers` for bootstrap, else `nreported >= nexpected` — `>=` rather
 than `==` because a fault can lower `nexpected` under a tracker that has
@@ -1090,6 +1236,18 @@ from answering twice. A bootstrap additionally requires `0 < nleaders`:
 both counts are zero until the first *leader* arrives to supply them, so
 without that guard a tracker created by a follower would satisfy `>= 0` on
 its own and converge on one contribution with an empty membership.
+
+**A leader or follower counts once per proc.** Its contribution carries the
+participant blob its server reported, and `prte_grpcomm_solo_is_new()`
+counts it only if the proc it names has not been counted yet, so a call
+repeated by the same proc does not count twice. A solo call goes up from
+its server alone, so its blob names exactly one proc. A blob naming more
+counts for nothing and notes nobody: no server makes one. A blob naming
+nobody, or one that cannot be read, still counts, because without a list
+its calls cannot be told apart. The procs counted are kept in a hash table
+(`solo_seen`, made on first use, keyed by zero-padded namespace and rank).
+A bootstrap of N leaders and followers counts N of them on the HNP's
+progress thread, and a list searched end to end cost N²/2 comparisons.
 
 **`grp_release` is a continuation, not a wait.** The
 `PMIx_server_register_resources` call used to be waited on with
@@ -1175,8 +1333,9 @@ own copy of a destruct's release after forwarding it, so the daemons below
 can start the next construct of that ID first. Each daemon's
 `grp_release_complete()` replaces any group of the ID in its list rather
 than appending a second, so the destruct after a reuse finds the group
-that is. The PMIx servers screen their own clients' requests against what
-they hold; this is the DVM-wide half (N07).
+that is; and it drops a group once every member's job has ended
+(`prte_pmix_server_job_departed()`). The PMIx servers screen their own
+clients' requests against what they hold; this is the DVM-wide half (N07).
 
 **One group ID, two memberships: every participant fails.** The PMIx
 server checks that the calls *it* collects for one ID name the same
@@ -1259,6 +1418,16 @@ Bootstrap and follower operations are not expired: their calls go to the
 host one at a time, so no server holds anything collecting, and they time
 out by abort as before.
 
+Who an expiry is taken from (`prte_grpcomm_expire_permitted()`, for the
+fence's as well): a request - this one, or the word that a job has ended (see
+"A job that ends") - only on the master, from the master itself or a live
+daemon (`prte_grpcomm_live_daemon()`: the DVM's namespace exactly, a
+proc in the daemon job, not in `failed_dmns`); an order only as a broadcast,
+which reaches the tag as a message from the receiving daemon itself; and
+nothing of any other kind. The releases are taken the same way as
+the order - only as a broadcast (`prte_grpcomm_from_broadcast()`) - since
+only the master's `release_bcast` sends one.
+
 **Fence, connect and disconnect follow the same protocol**, on
 `PRTE_RML_TAG_FENCE_EXPIRE` (`expire_fence_op()`, `note_fence_timed_out()`,
 `prte_grpcomm_fence_expire()`), with two differences. A fence's payload is
@@ -1266,9 +1435,12 @@ the rest of its message, so the participant blobs cannot follow it: they
 travel in the contribution's directives under `PRTE_GRPCOMM_PARTICIPANTS`,
 one byte object of `[known][count][blobs]` (`prte_grpcomm_parts_to_bo()`,
 `prte_grpcomm_parts_merge()`), which `tree_gather_answer()` puts back when
-it rebuilds the directives for its rollup; `pack_fence_info()` leaves the
-server's own `PMIX_LOCAL_PARTICIPANTS` out of the directives it forwards,
-with a shallow copy of the array so an ordinary fence pays no deep copy.
+it rebuilds the directives for its rollup; `prte_grpcomm_fence_pack_info()`
+leaves the server's own `PMIX_LOCAL_PARTICIPANTS` out of the directives it
+forwards, with a shallow copy of the array so an ordinary fence pays no deep
+copy. It also drops any `PRTE_GRPCOMM_PARTICIPANTS` the caller's directives
+brought: the key is not a reserved `pmix.` one, so a client may pass it, and
+the only entry the controller may merge is the one this daemon adds.
 And the order carries the operation, purpose and round, so a daemon whose
 server held nothing (`fence_contribute_nothing()`) contributes to the right
 tracker. These operations return nothing to their callers, so the
@@ -1313,7 +1485,11 @@ application) hung every survivor in `MPI_Finalize`.
 - **Each daemon reports its own terminations up the routing tree**
   (`prte_grpcomm_proc_terminated()`, called from the state machine's
   termination accounting, `PRTE_RML_TAG_FENCE_DEPARTED`), and passes up
-  whatever its children report. The master hears of everything.
+  whatever its children report. The master hears of everything. A notice is
+  taken only from a daemon of this DVM, for a survivable job this daemon
+  holds (every daemon holds each job, its launch message having reached
+  them all), and only for ranks that job has - a rank is a bit, so one
+  past the job would size the bitmap to it.
   `prte_grpcomm_globals.departed` holds one rank bitmap per job.
 - **A rollup short of its count asks who it is still waiting for**
   (`departed_only()` in `grpcomm_fence.c`): a participant is awaited unless it
@@ -1369,7 +1545,7 @@ application) hung every survivor in `MPI_Finalize`.
 - **A job's entry goes when the job does**, swept the next time anything is
   recorded rather than through a teardown hook.
 - **A daemon with nothing left of the job still relays for it.**
-  `state/prted`'s `job_teardown` gives up the job's map when this daemon's
+  `state/prted`'s `track_procs` gives up the job's map when this daemon's
   own share ends, and keeps the job object. `create_dmns()` used to refuse
   a fence over a job with no map on any daemon but the controller, so the
   contribution of every daemon *below* one whose processes had all
@@ -1385,12 +1561,76 @@ application) hung every survivor in `MPI_Finalize`.
   counting the empty node, and depends on the departed set instead. Reproduce
   with `--prtemca rml_base_radix 2` on four nodes, one rank each.
 
-Not covered: the group collective. A construct over a whole namespace has
-the same shape, but whether it may complete without a member is the
-caller's choice (`PMIX_GROUP_FT_COLLECTIVE`), so it needs its own policy
-rather than this one. Covered by `test_fence_departed` in
+Not covered: the group collective, while the job runs on. A construct over a
+whole namespace has the same shape, but whether it may complete without a
+member is the caller's choice (`PMIX_GROUP_FT_COLLECTIVE`), so it needs its
+own policy rather than this one. A job that ends altogether is the next
+section, for both. Covered by `test_fence_departed` in
 `test/unit/grpcomm/test_grpcomm.c`; the multi-daemon case needs the
 dockerswarm harness.
+
+## A job that ends
+
+A job can end with an operation in flight that names it: killed in a fence
+of its own, or gone without joining one that another job is waiting in. No
+daemon sees that by itself - its PMIx server has nothing to hand up, and what
+other daemons sent is already counted - so it is acted on when the master
+says the job is over, which it does to every daemon
+(`PRTE_DAEMON_DVM_CLEANUP_JOB_CMD`, `prte_grpcomm_job_done()`), under
+`prterun` too as long as another job runs. What happens to each tracker that
+names the job depends on who is left in it:
+
+| | |
+|---|---|
+| **nobody** | every daemon drops it, and answers the callbacks the PMIx server gave us - the server keeps a tracker of its own until they are called. The round is **not** counted. Every daemon that holds the tracker does this and none of the others knows of it, so counting it would leave them naming the next group of that name by different numbers. |
+| **another job, in a fence, a connect or a construct** | the master ends it for everyone, by the same release as for a lost daemon: `PMIX_ERR_LOST_CONNECTION`, or `PMIX_GROUP_CONSTRUCT_ABORT` for a construct. |
+| **another job, in a destruct or a fault-tolerant construct** | it goes on without the job, and completes with `PMIX_SUCCESS` when the members that are left have been heard from. The construct reports the job lost, as it does the members on a failed daemon. |
+
+- **A daemon asks; it never ends one by itself.** The master may never have
+  heard of the operation: a relay passes nothing up until its whole subtree
+  is in. So each daemon holding one sends its signature and round to the
+  master (`PRTE_GRPCOMM_ENDED_REQUEST`, on the expiry tags), and the master
+  ends it if its own view agrees that the job is over. It makes itself a
+  tracker for one it does not hold, marked `aborting`, so that the next
+  daemon to ask does not have the release sent again. A daemon that ended its
+  own share would count a round the others may not. The request is sent
+  reliably, because nothing repeats it.
+- **A destruct is not ended early.** The members that are left may not all
+  have called. One that called after the others were answered would open the
+  next round and wait there for them.
+- **What is left is counted by subtree, not by number.** Daemons that hosted
+  only the job that ended are dropped from `dmns`, but may have contributed
+  before it did, so `nreported >= nexpected` could be met by them in place of
+  one still to come. Once `job_ended` is set, `survivors_reported()` asks
+  whether each daemon still in `dmns` has been heard from, by `reported_slots`
+  and `self_reported`. Every daemon does this on the same notice, but not at
+  the same moment; one that is behind waits a little longer.
+- **A bootstrap that names the job is ended, whatever it is**, as for a
+  failed daemon: it counts leaders and followers and cannot tell which are
+  missing. One that is waiting for a leader from the job without knowing its
+  name cannot be recognized, and runs to its timeout.
+- **An operation that starts afterwards.** `get_tracker()` refuses one that
+  could not complete, so its caller is answered `PMIX_ERR_NOT_FOUND`, and a
+  contribution to one from a daemon yet to hear is dropped - that daemon asks
+  for its end when it does. Without this a tracker opened behind the notice
+  would stay for good. The job object outlives the notice, until the PMIx
+  server has let go of the namespace, so its presence says nothing:
+  `prte_grpcomm_job_ended()` reads `PRTE_JOB_FLAG_TERMINATING`, which the
+  notice sets on a daemon and `check_complete` on the master. Once the object
+  has gone the two differ. **On the master, a job with no object has ended**:
+  it holds one for every job and tool from before anyone else is told of it.
+  A daemon may just not have been told, of a tool on another node say, and
+  goes by the names it remembers (`PRTE_MAX_DEPARTED_JOBS`). The master's own
+  list will not do for this: every `prun` is a job that departs, so it forgets
+  sooner than the daemons, and a fault-tolerant construct that a daemon had
+  let start was dropped by the master as naming a job nobody knew.
+- **The notice and a release are not ordered**: a release may travel its own
+  tree. One that arrives after the tracker was dropped finds none, which is
+  what a daemon with no participants sees.
+
+`test_job_ended` covers the decisions, and the *"a job that ends lets go of
+the operations it was in"* case (`jobend.c`) the traffic, at a radix that puts
+a relay between the two jobs and the master.
 
 ## Surviving a daemon failure
 
@@ -1491,6 +1731,28 @@ that name — one past the last generation released here.  `grp_recv` consults
 it so a straggler cannot build a tracker nothing will ever complete or
 delete, and `find_delete_tracker()` records the retired round on every daemon
 a release reaches, tracker or not.
+
+Unlike the fence's, this table **is** capped
+(`PRTE_GRPCOMM_GROUP_MEMO_MAX`), because nothing says when an entry is
+finished with: a group ID belongs to no job, and a later one may use it
+again.  So the least recently used name is dropped for a new one, and that
+name may have an operation under way.  Dropping it has to leave the daemon
+without a number for the name and not back at 0, which would put it in
+another round than the daemons that contributed before the drop.
+`group_gen_floor` keeps the highest count dropped, and once it is set:
+
+- a name with no entry is stamped `UNKNOWN`, as a daemon that joined late
+  stamps one, and `find_tracker()` matches that to a round another daemon
+  names;
+- a round nobody has named when the controller releases it is numbered
+  there, from the floor (`number_round()`) - not when the controller opens
+  it, since a contribution that names it may still be on its way;
+- a release ends a round held here under a *lower* number too
+  (`released_tracker()`), which is what a daemon has if its contribution had
+  not reached the controller when the operation was aborted.
+
+What is lost is that the first operation of a dropped name cannot tell a
+straggler of an earlier one.
 
 The generation rides the wire *inside* the signature
 (`prte_grpcomm_group_signature_t.generation`), unlike the fence's, which sits

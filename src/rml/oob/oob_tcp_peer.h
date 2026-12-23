@@ -77,6 +77,9 @@ typedef struct {
     pmix_list_t addrs;
     prte_oob_tcp_addr_t *active_addr;
     prte_oob_tcp_state_t state;
+    uint64_t epoch;            /**< boot epoch the far end gave in the handshake of the
+                                    connection held, 0 if none: a handshake giving a later one
+                                    is a new instance of the daemon, which may replace it */
     bool established;          /**< did the connection currently held ever reach CONNECTED?
                                     Cleared by prte_oob_tcp_peer_close, so it always describes
                                     the connection being closed.  Separates a connection that
@@ -90,6 +93,10 @@ typedef struct {
                                     may not have started, or may be behind a firewall - from
                                     one that was running and has since gone away, and the two
                                     need opposite advice. */
+    bool no_direct;            /**< we gave up connecting to this peer, and it is not a
+                                    routing-tree neighbour: what would go to it directly goes
+                                    through the tree, until a connection to it comes up.  Main
+                                    progress thread only. */
     int num_retries;
     time_t first_attempt; /**< wall-clock time of the first connection attempt in the current
                                retry sequence; 0 until the first retry is scheduled.  Used to
@@ -112,6 +119,9 @@ typedef struct {
     pmix_list_t send_queue;        /**< list of messages to send */
     prte_oob_tcp_send_t *send_msg; /**< current send in progress */
     prte_oob_tcp_recv_t *recv_msg; /**< current recv in progress */
+    prte_oob_tcp_recv_t *reasm;    /**< a fragmented message whose FRAG_START has come and
+                                        whose last FRAG has not; the next message on the
+                                        connection must be its next FRAG */
     prte_oob_tcp_handshake_t hshake; /**< the peer's reply to a connection WE opened, as far as it
                                           has arrived.  Main progress thread only - the handshake
                                           always runs there - and emptied whenever a new socket is
@@ -121,8 +131,9 @@ typedef struct {
     prte_event_t hs_deadline;  /**< how long a connection WE opened has to finish its
                                     handshake (prte_oob_base.handshake_timeout), the outbound
                                     twin of the conn op's deadline.  Armed when the HELLO goes
-                                    out, disarmed at CONNECTED or when the socket goes.  Main
-                                    progress thread only. */
+                                    out, disarmed at CONNECTED or when the socket goes - except
+                                    to a nack, after which it bounds the wait for the far end's
+                                    own dial.  Main progress thread only. */
     bool hs_deadline_active;
     prte_oob_tcp_msgauth_t msgauth; /**< the keys and sequence numbers this connection's
                                          messages are tagged with - see the type */
@@ -139,6 +150,12 @@ typedef struct {
     char *port;
 } prte_oob_tcp_peer_op_t;
 PMIX_CLASS_DECLARATION(prte_oob_tcp_peer_op_t);
+
+/* Throw away whatever the peer's connection was part way through reading:
+ * the message being read, and a fragmented message being reassembled.  For
+ * a connection that is closed or replaced - nothing part way through the old
+ * stream means anything on a new one. */
+PRTE_EXPORT void prte_oob_tcp_recv_reset(prte_oob_tcp_peer_t *peer);
 
 #define PRTE_ACTIVATE_TCP_CMP_OP(p, cbfunc)                     \
     do {                                                        \

@@ -65,7 +65,11 @@ typedef struct {
     pmix_list_t events;              /**< events for monitoring connections */
     int peer_limit;                  /**< max size of tcp peer cache */
     pmix_list_t peers;               // connection addresses for peers
-    int max_msg_size;                // max size of an OOB msg (in MBytes)
+    size_t max_msg_size;             // max size of an OOB msg (in MBytes), 0 for no limit
+    size_t unpack_ceiling;           // PMIx's bfrops_base_max_unpack_size, in bytes, when
+                                     // set and prte_max_msg_size is not - the limit then
+    size_t msg_ceiling;              // prte_msg_size_ceiling, in bytes: the most the limit
+                                     // can be, whatever else allows - 0 for no ceiling
     
     /* Port specifications */
     int tcp_sndbuf;   /**< socket send buffer size */
@@ -158,6 +162,21 @@ PRTE_EXPORT PMIX_CLASS_DECLARATION(prte_oob_send_t);
  * first if one does not already exist.
  */
 PRTE_EXPORT void prte_oob_base_send_nb(int fd, short args, void *cbdata);
+
+/* Bring the message limit into line with PMIx's unpack ceiling, once PMIx
+ * is up: a daemon unpacks a whole broadcast in one call, so a message the
+ * transport takes but the ceiling refuses would fail only after it had
+ * arrived.  With the deprecated prte_max_msg_size unset, the ceiling is the
+ * limit; set larger than the ceiling, the daemon refuses to start. */
+PRTE_EXPORT int prte_oob_tcp_coordinate_limits(void);
+
+/* The largest message, in bytes, a daemon sends or takes - 0 for no limit:
+ * PMIx's bfrops_base_max_unpack_size, or the deprecated prte_max_msg_size
+ * when that is set, and never more than prte_msg_size_ceiling (see
+ * oob_tcp.c).  A broadcast is held to it at its origin too, since the
+ * originator's own copy never crosses the transport, and its payload is
+ * held to it when it is decompressed. */
+PRTE_EXPORT size_t prte_oob_tcp_msg_limit(void);
 #define PRTE_OOB_SEND(m)                                                                          \
     do {                                                                                          \
         prte_oob_send_t *prte_oob_send_cd;                                                        \

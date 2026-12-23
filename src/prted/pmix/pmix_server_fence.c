@@ -29,6 +29,8 @@
 
 #include "prte_config.h"
 
+#include <string.h>
+
 #ifdef HAVE_UNISTD_H
 #    include <unistd.h>
 #endif
@@ -92,22 +94,53 @@ static void wildcard_reg_complete(pmix_status_t status, void *cbdata)
 static void derived_relfn(void *cbdata);
 static void dmodex_req(int sd, short args, void *cbdata);
 
+/* How many direct-modex requests wait for nspace's job - and, given a
+ * change, that many more or fewer.  The count is the value's pointer in
+ * dmdx_waiting; a namespace none waits for has no entry. */
+static unsigned int dmdx_waiting(const char *nspace, int change)
+{
+    size_t len = strnlen(nspace, PMIX_MAX_NSLEN);
+    void *val = NULL;
+    uintptr_t count = 0;
+
+    if (PMIX_SUCCESS == pmix_hash_table_get_value_ptr(&prte_pmix_server_globals.dmdx_waiting,
+                                                      nspace, len, &val)) {
+        count = (uintptr_t) val;
+    }
+    if (0 == change) {
+        return (unsigned int) count;
+    }
+    if (0 > change && count < (uintptr_t) -change) {
+        count = 0;
+    } else {
+        count = (uintptr_t) ((intptr_t) count + change);
+    }
+    if (0 == count) {
+        (void) pmix_hash_table_remove_value_ptr(&prte_pmix_server_globals.dmdx_waiting,
+                                                nspace, len);
+    } else if (PMIX_SUCCESS !=
+               pmix_hash_table_set_value_ptr(&prte_pmix_server_globals.dmdx_waiting,
+                                             nspace, len, (void *) count)) {
+        /* not recorded is as good as not counted - it cannot be decremented
+         * past zero later, so this only lets one more wait */
+        PRTE_ERROR_LOG(PRTE_ERR_OUT_OF_RESOURCE);
+    }
+    return (unsigned int) count;
+}
+
 /* A direct-modex request for a namespace this daemon has not heard of waits
- * for the job on the request's cycle timer, and this is where it wakes: off
- * the array, and back through dmodex_req() from the top, which answers it if
- * the job has arrived (or has come and gone) and puts it back to wait if not.
- * dmodex_req() gives up once it has waited prte_pmix_dmodex_job_wait times. */
+ * for the job on the request's cycle timer, on dmdx_wait_list, and this is
+ * where it wakes: off the list, and back through dmodex_req() from the top,
+ * which answers it if the job has arrived (or has come and gone) and puts it
+ * back to wait if not.  dmodex_req() gives up once it has waited
+ * prte_pmix_dmodex_job_wait times. */
 static void dmodex_job_recheck(int sd, short args, void *cbdata)
 {
     prte_pmix_server_req_t *req = (prte_pmix_server_req_t *) cbdata;
 
     req->cycle_active = false;
-    req->awaiting_job = false;
-    --prte_pmix_server_globals.dmdx_awaiting_job;
-    if (0 <= req->local_index) {
-        pmix_pointer_array_set_item(&prte_pmix_server_globals.local_reqs, req->local_index, NULL);
-        req->local_index = -1;
-    }
+    (void) dmdx_waiting(req->tproc.nspace, -1);
+    pmix_list_remove_item(&prte_pmix_server_globals.dmdx_wait_list, &req->super);
     dmodex_req(sd, args, req);
 }
 
@@ -120,7 +153,7 @@ static void dmodex_req(int sd, short args, void *cbdata)
     int rc, rnum;
     pmix_data_buffer_t *buf;
     pmix_status_t prc = PMIX_ERROR;
-    bool refresh_cache = false;
+    bool refresh_cache = false, ours = false, permitted;
     pmix_value_t *pval;
     PRTE_HIDE_UNUSED_PARAMS(sd, args);
 
@@ -156,7 +189,25 @@ static void dmodex_req(int sd, short args, void *cbdata)
                         PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), refresh_cache ? "TRUE" : "FALSE",
                         (NULL == req->key) ? "NULL" : req->key);
 
-    if (!refresh_cache && NULL != req->key) {
+    /* PMIx checks the requester of a job registered with it, and asks us
+     * about one that is not - which a job still running elsewhere becomes
+     * when the last of its processes here ends. It takes any success of ours
+     * as leave for the requester to have the job's data, so check before
+     * answering. Where we do not know enough of the job to say, we answer
+     * nothing ourselves: the daemon hosting the process decides. */
+    jdata = prte_get_job_data_object(req->tproc.nspace);
+    prc = prte_pmix_server_data_permitted(req->info, req->ninfo, jdata);
+    if (PMIX_ERR_NO_PERMISSIONS == prc) {
+        pmix_output_verbose(2, prte_pmix_server_globals.output,
+                            "%s DMODX REQ FOR %s:%u - REQUESTER NOT PERMITTED",
+                            PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
+                            req->tproc.nspace, req->tproc.rank);
+        goto callback;
+    }
+    permitted = (PMIX_SUCCESS == prc);
+    prc = PMIX_ERROR;
+
+    if (permitted && !refresh_cache && NULL != req->key) {
         /* a race condition exists here because of the thread-shift - it is
          * possible that data for the specified proc arrived while we were
          * waiting to be serviced. In that case, the tracker that would have
@@ -177,8 +228,9 @@ static void dmodex_req(int sd, short args, void *cbdata)
         }
     }
 
-    /* has anyone already requested data for this target? If so,
-     * then the data is already on its way.
+    /* has the same requester already requested data for this target? If so,
+     * then the data is already on its way. Another requester's answer is
+     * not this one's: the hosting daemon decides for each.
      *
      * Compare against the other request's tproc - the proc whose data was
      * asked for.  It must NOT be compared against r->target, which only the
@@ -186,8 +238,15 @@ static void dmodex_req(int sd, short args, void *cbdata)
      * {"", PMIX_RANK_INVALID} for every dmodex request: PMIx_Check_nspace
      * treats an empty nspace as matching anything, so a request for
      * PMIX_RANK_WILDCARD (the job-level data fetch below) would "match" the
-     * first entry in the array, get parked here, and never be answered. */
-    for (rnum = 0; rnum < prte_pmix_server_globals.local_reqs.size; rnum++) {
+     * first entry in the array, get parked here, and never be answered.
+     *
+     * None of this holds for a proc of our own: we asked nobody for its data,
+     * so a request already here for it is no sign of an answer to come. */
+    if (NULL != jdata && PMIX_RANK_VALID > req->tproc.rank) {
+        proct = (prte_proc_t *) pmix_pointer_array_get_item(jdata->procs, req->tproc.rank);
+        ours = (NULL != proct && PRTE_PROC_MY_NAME->rank == proct->parent);
+    }
+    for (rnum = 0; !ours && rnum < prte_pmix_server_globals.local_reqs.size; rnum++) {
         r = (prte_pmix_server_req_t*)pmix_pointer_array_get_item(&prte_pmix_server_globals.local_reqs, rnum);
         if (NULL == r) {
             continue;
@@ -201,23 +260,17 @@ static void dmodex_req(int sd, short args, void *cbdata)
         if (PMIX_NSPACE_INVALID(r->tproc.nspace)) {
             continue;
         }
-        /* ...and not against one waiting for its job to appear.  That one
-         * has asked nobody, so no answer is on its way, and when it does
-         * resolve it may do so locally, answering only itself.  A request
-         * parked behind it was never answered at all. */
-        if (r->awaiting_job) {
-            continue;
-        }
-        if (PMIX_CHECK_PROCID(&r->tproc, &req->tproc)) {
+        if (PMIX_CHECK_PROCID(&r->tproc, &req->tproc) &&
+            prte_pmix_server_same_requester(r->info, r->ninfo, req->info, req->ninfo)) {
             /* save the request in the array until the
              * data is returned */
-            req->local_index = pmix_pointer_array_add(&prte_pmix_server_globals.local_reqs, req);
+            prte_pmix_server_req_track(req, PRTE_PMIX_SERVER_REQ_DMODEX);
             return;
         }
     }
 
     /* lookup who is hosting this proc */
-    if (NULL == (jdata = prte_get_job_data_object(req->tproc.nspace))) {
+    if (NULL == jdata) {
         /* Two very different situations bring us here, and only one of them
          * is worth waiting for.
          *
@@ -254,15 +307,32 @@ static void dmodex_req(int sd, short args, void *cbdata)
          * once a second, for prte_pmix_dmodex_job_wait seconds, and is
          * answered NOT_FOUND after that.  Each waiting request holds memory
          * here and in PMIx, and a namespace that never existed costs the
-         * asker nothing to name, so no more than prte_pmix_dmodex_job_wait_max
-         * wait at once; a new one past that is answered NOT_FOUND now. */
-        if (0 == req->job_waits &&
-            prte_pmix_server_globals.dmdx_job_wait_max <= prte_pmix_server_globals.dmdx_awaiting_job) {
+         * asker nothing to name, so no more than prte_dmodex_wait_max wait
+         * at once for any one namespace, and no more than
+         * PRTE_PMIX_DMDX_MAX_NSPACES namespaces are waited for at once; a
+         * new one past either is answered NOT_FOUND now.  Counted by
+         * namespace, a request for one job is not turned away because
+         * others are waiting for another.  A request already waiting is
+         * held to neither when it comes back round: it was counted when it
+         * began. */
+        if (0 == req->job_waits && 0 == dmdx_waiting(req->tproc.nspace, 0) &&
+            PRTE_PMIX_DMDX_MAX_NSPACES <=
+                pmix_hash_table_get_size(&prte_pmix_server_globals.dmdx_waiting)) {
             pmix_output_verbose(2, prte_pmix_server_globals.output,
-                                "%s DMODX REQ FOR %s:%u - %u ALREADY WAITING FOR THEIR JOBS",
+                                "%s DMODX REQ FOR %s:%u - %d NAMESPACES ALREADY WAITED FOR",
                                 PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
                                 req->tproc.nspace, req->tproc.rank,
-                                prte_pmix_server_globals.dmdx_awaiting_job);
+                                PRTE_PMIX_DMDX_MAX_NSPACES);
+            prc = PMIX_ERR_NOT_FOUND;
+            goto callback;
+        }
+        if (0 == req->job_waits &&
+            prte_pmix_server_globals.dmdx_wait_max <= dmdx_waiting(req->tproc.nspace, 0)) {
+            pmix_output_verbose(2, prte_pmix_server_globals.output,
+                                "%s DMODX REQ FOR %s:%u - %u ALREADY WAITING FOR THAT JOB",
+                                PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
+                                req->tproc.nspace, req->tproc.rank,
+                                dmdx_waiting(req->tproc.nspace, 0));
             prc = PMIX_ERR_NOT_FOUND;
             goto callback;
         }
@@ -278,10 +348,12 @@ static void dmodex_req(int sd, short args, void *cbdata)
             struct timeval tv = {1, 0};
 
             ++req->job_waits;
-            req->awaiting_job = true;
-            ++prte_pmix_server_globals.dmdx_awaiting_job;
-            /* on the array only so that finalize finds the armed timer */
-            req->local_index = pmix_pointer_array_add(&prte_pmix_server_globals.local_reqs, req);
+            (void) dmdx_waiting(req->tproc.nspace, 1);
+            /* not in local_reqs: it has asked nobody, so no answer will
+             * look for it there, and a request for the same target must
+             * not be parked behind it.  On its own list so that finalize
+             * finds the armed timer */
+            pmix_list_append(&prte_pmix_server_globals.dmdx_wait_list, &req->super);
             prte_event_evtimer_set(prte_event_base, &req->cycle, dmodex_job_recheck, req);
             prte_event_evtimer_add(&req->cycle, &tv);
             req->cycle_active = true;
@@ -407,7 +479,7 @@ static void dmodex_req(int sd, short args, void *cbdata)
      * shrink - can still be said to have been placed where it was placed, and
      * that is an answer eager publication would have had in hand.  Requiring
      * a live daemon here would turn it into a failure. */
-    if (!refresh_cache && prte_pmix_server_derivable_key(req->key) &&
+    if (permitted && !refresh_cache && prte_pmix_server_derivable_key(req->key) &&
         /* ...but not a binding we do not hold.  The launch message scatters
          * the cpusets, so a NULL one on a proc we do not host means "never
          * sent", not "not bound", and answering either way would be a
@@ -461,12 +533,25 @@ static void dmodex_req(int sd, short args, void *cbdata)
         goto callback;
     }
 
+    /* Our PMIx server asks us about a proc of our own only when it does not
+     * have that proc connected. If the proc has finalized or terminated, what
+     * was asked for is not coming, and nothing would ever answer a request
+     * left waiting for it. */
+    if (PRTE_PROC_MY_NAME->rank == dmn->name.rank && prte_pmix_server_proc_has_left(proct)) {
+        pmix_output_verbose(2, prte_pmix_server_globals.output,
+                            "%s DMODX REQ FOR %s:%u - PROC HAS LEFT",
+                            PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
+                            req->tproc.nspace, req->tproc.rank);
+        prc = PMIX_ERR_NOT_FOUND;
+        goto callback;
+    }
+
     /* point the request to the daemon that is hosting the
      * target process */
     req->proxy = dmn->name;
     /* track the request so we know the function and cbdata
      * to callback upon completion */
-    req->local_index = pmix_pointer_array_add(&prte_pmix_server_globals.local_reqs, req);
+    prte_pmix_server_req_track(req, PRTE_PMIX_SERVER_REQ_DMODEX);
     pmix_output_verbose(2, prte_pmix_server_globals.output,
                         "%s:%d MY REQ INDEX IS %d FOR KEY %s",
                         __FILE__, __LINE__, req->local_index,

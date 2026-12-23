@@ -46,7 +46,7 @@ static void note_fence_timed_out(prte_grpcomm_fence_t *coll);
 static void report_fence_nonparticipants(prte_grpcomm_fence_t *coll);
 static prte_grpcomm_fence_t* get_tracker(prte_grpcomm_fence_signature_t *sig,
                                          uint32_t generation, uint32_t step,
-                                         bool create);
+                                         int from, bool create);
 static int create_dmns(prte_grpcomm_fence_signature_t *sig,
                        pmix_rank_t **dmns, size_t *ndmns);
 static int fence_sig_pack(pmix_data_buffer_t *bkt,
@@ -63,6 +63,11 @@ static bool fence_sig_same(prte_grpcomm_fence_signature_t *a,
 static void relcb(void *cbdata);
 static void abort_fence_op(prte_grpcomm_fence_t *coll, pmix_status_t st);
 static int pack_epoch_frame(pmix_data_buffer_t *framed, pmix_data_buffer_t *body);
+static prte_grpcomm_fence_t *find_tracker(prte_grpcomm_fence_signature_t *sig,
+                                          uint32_t generation, uint32_t step,
+                                          int from);
+static prte_grpcomm_fence_t *new_tracker(prte_grpcomm_fence_signature_t *sig,
+                                         uint32_t generation, uint32_t step);
 
 
 /* The rollup: gather to the controller, which broadcasts the answer back. */
@@ -252,24 +257,10 @@ void prte_grpcomm_fence_gen_record(prte_grpcomm_fence_signature_t *sig, uint32_t
         return;
     }
 
-    /* Bounded, and evicting the oldest is safe in the way that matters: an
-     * entry only has to outlive the messages still in flight for its own
-     * fence.  Losing one early does not corrupt anything - it returns that
-     * signature to the behaviour this whole mechanism replaced, where a
-     * straggler is indistinguishable from the next round. */
-    while (PRTE_GRPCOMM_FENCE_MEMO_MAX <=
-           pmix_list_get_size(&prte_grpcomm_globals.fence_generations)) {
-        memo = (prte_grpcomm_fence_memo_t *)
-            pmix_list_remove_first(&prte_grpcomm_globals.fence_generations);
-        /* answers NULL for an empty list, and the loop bound is the only
-         * thing claiming this one is not - screen it rather than hand a NULL
-         * to the reference count */
-        if (NULL == memo) {
-            break;
-        }
-        PMIX_RELEASE(memo);
-    }
-
+    /* Kept until a job named in the signature ends - see
+     * prte_grpcomm_fence_gen_purge(). There is no cap: an entry dropped while
+     * its job runs on splits a fence already under way, as those yet to
+     * contribute then name another round than those that have. */
     memo = PMIX_NEW(prte_grpcomm_fence_memo_t);
     if (NULL == memo) {
         return;
@@ -290,6 +281,19 @@ void prte_grpcomm_fence_gen_record(prte_grpcomm_fence_signature_t *sig, uint32_t
     }
     memo->next_generation = gen + 1;
     pmix_list_append(&prte_grpcomm_globals.fence_generations, &memo->super);
+}
+
+void prte_grpcomm_fence_gen_purge(const pmix_nspace_t nspace)
+{
+    prte_grpcomm_fence_memo_t *memo, *next;
+
+    PMIX_LIST_FOREACH_SAFE(memo, next, &prte_grpcomm_globals.fence_generations,
+                           prte_grpcomm_fence_memo_t) {
+        if (prte_grpcomm_procs_name_job(memo->sig->signature, memo->sig->sz, nspace)) {
+            pmix_list_remove_item(&prte_grpcomm_globals.fence_generations, &memo->super);
+            PMIX_RELEASE(memo);
+        }
+    }
 }
 
 /* The generation rides the wire beside the operation, and is checked on
@@ -525,8 +529,8 @@ static void abort_fence_op(prte_grpcomm_fence_t *coll, pmix_status_t st)
  * also carries the operation, its purpose and its round, so that a daemon
  * whose PMIx server held nothing can contribute to the right tracker.
  */
-#define PRTE_FENCE_EXPIRE_REQUEST 0
-#define PRTE_FENCE_EXPIRE_ORDER   1
+#define PRTE_FENCE_EXPIRE_REQUEST PRTE_GRPCOMM_EXPIRE_REQUEST
+#define PRTE_FENCE_EXPIRE_ORDER   PRTE_GRPCOMM_EXPIRE_ORDER
 
 static pmix_status_t send_fence_expire(uint8_t kind, prte_grpcomm_fence_t *coll)
 {
@@ -558,7 +562,12 @@ static pmix_status_t send_fence_expire(uint8_t kind, prte_grpcomm_fence_t *coll)
         PMIX_DATA_BUFFER_RELEASE(buf);
         return PMIX_SUCCESS;
     }
-    PRTE_RML_SEND(rrc, PRTE_PROC_MY_HNP->rank, buf, PRTE_RML_TAG_FENCE_EXPIRE);
+    if (PRTE_GRPCOMM_ENDED_REQUEST == kind) {
+        /* nothing asks again if this one is lost with a daemon on the way */
+        PRTE_RML_RELIABLE_SEND(rrc, PRTE_PROC_MY_HNP->rank, buf, PRTE_RML_TAG_FENCE_EXPIRE);
+    } else {
+        PRTE_RML_SEND(rrc, PRTE_PROC_MY_HNP->rank, buf, PRTE_RML_TAG_FENCE_EXPIRE);
+    }
     if (PRTE_SUCCESS != rrc) {
         PMIX_DATA_BUFFER_RELEASE(buf);
         return prte_pmix_convert_rc(rrc);
@@ -615,6 +624,91 @@ static void note_fence_timed_out(prte_grpcomm_fence_t *coll)
     }
 }
 
+/* has a job taking part in this fence ended - and has every one? */
+static bool fence_job_ended(prte_grpcomm_fence_signature_t *sig, bool *all)
+{
+    bool any = false;
+
+    *all = (0 < sig->sz);
+    prte_grpcomm_procs_ended(sig->signature, sig->sz, &any, all);
+    return any;
+}
+
+void prte_grpcomm_fence_job_done(const pmix_nspace_t nspace)
+{
+    prte_grpcomm_fence_t *coll, *nxt;
+    pmix_status_t rc;
+    bool all;
+
+    PMIX_LIST_FOREACH_SAFE(coll, nxt, &prte_grpcomm_globals.fence_ops, prte_grpcomm_fence_t) {
+        if (!prte_grpcomm_procs_name_job(coll->sig->signature, coll->sig->sz, nspace)) {
+            continue;
+        }
+        if (coll->aborting || (PRTE_PROC_IS_MASTER && coll->converged)) {
+            /* its release is on the way */
+            continue;
+        }
+        (void) fence_job_ended(coll->sig, &all);
+        if (all) {
+            /* Nobody is left to wait for it, and every daemon holding it is
+             * being told the same, so each just lets it go. The PMIx server
+             * holds a tracker of its own until the callback it gave us is
+             * called, though the callers behind it have gone. */
+            pmix_list_remove_item(&prte_grpcomm_globals.fence_ops, &coll->super);
+            if (NULL != coll->cbfunc) {
+                coll->cbfunc(PMIX_ERR_LOST_CONNECTION, NULL, 0, coll->cbdata, NULL, NULL);
+            }
+            PMIX_RELEASE(coll);
+            continue;
+        }
+        /* A job that is still running may be waiting in it, for a contribution
+         * that is not coming. The master ends it, for every daemon - it may
+         * never have heard of it, though, if what we hold has yet to be
+         * passed up, so tell it. */
+        PMIX_OUTPUT_VERBOSE((1, prte_grpcomm_globals.output,
+                             "%s grpcomm:fence ending a fence that job %s was part of",
+                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_JOBID_PRINT(nspace)));
+        if (PRTE_PROC_IS_MASTER) {
+            coll->status = PMIX_ERR_LOST_CONNECTION;
+            abort_fence_op(coll, PMIX_ERR_LOST_CONNECTION);
+            continue;
+        }
+        rc = send_fence_expire(PRTE_GRPCOMM_ENDED_REQUEST, coll);
+        if (PMIX_SUCCESS != rc) {
+            PMIX_ERROR_LOG(rc);
+        }
+    }
+}
+
+/* the master, told that a daemon holds a fence a job of which has ended */
+static void fence_ended_request(prte_grpcomm_fence_signature_t *sig, uint32_t gen)
+{
+    prte_grpcomm_fence_t *coll;
+    bool all;
+
+    /* not if it is news to us, and if they have all ended every daemon drops
+     * it by itself */
+    if (!fence_job_ended(sig, &all) || all) {
+        return;
+    }
+    if (PRTE_GRPCOMM_FENCE_GEN_UNKNOWN == gen) {
+        gen = prte_grpcomm_fence_gen_next(sig);
+    }
+    if (prte_grpcomm_fence_gen_is_stale(sig, gen)) {
+        return;
+    }
+    coll = find_tracker(sig, gen, PRTE_GRPCOMM_FENCE_STEP_ROLLUP, PRTE_GRPCOMM_FROM_ANY);
+    if (NULL == coll) {
+        /* a tracker for the release to find, so that the next daemon to ask
+         * does not have it sent again */
+        coll = new_tracker(sig, gen, PRTE_GRPCOMM_FENCE_STEP_ROLLUP);
+    } else if (coll->aborting || coll->converged) {
+        return;
+    }
+    coll->status = PMIX_ERR_LOST_CONNECTION;
+    abort_fence_op(coll, PMIX_ERR_LOST_CONNECTION);
+}
+
 static void report_fence_nonparticipants(prte_grpcomm_fence_t *coll)
 {
     pmix_proc_t *np = NULL;
@@ -666,7 +760,8 @@ static void fence_contribute_nothing(prte_grpcomm_fence_signature_t *sig,
     size_t ninfo = 2;
     int rrc;
 
-    coll = get_tracker(sig, gen, PRTE_GRPCOMM_FENCE_STEP_ROLLUP, true);
+    coll = get_tracker(sig, gen, PRTE_GRPCOMM_FENCE_STEP_ROLLUP,
+                       PRTE_GRPCOMM_FROM_ANY, true);
     if (NULL == coll || NULL != coll->my_contribution) {
         return;
     }
@@ -768,7 +863,8 @@ static void fence_expire_done(int sd, short args, void *cbdata)
 
     PMIX_ACQUIRE_OBJECT(cd);
     if (PMIX_SUCCESS != cd->status) {
-        coll = get_tracker(cd->sig, cd->gen, PRTE_GRPCOMM_FENCE_STEP_ROLLUP, false);
+        coll = get_tracker(cd->sig, cd->gen, PRTE_GRPCOMM_FENCE_STEP_ROLLUP,
+                           PRTE_GRPCOMM_FROM_ANY, false);
         if (NULL == coll || NULL == coll->my_contribution) {
             fence_contribute_nothing(cd->sig, cd->op, cd->purpose, cd->gen);
         }
@@ -802,7 +898,7 @@ void prte_grpcomm_fence_expire(int status, pmix_proc_t *sender, pmix_data_buffer
     int timeout = 0, rrc;
     int32_t cnt;
     pmix_status_t rc;
-    PRTE_HIDE_UNUSED_PARAMS(status, sender, tag, cbdata);
+    PRTE_HIDE_UNUSED_PARAMS(status, tag, cbdata);
 
     cnt = 1;
     rc = PMIx_Data_unpack(NULL, buffer, &kind, &cnt, PMIX_UINT8);
@@ -812,6 +908,13 @@ void prte_grpcomm_fence_expire(int status, pmix_proc_t *sender, pmix_data_buffer
     }
     if (PMIX_SUCCESS != rc) {
         PMIX_ERROR_LOG(rc);
+        return;
+    }
+    if (!prte_grpcomm_expire_permitted(kind, sender)) {
+        pmix_output_verbose(1, prte_grpcomm_globals.output,
+                            "%s grpcomm:fence expiry of kind %u from %s refused",
+                            PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), (unsigned) kind,
+                            PRTE_NAME_PRINT(sender));
         return;
     }
     rrc = fence_sig_unpack(buffer, &sig);
@@ -829,9 +932,21 @@ void prte_grpcomm_fence_expire(int status, pmix_proc_t *sender, pmix_data_buffer
         return;
     }
 
+    if (PRTE_GRPCOMM_ENDED_REQUEST == kind) {
+        fence_ended_request(sig, gen);
+        PMIX_RELEASE(sig);
+        return;
+    }
+
     if (PRTE_FENCE_EXPIRE_REQUEST == kind) {
-        if (!PRTE_PROC_IS_MASTER || prte_grpcomm_fence_gen_is_stale(sig, gen) ||
-            NULL == (coll = get_tracker(sig, gen, PRTE_GRPCOMM_FENCE_STEP_ROLLUP, true))) {
+        /* asked by a daemon that does not know the round's number: it means
+         * the one we have open, as it does on a contribution */
+        if (PRTE_GRPCOMM_FENCE_GEN_UNKNOWN == gen) {
+            gen = prte_grpcomm_fence_gen_next(sig);
+        }
+        if (prte_grpcomm_fence_gen_is_stale(sig, gen) ||
+            NULL == (coll = get_tracker(sig, gen, PRTE_GRPCOMM_FENCE_STEP_ROLLUP,
+                                        PRTE_GRPCOMM_FROM_ANY, true))) {
             PMIX_RELEASE(sig);
             return;
         }
@@ -846,7 +961,8 @@ void prte_grpcomm_fence_expire(int status, pmix_proc_t *sender, pmix_data_buffer
     }
 
     /* the order: hand up what our server holds, or say it holds nothing */
-    coll = get_tracker(sig, gen, PRTE_GRPCOMM_FENCE_STEP_ROLLUP, false);
+    coll = get_tracker(sig, gen, PRTE_GRPCOMM_FENCE_STEP_ROLLUP,
+                       PRTE_GRPCOMM_FROM_ANY, false);
     if (NULL != coll && NULL != coll->my_contribution) {
         PMIX_RELEASE(sig);
         return;
@@ -1091,7 +1207,8 @@ static bool fence_should_delay(void)
  * server ran out of time, our blob goes in under PRTE_GRPCOMM_PARTICIPANTS.
  * The array is a shallow copy, so the ordinary fence pays for one small
  * allocation of pointers' worth and no deep copy. */
-static pmix_status_t pack_fence_info(pmix_data_buffer_t *relay, prte_pmix_fence_caddy_t *cd)
+pmix_status_t prte_grpcomm_fence_pack_info(pmix_data_buffer_t *relay,
+                                           prte_pmix_fence_caddy_t *cd)
 {
     pmix_info_t *arr = NULL;
     pmix_byte_object_t bo;
@@ -1105,8 +1222,13 @@ static pmix_status_t pack_fence_info(pmix_data_buffer_t *relay, prte_pmix_fence_
     if (NULL == arr) {
         return PMIX_ERR_NOMEM;
     }
+    /* The participants entry is ours alone: the one this daemon adds below
+     * is the only one the controller may merge.  A caller's directives are
+     * forwarded here as they came, and nothing reserves this key against a
+     * client passing one of its own, so drop any it brought. */
     for (n = 0; NULL != cd->info && n < cd->ninfo; n++) {
-        if (!PMIX_CHECK_KEY(&cd->info[n], PMIX_LOCAL_PARTICIPANTS)) {
+        if (!PMIX_CHECK_KEY(&cd->info[n], PMIX_LOCAL_PARTICIPANTS) &&
+            !PMIX_CHECK_KEY(&cd->info[n], PRTE_GRPCOMM_PARTICIPANTS)) {
             memcpy(&arr[k++], &cd->info[n], sizeof(pmix_info_t));
         }
     }
@@ -1171,7 +1293,7 @@ static void fence(int sd, short args, void *cbdata)
      * already found. The fence module is responsible
      * for releasing it upon completion of the collective */
     coll = get_tracker(&sig, prte_grpcomm_fence_gen_next(&sig),
-                       PRTE_GRPCOMM_FENCE_STEP_ROLLUP, true);
+                       PRTE_GRPCOMM_FENCE_STEP_ROLLUP, PRTE_GRPCOMM_FROM_SELF, true);
     if (NULL == coll) {
         st = PMIX_ERR_NOT_FOUND;
         goto done;
@@ -1223,7 +1345,7 @@ static void fence(int sd, short args, void *cbdata)
     }
 
     // pack the info structs
-    rc = pack_fence_info(relay, cd);
+    rc = prte_grpcomm_fence_pack_info(relay, cd);
     if (PMIX_SUCCESS != rc) {
         PMIX_ERROR_LOG(rc);
         PMIX_DATA_BUFFER_RELEASE(relay);
@@ -1369,7 +1491,7 @@ void prte_grpcomm_fence_recv(int status, pmix_proc_t *sender,
     uint32_t stamp;
     struct timeval tv;
     size_t n, ninfo;
-    pmix_status_t st;
+    pmix_status_t st = PMIX_SUCCESS;
     pmix_info_t *info = NULL;
     prte_grpcomm_fence_signature_t *sig = NULL;
     prte_grpcomm_fence_t *coll;
@@ -1471,7 +1593,13 @@ void prte_grpcomm_fence_recv(int status, pmix_proc_t *sender,
      * A sender that named no round is a daemon a grow added, which has not
      * learned this signature's numbering yet.  It joins whatever round we
      * think is current, which is the right answer for a joiner and cannot be
-     * a straggler: it has no earlier round here to have straggled from. */
+     * a straggler: it has no earlier round here to have straggled from.
+     *
+     * We may not know the number either, having joined late ourselves.  Then
+     * it stays UNKNOWN, and find_tracker() matches it to the round somebody
+     * else has named here, or a name that comes later to the tracker it
+     * opens.  Our own contribution takes that path as well, when a child named
+     * the round while it was on its way back to us. */
     if (PRTE_GRPCOMM_FENCE_GEN_UNKNOWN == gen) {
         gen = prte_grpcomm_fence_gen_next(sig);
     }
@@ -1480,7 +1608,7 @@ void prte_grpcomm_fence_recv(int status, pmix_proc_t *sender,
      * aggregate - we are not its parent.  Screened before the lookup, because
      * the lookup creates: a tracker built for a message we then refuse is one
      * nothing else will ever report to. */
-    slot = -1;
+    slot = PRTE_GRPCOMM_FROM_SELF;
     if (sender->rank != PRTE_PROC_MY_NAME->rank) {
         slot = prte_rml_get_subtree_index(sender->rank);
         if (0 > slot) {
@@ -1490,8 +1618,14 @@ void prte_grpcomm_fence_recv(int status, pmix_proc_t *sender,
         }
     }
 
-    if (NULL == (coll = get_tracker(sig, gen, PRTE_GRPCOMM_FENCE_STEP_ROLLUP, true))) {
-        PRTE_ERROR_LOG(PRTE_ERR_NOT_FOUND);
+    if (NULL == (coll = get_tracker(sig, gen, PRTE_GRPCOMM_FENCE_STEP_ROLLUP, slot, true))) {
+        bool all;
+
+        /* a job of it having ended is no error: the daemon this came from
+         * holds the fence, and asks for its end when it is told */
+        if (!fence_job_ended(sig, &all)) {
+            PRTE_ERROR_LOG(PRTE_ERR_NOT_FOUND);
+        }
         PMIX_RELEASE(sig);
         return;
     }
@@ -1533,7 +1667,7 @@ void prte_grpcomm_fence_recv(int status, pmix_proc_t *sender,
         PMIX_ERROR_LOG(rc);
         return;
     }
-    if (!prte_pmix_count_fits(buffer, ninfo)) {
+    if (!prte_pmix_count_fits_type(buffer, ninfo, PMIX_INFO)) {
         rc = PMIX_ERR_BAD_PARAM;
         PMIX_ERROR_LOG(rc);
         return;
@@ -2058,7 +2192,14 @@ void prte_grpcomm_fence_release(int status, pmix_proc_t *sender,
                                        pmix_data_buffer_t *buffer,
                                        prte_rml_tag_t tag, void *cbdata)
 {
-    PRTE_HIDE_UNUSED_PARAMS(status, sender, tag, cbdata);
+    PRTE_HIDE_UNUSED_PARAMS(status, tag, cbdata);
+
+    if (!prte_grpcomm_from_broadcast(sender)) {
+        pmix_output_verbose(1, prte_grpcomm_globals.output,
+                            "%s grpcomm:fence release sent by %s, not broadcast - ignored",
+                            PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_NAME_PRINT(sender));
+        return;
+    }
 
     if (release_should_delay()) {
         /* Hold our own processing back while our children get theirs on time
@@ -2140,29 +2281,26 @@ static void fence_release_process(pmix_data_buffer_t *buffer)
         PMIX_RELEASE(sig);
         return;
     }
-    prte_grpcomm_fence_gen_record(sig, gen);
+    /* ...unless its jobs have all ended: nothing would drop the entry */
+    {
+        bool all;
+
+        (void) fence_job_ended(sig, &all);
+        if (!all) {
+            prte_grpcomm_fence_gen_record(sig, gen);
+        }
+    }
 
     /* Find the round this release ends.  Not an error if there is none - that
      * just means we had no participants in it.
      *
-     * The fallback is for a daemon a grow added.  It did not know this
-     * signature's numbering when it opened its tracker, so that tracker is
-     * filed under UNKNOWN rather than under the round the rest of the DVM
-     * calls this one; the release is the first thing that tells it, so adopt
-     * the number onto it here.  There can only be the one such tracker per
+     * On a daemon that joined late it may be filed under UNKNOWN, if nobody
+     * below it named the round either; the release is then the first thing to
+     * tell it the number.  There can only be the one such tracker per
      * signature: the next round opens with a real number, because recording
      * this release above gave us one. */
-    coll = get_tracker(sig, gen, PRTE_GRPCOMM_FENCE_STEP_ROLLUP, false);
-    if (NULL == coll) {
-        coll = get_tracker(sig, PRTE_GRPCOMM_FENCE_GEN_UNKNOWN,
-                           PRTE_GRPCOMM_FENCE_STEP_ROLLUP, false);
-        if (NULL != coll) {
-            PMIX_OUTPUT_VERBOSE((1, prte_grpcomm_globals.output,
-                                 "%s grpcomm:fence learning that its round is %u",
-                                 PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), (unsigned) gen));
-            coll->generation = gen;
-        }
-    }
+    coll = get_tracker(sig, gen, PRTE_GRPCOMM_FENCE_STEP_ROLLUP,
+                       PRTE_GRPCOMM_FROM_ANY, false);
     if (NULL == coll) {
         PMIX_RELEASE(sig);
         return;
@@ -2219,48 +2357,75 @@ static void fence_release_process(pmix_data_buffer_t *buffer)
     PMIX_RELEASE(sig);
 }
 
-/* Does this tracker have the identity we are looking for?
- *
- * All three parts, and the reason each is here is in the tracker's own
- * definition. Note that the generation is compared exactly, including when
- * it is UNKNOWN: a daemon that has not learned a signature's numbering keeps
- * its work on an UNKNOWN tracker and adopts a real number when a release
- * tells it one - see the note in fence_release(). */
-static bool tracker_matches(prte_grpcomm_fence_t *coll,
-                            prte_grpcomm_fence_signature_t *sig,
-                            uint32_t generation, uint32_t step)
+/* Has this tracker already counted the contribution `from` owes it? */
+static bool from_reported(prte_grpcomm_fence_t *coll, int from)
 {
-    if (coll->generation != generation || coll->step != step) {
+    if (PRTE_GRPCOMM_FROM_ANY == from) {
         return false;
     }
-    return fence_sig_same(sig, coll->sig);
+    if (PRTE_GRPCOMM_FROM_SELF == from) {
+        return coll->self_reported;
+    }
+    return pmix_bitmap_is_set_bit(&coll->reported_slots, from);
 }
 
-static prte_grpcomm_fence_t* get_tracker(prte_grpcomm_fence_signature_t *sig,
-                                         uint32_t generation, uint32_t step,
-                                         bool create)
+/* Find the tracker for this round, if there is one.
+ *
+ * All three parts of a tracker's identity have to agree, and the reason each
+ * is here is in the tracker's own definition - except that a daemon that
+ * joined late does not know a signature's numbering until something tells it.
+ * Its own participants, and the children that joined late with it, open or
+ * reach a round under UNKNOWN, while anybody else reaches the same round by
+ * name.  Taken for two rounds, each would wait for what the other holds, so
+ * they are matched: a name is adopted onto the UNKNOWN tracker, and an UNKNOWN
+ * contribution joins the round that has a name.
+ *
+ * Two rounds can be open at once, a child being released from one and into
+ * the next before its parent is (see the note in fence_recv), so not every
+ * such pair is one round.  What tells is whether the round already has the
+ * contribution of whoever this is for - `from`, a child slot or
+ * PRTE_GRPCOMM_FROM_SELF: nobody contributes twice to a round, so a tracker
+ * that has it is for an earlier one.  PRTE_GRPCOMM_FROM_ANY is for a message
+ * from the controller about the round it has open, or has just released. */
+static prte_grpcomm_fence_t *find_tracker(prte_grpcomm_fence_signature_t *sig,
+                                          uint32_t generation, uint32_t step,
+                                          int from)
 {
-    prte_grpcomm_fence_t *coll;
-    int rc;
+    prte_grpcomm_fence_t *coll, *match = NULL;
 
-    /* search the existing tracker list to see if this already exists */
     PMIX_LIST_FOREACH(coll, &prte_grpcomm_globals.fence_ops, prte_grpcomm_fence_t) {
-        if (tracker_matches(coll, sig, generation, step)) {
-            PMIX_OUTPUT_VERBOSE((1, prte_grpcomm_globals.output,
-                                 "%s grpcomm:base:returning existing collective",
-                                 PRTE_NAME_PRINT(PRTE_PROC_MY_NAME)));
+        if (coll->step != step || !fence_sig_same(sig, coll->sig)) {
+            continue;
+        }
+        if (coll->generation == generation) {
             return coll;
         }
+        if ((PRTE_GRPCOMM_FENCE_GEN_UNKNOWN != generation &&
+             PRTE_GRPCOMM_FENCE_GEN_UNKNOWN != coll->generation) ||
+            from_reported(coll, from)) {
+            continue;
+        }
+        /* the earliest, if an UNKNOWN contribution could join several */
+        if (NULL == match || coll->generation < match->generation) {
+            match = coll;
+        }
     }
-    /* if we get here, then this is a new collective - so create
-     * the tracker for it */
-    if (!create) {
+    if (NULL != match && PRTE_GRPCOMM_FENCE_GEN_UNKNOWN != generation) {
         PMIX_OUTPUT_VERBOSE((1, prte_grpcomm_globals.output,
-                             "%s grpcomm:base: not creating new coll",
-                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME)));
-
-        return NULL;
+                             "%s grpcomm:fence learning that its round is %u",
+                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), (unsigned) generation));
+        match->generation = generation;
     }
+    return match;
+}
+
+/* a tracker for this round, on the list, that knows nothing yet of who is to
+ * contribute to it */
+static prte_grpcomm_fence_t *new_tracker(prte_grpcomm_fence_signature_t *sig,
+                                         uint32_t generation, uint32_t step)
+{
+    prte_grpcomm_fence_t *coll;
+
     coll = PMIX_NEW(prte_grpcomm_fence_t);
     // we have to know the participating procs
     coll->sig = PMIX_NEW(prte_grpcomm_fence_signature_t);
@@ -2275,6 +2440,43 @@ static prte_grpcomm_fence_t* get_tracker(prte_grpcomm_fence_signature_t *sig,
     coll->generation = generation;
     coll->step = step;
     pmix_list_append(&prte_grpcomm_globals.fence_ops, &coll->super);
+    return coll;
+}
+
+static prte_grpcomm_fence_t* get_tracker(prte_grpcomm_fence_signature_t *sig,
+                                         uint32_t generation, uint32_t step,
+                                         int from, bool create)
+{
+    prte_grpcomm_fence_t *coll;
+    bool all;
+    int rc;
+
+    /* search the existing tracker list to see if this already exists */
+    coll = find_tracker(sig, generation, step, from);
+    if (NULL != coll) {
+        PMIX_OUTPUT_VERBOSE((1, prte_grpcomm_globals.output,
+                             "%s grpcomm:base:returning existing collective",
+                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME)));
+        return coll;
+    }
+    /* if we get here, then this is a new collective - so create
+     * the tracker for it */
+    if (!create) {
+        PMIX_OUTPUT_VERBOSE((1, prte_grpcomm_globals.output,
+                             "%s grpcomm:base: not creating new coll",
+                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME)));
+
+        return NULL;
+    }
+    /* Not with a job that has ended: it could not complete, and the word that
+     * the job ended, which ends the operations waiting for it, has been. */
+    if (fence_job_ended(sig, &all)) {
+        PMIX_OUTPUT_VERBOSE((1, prte_grpcomm_globals.output,
+                             "%s grpcomm:fence refused - a job taking part has ended",
+                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME)));
+        return NULL;
+    }
+    coll = new_tracker(sig, generation, step);
 
     /* now get the daemons involved */
     if (PRTE_SUCCESS != (rc = create_dmns(sig, &coll->dmns, &coll->ndmns))) {
@@ -2300,9 +2502,10 @@ static prte_grpcomm_fence_t* get_tracker(prte_grpcomm_fence_signature_t *sig,
 prte_grpcomm_fence_t *prte_grpcomm_fence_get_tracker(prte_grpcomm_fence_signature_t *sig,
                                                             uint32_t generation,
                                                             uint32_t step,
+                                                            int from,
                                                             bool create)
 {
-    return get_tracker(sig, generation, step, create);
+    return get_tracker(sig, generation, step, from, create);
 }
 
 /* Add the daemon hosting each process of a job, once each, to the list -
@@ -2431,7 +2634,7 @@ static int create_dmns(prte_grpcomm_fence_signature_t *sig,
                 continue;
             }
             /* A daemon gives up its map of a job when its own share of the
-             * job ends (state/prted's job_teardown) - but the job goes on
+             * job ends (state/prted's track_procs) - but the job goes on
              * elsewhere, and this daemon still relays the job's collectives
              * for its subtree for as long as it does. Refusing here dropped
              * the contribution of every daemon below one whose processes had
@@ -2587,7 +2790,7 @@ static int fence_sig_unpack(pmix_data_buffer_t *buffer,
     }
     /* a size the unpack's int32_t count cannot hold, or one larger than the
      * message could carry, is a corrupt message rather than a signature */
-    if (!prte_pmix_count_fits(buffer, s->sz)) {
+    if (!prte_pmix_count_fits_type(buffer, s->sz, PMIX_PROC)) {
         PMIX_RELEASE(s);
         return PRTE_ERR_BAD_PARAM;
     }

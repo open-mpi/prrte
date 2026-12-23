@@ -21,6 +21,7 @@
 #include "src/util/pmix_argv.h"
 #include "src/util/pmix_output.h"
 #include "src/util/pmix_printf.h"
+#include "src/util/prte_show_help.h"
 #include "src/mca/errmgr/errmgr.h"
 #include "src/mca/ess/base/base.h"
 #include "src/rml/rml.h"
@@ -32,7 +33,6 @@
 #include "src/rml/oob/oob_tcp_connection.h"
 #include "src/rml/oob/oob_tcp_peer.h"
 
-static prte_oob_tcp_peer_t* process_uri(char *uri);
 
 /* Run a send's completion callback on the main progress thread.
  *
@@ -83,6 +83,7 @@ void prte_oob_base_send_nb(int fd, short args, void *cbdata)
     pmix_proc_t hop;
     int rc;
     char *uri = NULL;
+    size_t limit;
     PRTE_HIDE_UNUSED_PARAMS(fd, args);
 
     PMIX_ACQUIRE_OBJECT(cd);
@@ -95,6 +96,19 @@ void prte_oob_base_send_nb(int fd, short args, void *cbdata)
                         "%s oob:base:send to target %s - attempt %u",
                         PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_NAME_PRINT(&msg->dst),
                         msg->retries);
+
+    /* a message over the limit would only be refused by the daemon that
+     * received it, which closes the connection to do so - refuse it here
+     * instead.  Every daemon of a DVM has the same limit. */
+    limit = prte_oob_tcp_msg_limit();
+    if (0 < limit && NULL != msg->dbuf && msg->dbuf->bytes_used > limit) {
+        prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-oob-tcp.txt", "msg-too-big", true,
+                       PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_NAME_PRINT(&msg->dst),
+                       (unsigned long) msg->dbuf->bytes_used, (unsigned long) limit);
+        msg->status = PRTE_ERR_VALUE_OUT_OF_BOUNDS;
+        PRTE_RML_SEND_COMPLETE(msg);
+        return;
+    }
 
     /* the same test the send made: a direct message is not held to the
      * routing tree's bound (see prte_rml_send_refused) */
@@ -146,7 +160,16 @@ resolve_hop:
         return;
     }
     /* do we know this hop? */
-    if (NULL == (peer = prte_oob_tcp_peer_lookup(&hop))) {
+    peer = prte_oob_tcp_peer_lookup(&hop);
+    if (NULL != peer && msg->direct && peer->no_direct && MCA_OOB_TCP_CONNECTED != peer->state) {
+        /* we have tried to reach it directly and could not, and every attempt
+         * costs what the last one did - so take the tree, as below for a
+         * target we have no address for */
+        msg->direct = false;
+        hop.rank = prte_rml_get_route(msg->dst.rank);
+        goto resolve_hop;
+    }
+    if (NULL == peer) {
         /* if this message is going to the HNP, send it direct */
         if (PRTE_PROC_MY_HNP->rank == msg->dst.rank) {
             hop.rank = PRTE_PROC_MY_HNP->rank;
@@ -159,8 +182,8 @@ resolve_hop:
         /* the macro reports a PMIx status, not a PRRTE error code */
         PRTE_MODEX_RECV_VALUE_OPTIONAL(rc, PMIX_PROC_URI, &hop, (char **) &uri, PMIX_STRING);
         if (PMIX_SUCCESS == rc && NULL != uri) {
-            peer = process_uri(uri);
-            /* process_uri only reads (and temporarily splits) the string - the
+            peer = prte_oob_base_process_uri(uri, &hop);
+            /* prte_oob_base_process_uri only reads (and temporarily splits) the string - the
              * copy the modex handed us is ours to release */
             free(uri);
             uri = NULL;
@@ -193,7 +216,7 @@ resolve_hop:
             char *synth = NULL;
             if (PRTE_SUCCESS == prte_ess_base_bootstrap_peer_uri(hop.rank, &synth)
                 && NULL != synth) {
-                peer = process_uri(synth);
+                peer = prte_oob_base_process_uri(synth, &hop);
                 free(synth);
             }
         }
@@ -572,7 +595,11 @@ static void set_addr(pmix_proc_t *peer, char **uris)
 
 static prte_oob_tcp_peer_t *get_peer(const pmix_proc_t *pr);
 
-static prte_oob_tcp_peer_t* process_uri(char *uri)
+/* Make, or find, the peer `hop` from the contact URI fetched for it.  The
+ * URI names the process it is for, and a URI that names any other is
+ * refused: the peer is made under the name in the URI, so taking it would
+ * file `hop`'s messages under another rank, a wildcard one included. */
+prte_oob_tcp_peer_t *prte_oob_base_process_uri(char *uri, const pmix_proc_t *hop)
 {
     pmix_proc_t peer;
     char *cptr;
@@ -600,11 +627,17 @@ static prte_oob_tcp_peer_t* process_uri(char *uri)
         PRTE_ERROR_LOG(PRTE_ERR_BAD_PARAM);
         return NULL;
     }
+    if (PMIX_RANK_VALID < peer.rank || !PMIX_CHECK_PROCID_STRICT(&peer, hop)) {
+        pmix_output(0, "%s the contact information for %s is for %s - ignored",
+                    PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_NAME_PRINT(hop),
+                    PRTE_NAME_PRINT(&peer));
+        return NULL;
+    }
 
     /* if the peer is us, no need to go further as we already
      * know our own contact info
      */
-    if (PMIX_CHECK_PROCID(&peer, PRTE_PROC_MY_NAME)) {
+    if (PMIX_CHECK_PROCID_STRICT(&peer, PRTE_PROC_MY_NAME)) {
         pmix_output_verbose(5, prte_oob_base.output,
                             "%s:set_addr peer %s is me",
                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
@@ -634,7 +667,7 @@ static prte_oob_tcp_peer_t *get_peer(const pmix_proc_t *pr)
 
     PMIX_LIST_FOREACH(peer, &prte_oob_base.peers, prte_oob_tcp_peer_t)
     {
-        if (PMIX_CHECK_PROCID(pr, &peer->name)) {
+        if (PMIX_CHECK_PROCID_STRICT(pr, &peer->name)) {
             return peer;
         }
     }

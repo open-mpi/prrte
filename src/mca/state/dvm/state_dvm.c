@@ -387,6 +387,10 @@ static void vm_ready(int fd, short args, void *cbdata)
                 if (NULL == (dmn = (prte_proc_t *) pmix_pointer_array_get_item(jptr->procs, v))) {
                     continue;
                 }
+                if (prte_plm_base_daemon_given_up(dmn)) {
+                    /* it never reported, so it has no address to give */
+                    continue;
+                }
                 val = NULL;
                 if (PMIX_SUCCESS != (ret = PMIx_Get(&dmn->name, PMIX_PROC_URI, NULL, 0, &val)) ||
                     NULL == val) {
@@ -670,6 +674,28 @@ static bool report_child_jobs_separately(void)
     return PRTE_ATTR_IS_TRUE(&djob->attributes, PRTE_JOB_REPORT_CHILD_SEP);
 }
 
+/* Was every proc of the job started? num_launched cannot be asked: it counts
+ * the reports, and those of a job that ends at once can still be on their
+ * way. */
+static bool all_procs_started(prte_job_t *jdata)
+{
+    prte_proc_t *proc;
+    pmix_rank_t nstarted = 0;
+    int i;
+
+    for (i = 0; i < jdata->procs->size; i++) {
+        proc = (prte_proc_t *) pmix_pointer_array_get_item(jdata->procs, i);
+        if (NULL == proc) {
+            continue;
+        }
+        if (PRTE_PROC_LAUNCH_STARTED != proc->launch) {
+            return false;
+        }
+        ++nstarted;
+    }
+    return (0 < nstarted && nstarted == jdata->num_procs);
+}
+
 static void check_complete(int fd, short args, void *cbdata)
 {
     prte_state_caddy_t *caddy = (prte_state_caddy_t *) cbdata;
@@ -736,6 +762,9 @@ static void check_complete(int fd, short args, void *cbdata)
      * alone cannot say - see check_complete_resume() */
     PRTE_FLAG_SET(jdata, PRTE_JOB_FLAG_TERMINATING);
 
+    /* anyone still waiting to add procs to it will not get them */
+    prte_plm_base_job_grow_cancel(jdata);
+
     /* apply any reservation inheritance dispositions triggered by the
      * termination of this namespace */
     prte_ras_base_check_reservations_on_term(jdata);
@@ -750,8 +779,15 @@ static void check_complete(int fd, short args, void *cbdata)
         rc = prte_pmix_convert_rc(jdata->exit_code);
     }
 
-    /* if would be rare, but a very fast terminating job could conceivably
-     * reach here prior to the spawn requestor being notified of spawn */
+    /* A very fast terminating job can reach here before the spawn requestor
+     * has been told of the spawn. What it is owed is whether the spawn
+     * worked, not how the job ended: if every proc was started then it did,
+     * and the job's status is reported as that of any other job is. One that
+     * was cancelled in that time is still answered with an error. */
+    if (!PRTE_ATTR_IS_TRUE(&jdata->attributes, PRTE_JOB_CANCELLED) &&
+        all_procs_started(jdata)) {
+        rc = PMIX_SUCCESS;
+    }
     rc = prte_plm_base_spawn_response(rc, jdata);
     if (PRTE_SUCCESS != rc) {
         PRTE_ERROR_LOG(rc);
@@ -824,7 +860,6 @@ static void check_complete_resume(int fd, short args, void *cbdata)
     hwloc_obj_type_t type;
     hwloc_cpuset_t boundcpus, tgt;
     bool takeall;
-    prte_pmix_server_pset_t *pst, *pst2;
     PRTE_HIDE_UNUSED_PARAMS(fd, args);
 
     PMIX_ACQUIRE_OBJECT(caddy);
@@ -1002,8 +1037,9 @@ release:
                 /* the proc was bound in its own app's terms, which need not
                  * be the job's - release it in them */
                 prte_state_base_cpu_release_policy(jdata, app, &type, &takeall);
-                if (!PRTE_FLAG_TEST(app, PRTE_APP_FLAG_TOOL) &&
-                    !PRTE_FLAG_TEST(jdata, PRTE_JOB_FLAG_TOOL)) {
+                if (prte_app_is_tool(jdata, app)) {
+                    node->num_tool_procs--;
+                } else {
                     node->slots_inuse--;
                     node->num_procs--;
                 }
@@ -1066,12 +1102,7 @@ release:
         jdata->map = NULL;
     }
     // if this job has apps that named a pset, then remove them
-    PMIX_LIST_FOREACH_SAFE(pst, pst2, &prte_pmix_server_globals.psets, prte_pmix_server_pset_t) {
-        if (pst->jdata == jdata) {
-            pmix_list_remove_item(&prte_pmix_server_globals.psets, &pst->super);
-            PMIX_RELEASE(pst);
-        }
-    }
+    prte_pmix_server_psets_drop(jdata);
 
     /* if requested, check fd status for leaks */
     if (prte_state_base.run_fdcheck) {
@@ -1459,13 +1490,16 @@ static void dvm_notify(int sd, short args, void *cbdata)
         PMIX_DATA_BUFFER_RELEASE(reply);
     }
 
-    if (prte_persistent) {
+    /* a one-shot DVM goes on, too, while a job this one spawned, or was
+     * spawned by, still runs - and when none does it is shut down instead */
+    if (prte_persistent || !terminate_dvm) {
         /* now ensure that _all_ daemons know that this job has terminated so even
          * those that did not participate in it will know to cleanup the resources
          * they assigned to the job. This is necessary now that the mapping function
          * has been moved to the backend daemons - otherwise, non-participating daemons
          * retain the slot assignments on the participating daemons, and then incorrectly
-         * map subsequent jobs thinking those nodes are still "busy" */
+         * map subsequent jobs thinking those nodes are still "busy". It is also
+         * what ends a fence or group operation that was waiting for this job */
         PMIX_DATA_BUFFER_CREATE(reply);
         command = PRTE_DAEMON_DVM_CLEANUP_JOB_CMD;
         rc = PMIx_Data_pack(NULL, reply, &command, 1, PMIX_UINT8);

@@ -70,6 +70,17 @@ PRRTE never creates its session directories that way, and other users
 may already have placed files in it, so PRRTE will not use it. Remove
 the directory and try again.
 #
+[prte:session:dir:name]
+
+PRRTE could not make a session directory for a job, because the job's
+namespace does not name one:
+
+   Namespace: %s
+
+A job's session directory is named by the part of its namespace after
+the last '@', or by the whole namespace when it has none. That part must
+not be empty, contain a '/', or be "." or "..". The job was not set up.
+#
 [prte:session:dir:inspect]
 
 PRRTE could not inspect the directory it created for its session
@@ -184,7 +195,9 @@ Please fix the error and try again.
 [bootstrap-bad-entry]
 
 Bootstrap startup was requested, but a line in the configuration file
-on at least one node could not be parsed as a "Key=Value" entry:
+on at least one node could not be parsed as a "Key=Value" entry, or
+holds a value its key does not take (a number must be written in full,
+in decimal, and DVMPort must be from 1 to 65535):
 
    node:   %s
    file:   %s
@@ -417,6 +430,19 @@ A request to start a job gave a directive a value of the wrong type:
 
 The job was not started. Correct the type of the value and try again.
 #
+[spawn-rlimits-bad]
+A request to start a job gave resource limits (PMIX_SPAWN_RLIMITS) that
+could not be read:
+
+   Limits:  %s
+
+Each entry must be "<resource>=<soft>:<hard>", the resource named as its
+RLIMIT_ constant in lower case without the prefix (for example "core" or
+"nofile"), and each value a decimal number or "unlimited", with the soft
+value no higher than the hard one. A resource may be named only once.
+
+The job was not started.
+#
 [prte_init:syslimit]
 %s
 #
@@ -427,10 +453,19 @@ act for:
    Requester:  %s
    Parent:     %s
 
-A job's parent decides the session it runs in and the job it is
-connected to, so only a process of the requester's own job, or of a job
-the requester is permitted to access, may be named. The job was not
-started.
+A job's parent decides the session it runs in, the job it is connected
+to and the user it runs as, so only a process of the requester's own
+job, or of a job its user owns, may be the parent - or any job, for root
+and the DVM's own user. Being permitted to access a job is not enough.
+The job was not started.
+#
+[spawn-parent-given]
+A request to start a job named its parent process (PMIX_PARENT_ID):
+
+   Requester:  %s
+
+A job's parent is the process that asked for the job, and the DVM
+records it; a request may not name one. The job was not started.
 #
 [scheduler-refused]
 A tool asked to be this DVM's scheduler, but it does not run as a user
@@ -443,6 +478,19 @@ The scheduler decides every session and receives every allocation
 request, so it has to run as root, as the user the DVM runs as, or as a
 user the "prte_pmix_scheduler_uids" MCA parameter names. The connection
 was refused.
+#
+[scheduler-name-held]
+A scheduler asked to attach to this DVM, but the namespace it names
+itself by is already held:
+
+   Namespace:       %s
+   Scheduler uid:   %u
+   Held by:         a %s of uid %u, pid %d
+
+A request in the scheduler's namespace is taken for the scheduler's, so
+the DVM takes the scheduler only under a namespace nothing else holds. The
+scheduler was refused; it can attach once the holder is gone, or under
+another namespace.
 #
 [scheduler-uid-unknown]
 The "prte_pmix_scheduler_uids" MCA parameter names a user this system

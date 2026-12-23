@@ -36,6 +36,9 @@
 #include "src/rml/rml.h"
 #include "src/rml/rml_contact.h"
 #include "src/rml/oob/oob.h"
+#include "src/rml/oob/oob_tcp_common.h"
+#include "src/rml/oob/oob_tcp_peer.h"
+#include "src/rml/oob/oob_tcp_connection.h"
 #include "src/rml/relm/relm.h"
 
 prte_rml_base_t prte_rml_base = {
@@ -164,10 +167,15 @@ void prte_rml_record_epoch(pmix_rank_t rank, uint64_t epoch)
 
 uint64_t prte_rml_get_epoch(pmix_rank_t rank)
 {
+    uint64_t epoch = 0;
+
+    /* a socket handler learning a new rank's epoch may be moving the table */
+    pmix_mutex_lock(&epoch_lock);
     if ((size_t) rank < prte_rml_base.peer_epochs_size) {
-        return prte_rml_base.peer_epochs[rank];
+        epoch = prte_rml_base.peer_epochs[rank];
     }
-    return 0;
+    pmix_mutex_unlock(&epoch_lock);
+    return epoch;
 }
 
 char *prte_rml_render_dead_dmns(void)
@@ -569,13 +577,32 @@ bool prte_rml_is_node_up(pmix_rank_t node){
  * the tree; held to the tree's bound, every direct message to it was refused,
  * so a grow that was rolled back (grow_rollback in plm/base) could not tell
  * its started daemons to leave, and they stayed up.  Both the send and the
- * OOB ask this, so the two cannot disagree. */
+ * OOB ask this, so the two cannot disagree.  A sentinel - WILDCARD, INVALID
+ * and the rest above PMIX_RANK_VALID - names no daemon at all, and as a
+ * destination would match whichever peer a non-strict lookup found first, so
+ * it is refused direct or not: a rank taken from a message's header can be
+ * one. */
 bool prte_rml_send_refused(pmix_rank_t node, bool direct)
 {
+    if (PMIX_RANK_VALID < node) {
+        return true;
+    }
     if (direct) {
         return pmix_bitmap_is_set_bit(&prte_rml_base.failed_dmns, (int) node);
     }
     return !prte_rml_is_node_up(node);
+}
+
+void prte_rml_hang_up(pmix_rank_t rank)
+{
+    pmix_proc_t proc;
+    prte_oob_tcp_peer_t *peer;
+
+    PMIX_LOAD_PROCID(&proc, PRTE_PROC_MY_NAME->nspace, rank);
+    peer = prte_oob_tcp_peer_lookup(&proc);
+    if (NULL != peer) {
+        prte_oob_tcp_peer_close(peer);
+    }
 }
 
 void prte_rml_send_callback(int status, pmix_proc_t *peer,

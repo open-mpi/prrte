@@ -68,6 +68,7 @@ PRTE_EXPORT int prte_filem_base_none_wait_all(pmix_list_t *request_list);
 int prte_filem_base_none_preposition_files(prte_job_t *jdata, prte_filem_completion_cbfunc_t cbfunc,
                                            void *cbdata);
 int prte_filem_base_none_link_local_files(prte_job_t *jdata, prte_app_context_t *app);
+void prte_filem_base_none_job_complete(const pmix_nspace_t job);
 
 /**
  * Path safety helpers - see filem_base_fns.c
@@ -82,11 +83,6 @@ PRTE_EXPORT const char *prte_filem_base_strip_leading_dots(const char *path);
  * above the directory the file is meant to land in.
  */
 PRTE_EXPORT bool prte_filem_base_has_dotdot(const char *path);
-
-/* Single-quote a path for use in a shell command line. Returns newly
- * allocated storage the caller must free, or NULL if out of memory.
- */
-PRTE_EXPORT char *prte_filem_base_shell_quote(const char *path);
 
 /* Whether an archive may be extracted, judged from its member names as
  * "tar tf" lists them (a directory with a trailing '/'). Extraction stays

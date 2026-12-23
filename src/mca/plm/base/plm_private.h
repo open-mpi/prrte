@@ -92,6 +92,23 @@ PRTE_EXPORT int prte_plm_base_job_owner(prte_job_t *jdata, const pmix_proc_t *se
                                         const pmix_proc_t *proxy);
 /* Load nspace with the next "base@N" no job or tool of ours holds */
 PRTE_EXPORT int prte_plm_base_next_jobid(pmix_nspace_t nspace);
+
+/* Check the jobs jdata names to be placed with - a debugger daemons' target
+ * (PMIX_DEBUG_TARGET) or a colocation target (PMIX_COLOCATE_PROCS).
+ * PRTE_ERR_PERM if one has procs in a session jdata's owner may not use:
+ * its own session or any it was spawned across. The new job's procs go on
+ * the target's nodes, so they are the target sessions' to give, by the
+ * rule a job naming a session itself is held to. Access to the target job
+ * itself is the debugger's to judge, not ours. PRTE_ERR_NOT_FOUND if we
+ * hold no job for a target that places the job - a colocation target, or
+ * a debug target daemons are colocated with: it could only be one created
+ * later under that name. Either way the first such namespace is copied
+ * into ns. PRTE_SUCCESS otherwise. */
+PRTE_EXPORT int prte_plm_base_check_targets(prte_job_t *jdata, const pmix_proc_t *requestor,
+                                            pmix_nspace_t ns);
+/* Whether nspace is one of the DVM's own names: "base@N", N a number.
+ * Those are the DVM's to hand out - see prte_pmix_server_tool_may_name */
+PRTE_EXPORT bool prte_plm_base_dvm_nspace(const char *nspace);
 PRTE_EXPORT int prte_plm_base_set_hnp_name(void);
 PRTE_EXPORT int prte_plm_base_setup_prted_cmd(int *argc, char ***argv);
 PRTE_EXPORT int prte_plm_base_setup_virtual_machine(prte_job_t *jdata);
@@ -99,6 +116,7 @@ PRTE_EXPORT void prte_plm_base_fence_release(void);
 PRTE_EXPORT void prte_plm_base_abort_premap_held(void);
 PRTE_EXPORT void prte_plm_base_grow_drain(bool success);
 PRTE_EXPORT bool prte_plm_base_grow_target_failed(pmix_rank_t rank);
+PRTE_EXPORT bool prte_plm_base_daemon_given_up(const prte_proc_t *daemon);
 PRTE_EXPORT void prte_plm_base_reset_dvm_node(prte_node_t *node);
 PRTE_EXPORT bool prte_plm_base_job_needs_remap(prte_job_t *jdata);
 PRTE_EXPORT void prte_plm_base_reset_proc_map(prte_job_t *jdata);
@@ -125,6 +143,27 @@ PRTE_EXPORT void prte_plm_base_dvm_mod_notify(const pmix_proc_t *requester,
                                               const char *req_id,
                                               bool success,
                                               pmix_status_t cause);
+
+/* Adding processes to a running job (PMIx_Spawn with
+ * PMIX_SPAWN_ADD_TO_NSPACE) - see plm_base_job_grow.c.
+ *
+ * _check: may this request grow the job it names?  Answered as the request
+ *     arrives, so a refusal reaches the requester as the spawn's status.
+ * _start: the request has reached INIT, which is where it leaves the launch
+ *     path and is served; it hands over its reference.
+ * _growing: a grow is in flight on this job.
+ * _launched: the job has gone RUNNING again; answer the grow, if it was one.
+ * _failed: a launch failure the errmgr was given; true if it was the grow's,
+ *     which has then been rolled back and answered.
+ * _abandoned: the job a grow is in flight on has begun to end.
+ * _cancel: the job is ending; answer the grows that will now not happen. */
+PRTE_EXPORT int prte_plm_base_job_grow_check(prte_job_t *req, const pmix_proc_t *requester);
+PRTE_EXPORT void prte_plm_base_job_grow_start(prte_job_t *req);
+PRTE_EXPORT bool prte_plm_base_job_growing(prte_job_t *jdata);
+PRTE_EXPORT bool prte_plm_base_job_grow_launched(prte_job_t *jdata);
+PRTE_EXPORT bool prte_plm_base_job_grow_failed(prte_job_t *jdata, prte_job_state_t state);
+PRTE_EXPORT bool prte_plm_base_job_grow_abandoned(prte_job_t *jdata);
+PRTE_EXPORT void prte_plm_base_job_grow_cancel(prte_job_t *jdata);
 
 /**
  * Utilities for plm components that use proxy daemons

@@ -16,7 +16,7 @@
  * Copyright (c) 2014-2020 Intel, Inc.  All rights reserved.
  * Copyright (c) 2014-2019 Research Organization for Information Science
  *                         and Technology (RIST).  All rights reserved.
- * Copyright (c) 2021-2024 Nanook Consulting  All rights reserved.
+ * Copyright (c) 2021-2026 Nanook Consulting  All rights reserved.
  * $COPYRIGHT$
  *
  * Additional copyrights may follow
@@ -148,6 +148,17 @@ void prte_oob_tcp_set_socket_options(int sd)
                             strerror(prte_socket_errno), prte_socket_errno);
     }
 #endif
+#if defined(SO_NOSIGPIPE)
+    /* a write to a connection the far end has closed is to fail, not raise
+     * SIGPIPE - see PRTE_OOB_TCP_SEND_FLAGS, which is the same thing asked
+     * per write where the platform allows it */
+    int nosigpipe = 1;
+    if (setsockopt(sd, SOL_SOCKET, SO_NOSIGPIPE, &nosigpipe, sizeof(nosigpipe)) < 0) {
+        pmix_output_verbose(5, prte_oob_base.output,
+                            "[%s:%d] setsockopt(SO_NOSIGPIPE) failed: %s (%d)", __FILE__, __LINE__,
+                            strerror(prte_socket_errno), prte_socket_errno);
+    }
+#endif
 #if defined(SO_SNDBUF)
     if (prte_oob_base.tcp_sndbuf > 0
         && setsockopt(sd, SOL_SOCKET, SO_SNDBUF, (char *) &prte_oob_base.tcp_sndbuf,
@@ -180,7 +191,8 @@ prte_oob_tcp_peer_t *prte_oob_tcp_peer_lookup(const pmix_proc_t *name)
 
     PMIX_LIST_FOREACH(peer, &prte_oob_base.peers, prte_oob_tcp_peer_t)
     {
-        if (PMIX_CHECK_PROCID(name, &peer->name)) {
+        /* strictly: a wildcard rank is no peer's name, and matches them all */
+        if (PMIX_CHECK_PROCID_STRICT(name, &peer->name)) {
             return peer;
         }
     }

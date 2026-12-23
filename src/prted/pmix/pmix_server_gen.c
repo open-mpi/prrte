@@ -249,8 +249,7 @@ void prte_pmix_server_tool_departed(pmix_proc_t *tool)
     int rc;
 
     if (PRTE_PROC_IS_MASTER) {
-        if (!PMIX_NSPACE_INVALID(prte_pmix_server_globals.scheduler.nspace) &&
-            PMIX_CHECK_PROCID_STRICT(tool, &prte_pmix_server_globals.scheduler)) {
+        if (prte_pmix_server_is_scheduler(tool)) {
             /* the scheduler has gone - forget it, so the DVM stops
              * deferring to it */
             PMIX_LOAD_PROCID(&prte_pmix_server_globals.scheduler, NULL, PMIX_RANK_INVALID);
@@ -487,12 +486,24 @@ void pmix_server_tconn_return(int status, pmix_proc_t *sender,
     int rc, room;
     int32_t ret, cnt;
     pmix_nspace_t jobid;
-    PRTE_HIDE_UNUSED_PARAMS(status, sender, tg, cbdata);
+    PRTE_HIDE_UNUSED_PARAMS(status, tg, cbdata);
+
+    /* Only the master decides whether a tool may attach (see _toolconn).
+     * PMIx reads nothing from the tool until this answer is given, so an
+     * answer from anyone else must not be taken - the master's still comes */
+    if (!PMIX_CHECK_PROCID_STRICT(sender, PRTE_PROC_MY_HNP)) {
+        pmix_output_verbose(2, prte_pmix_server_globals.output,
+                            "%s ignoring a tool-attach answer from %s",
+                            PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_NAME_PRINT(sender));
+        return;
+    }
 
     /* unpack the status - this is already a PMIx value */
     cnt = 1;
     rc = PMIx_Data_unpack(NULL, buffer, &ret, &cnt, PMIX_INT32);
     if (PMIX_SUCCESS != rc) {
+        /* without the room there is no request to find, and so nobody we
+         * can answer: the master sent something we cannot read */
         PMIX_ERROR_LOG(rc);
         return;
     }
@@ -502,37 +513,38 @@ void pmix_server_tconn_return(int status, pmix_proc_t *sender,
     rc = PMIx_Data_unpack(NULL, buffer, &room, &cnt, PMIX_INT);
     if (PMIX_SUCCESS != rc) {
         PMIX_ERROR_LOG(rc);
-        /* we are hosed */
         return;
     }
 
-    /* retrieve the request */
+    /* retrieve the request - only one that is waiting for a tool's answer:
+     * the array is shared by every kind of request */
     req = (prte_pmix_server_req_t*)pmix_pointer_array_get_item(&prte_pmix_server_globals.local_reqs, room);
-    pmix_pointer_array_set_item(&prte_pmix_server_globals.local_reqs, room, NULL);
-
-    if (NULL == req) {
+    if (NULL == req || NULL == req->toolcbfunc) {
         /* we are hosed - note that the jobid has not been unpacked yet,
          * so it must not be reported here */
         PRTE_ERROR_LOG(PRTE_ERR_NOT_FOUND);
         pmix_output(0, "UNABLE TO RETRIEVE TOOL CONNECTION REQ [room=%d]", room);
         return;
     }
+    pmix_pointer_array_set_item(&prte_pmix_server_globals.local_reqs, room, NULL);
 
     if (PMIX_SUCCESS == ret) {
         /* unpack the jobid */
         cnt = 1;
         rc = PMIx_Data_unpack(NULL, buffer, &jobid, &cnt, PMIX_PROC_NSPACE);
         if (PMIX_SUCCESS != rc) {
+            /* the master accepted a name we cannot read: refuse the tool
+             * rather than leave it waiting */
             PMIX_ERROR_LOG(rc);
-            PMIX_RELEASE(req);
-            return;
-        }
-        PMIX_LOAD_NSPACE(req->target.nspace, jobid);
-        /* the tool is not a client of ours, but we track its job */
-        rc = prte_pmix_server_register_tool(req);
-        if (PRTE_SUCCESS != rc) {
-            PRTE_ERROR_LOG(rc);
-            // we can live without it
+            ret = rc;
+        } else {
+            PMIX_LOAD_NSPACE(req->target.nspace, jobid);
+            /* the tool is not a client of ours, but we track its job */
+            rc = prte_pmix_server_register_tool(req);
+            if (PRTE_SUCCESS != rc) {
+                PRTE_ERROR_LOG(rc);
+                // we can live without it
+            }
         }
     }
 
@@ -555,6 +567,10 @@ static void _toolconn(int sd, short args, void *cbdata)
     bool nspace_given = false;
     bool rank_given = false;
     bool uid_given = false;
+    prte_job_t *holder;
+    prte_proc_t *hproc;
+    pid_t hpid;
+    int i;
     PRTE_HIDE_UNUSED_PARAMS(sd, args);
 
     PMIX_ACQUIRE_OBJECT(cd);
@@ -704,8 +720,6 @@ static void _toolconn(int sd, short args, void *cbdata)
             PMIX_RELEASE(cd);
             return;
         } else {
-            /* mark that the scheduler has attached to us */
-            prte_pmix_server_globals.scheduler_connected = true;
             // the scheduler always self-assigns its ID
             if (!nspace_given || !rank_given) {
                 if (NULL != cd->toolcbfunc) {
@@ -714,6 +728,34 @@ static void _toolconn(int sd, short args, void *cbdata)
                 PMIX_RELEASE(cd);
                 return;
             }
+            /* and its namespace becomes its alone - a request in it is
+             * taken for the scheduler's - so it may not be one a job or a
+             * tool already holds */
+            holder = prte_get_job_data_object(cd->target.nspace);
+            if (NULL != holder) {
+                /* say who holds it, as the DVM's own message: the
+                 * scheduler is not connected, and a message about its
+                 * namespace would go to the holder, not to it */
+                hpid = 0;
+                for (i = 0; 0 == hpid && i < holder->procs->size; i++) {
+                    hproc = (prte_proc_t *) pmix_pointer_array_get_item(holder->procs, i);
+                    if (NULL != hproc) {
+                        hpid = hproc->pid;
+                    }
+                }
+                prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-prte-runtime.txt",
+                               "scheduler-name-held", true, cd->target.nspace,
+                               (unsigned) cd->uid,
+                               PRTE_FLAG_TEST(holder, PRTE_JOB_FLAG_TOOL) ? "tool" : "job",
+                               (unsigned) prte_pmix_server_job_owner(holder), (int) hpid);
+                if (NULL != cd->toolcbfunc) {
+                    cd->toolcbfunc(PMIX_ERR_EXISTS, NULL, cd->cbdata);
+                }
+                PMIX_RELEASE(cd);
+                return;
+            }
+            /* mark that the scheduler has attached to us */
+            prte_pmix_server_globals.scheduler_connected = true;
             PMIX_LOAD_PROCID(&prte_pmix_server_globals.scheduler,
                              cd->target.nspace, cd->target.rank);
             rc = PMIX_SUCCESS;
@@ -747,6 +789,18 @@ static void _toolconn(int sd, short args, void *cbdata)
                 rc = prte_pmix_convert_rc(rc);
                 goto complete;
             }
+        } else {
+            /* a name of the DVM's own family only to join a job there */
+            rc = prte_pmix_server_tool_may_name(cd->target.nspace,
+                                                prte_get_job_data_object(cd->target.nspace));
+            if (PRTE_SUCCESS != rc) {
+                pmix_output_verbose(2, prte_pmix_server_globals.output,
+                                    "%s refusing tool %s: the DVM has not handed that name out",
+                                    PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
+                                    PRTE_NAME_PRINT(&cd->target));
+                rc = prte_pmix_convert_rc(rc);
+                goto complete;
+            }
         }
         // record this job - will add to our array of jobs
         rc = prte_pmix_server_register_tool(cd);
@@ -767,7 +821,7 @@ static void _toolconn(int sd, short args, void *cbdata)
         goto packfail;
     }
     // record the request and pass the location along
-    cd->local_index = pmix_pointer_array_add(&prte_pmix_server_globals.local_reqs, cd);
+    prte_pmix_server_req_track(cd, PRTE_PMIX_SERVER_REQ_TOOL);
     xrc = PMIx_Data_pack(NULL, buf, &cd->local_index, 1, PMIX_INT);
     if (PMIX_SUCCESS != xrc) {
         goto packfail;
@@ -917,8 +971,9 @@ void pmix_server_logging_resp(int status, pmix_proc_t *sender,
         return;
     }
 
-    // lookup our req
-    req = (prte_pmix_server_req_t*)pmix_pointer_array_get_item(&prte_pmix_server_globals.local_reqs, local_index);
+    // lookup our req - only a log request: the index came off the wire,
+    // and the table holds every kind of request
+    req = prte_pmix_server_req_find(local_index, PRTE_PMIX_SERVER_REQ_LOG);
     if (NULL == req) {
         // nothing we can do
         PMIX_ERROR_LOG(PMIX_ERR_NOT_FOUND);
@@ -969,7 +1024,7 @@ static void process_log(int sd, short args, void *cbdata)
     PMIX_DATA_BUFFER_CREATE(buf);
 
     // cache the operation
-    req->local_index = pmix_pointer_array_add(&prte_pmix_server_globals.local_reqs, req);
+    prte_pmix_server_req_track(req, PRTE_PMIX_SERVER_REQ_LOG);
     // pack the local index
     rc = PMIx_Data_pack(NULL, buf, &req->local_index, 1, PMIX_INT);
     if (PMIX_SUCCESS != rc) {
@@ -1301,9 +1356,7 @@ static void pmix_server_stdin_push(int sd, short args, void *cbdata)
     pmix_byte_object_t *bo = (pmix_byte_object_t *) cd->server_object;
     uint8_t *bytes;
     size_t nbytes, n;
-#if PRTE_PMIX_IOF_FLOW_CONTROL
     bool backed_up = false;
-#endif
     PRTE_HIDE_UNUSED_PARAMS(sd, args);
 
     PMIX_ACQUIRE_OBJECT(cd);
@@ -1351,7 +1404,6 @@ static void pmix_server_stdin_push(int sd, short args, void *cbdata)
                              PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
                              PRTE_NAME_PRINT(&cd->procs[n]),
                              nbytes));
-#if PRTE_PMIX_IOF_FLOW_CONTROL
         if (PRTE_ERR_OUT_OF_RESOURCE == prte_iof.push_stdin(&cd->procs[n], bytes, nbytes)) {
             /* a sink here has passed PRTE_IOF_MAX_INPUT_BUFFERS. The data
              * was still queued - the module refuses nothing - so this is
@@ -1363,24 +1415,17 @@ static void pmix_server_stdin_push(int sd, short args, void *cbdata)
              * first, so no target is starved by the order of this loop */
             backed_up = true;
         }
-#else
-        prte_iof.push_stdin(&cd->procs[n], bytes, nbytes);
-#endif
     }
 
     if (NULL == bytes || 0 == nbytes) {
         cd->cbfunc(PMIX_ERR_IOF_COMPLETE, cd->cbdata);
-#if PRTE_PMIX_IOF_FLOW_CONTROL
     } else if (backed_up) {
         /* PMIx reads this as "I have the data, suspend the stream" and
          * stops the producer at its source. It is not reported to the
          * tool as an error, and nothing has been dropped. The XON that
          * releases it comes from the hnp module's write handler when the
-         * sink drains - see release_flow_control() there. Against an older
-         * PMIx there is no such status, so we report success exactly as we
-         * always did and the sink simply queues */
+         * sink drains - see release_flow_control() there */
         cd->cbfunc(PMIX_ERR_IOF_XOFF, cd->cbdata);
-#endif
     } else {
         cd->cbfunc(PMIX_SUCCESS, cd->cbdata);
     }

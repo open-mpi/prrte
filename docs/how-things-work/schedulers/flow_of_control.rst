@@ -29,18 +29,45 @@ scheduler that runs as a service user of its own. It forgets the scheduler
 when it disconnects, after which the DVM answers session and allocation
 requests itself again.
 
+The scheduler's namespace has to be one nothing in the DVM already holds,
+since a request made in that namespace is taken as the scheduler's. A
+scheduler naming a namespace a job or another tool holds is refused with
+``PMIX_ERR_EXISTS``, and the DVM reports the namespace, the scheduler's
+uid, and the uid and pid of the holder. Names of the form
+``<DVM namespace>@N`` are the DVM's own, given to the jobs it launches and
+the tools it names: a tool that names itself into that family is taken
+only to join a job that already exists, and is otherwise refused with
+``PMIX_ERR_EXISTS``.
+
+The same users are the ones the DVM takes as its scheduler when it is the
+one connecting - started with ``PMIX_CONNECT_TO_SCHEDULER``, or told of a
+scheduler later. Where its PMIx accepts a list of uids in
+``PMIX_SERVER_UID``, the DVM passes root, its own user and the
+``prte_pmix_scheduler_uids`` users there, and its PMIx connects only to a
+server running as one of them.
+
 PRRTE's role in the ``PMIx_Allocation_request`` flow is generally to
 pass the request on to the scheduler, and transport the reply back
 to the requestor.
 
+Before passing a request on, or serving it itself, PRRTE checks that it is
+well formed. Each directive has to carry the type the PMIx standard gives it
+and a value it can take; a job (``PMIX_SESSION_APP``, ``PMIX_SESSION_JOB``)
+comes only with the apps of a new allocation; ``PMIX_ALLOC_TIME_LIMIT`` is
+for an allocation that exists, and not together with ``PMIX_ALLOC_TIME``; and
+a new allocation has to ask for some resource - nodes, a number of nodes or
+cpus, cpus, memory, or resource blocks. A request that is not is refused
+with ``PMIX_ERR_BAD_PARAM``, and the requester is told which directive was
+wrong. Whether what it asks for can be had is for whoever serves it to say.
+
 When PRRTE passes a request on - to the scheduler, or to another DVM's
-data server - the scheduler's PMIx tells it that PRRTE is asking, and
-PRRTE says whom it asks for in ``PMIX_ORIGIN_USERID``,
-``PMIX_ORIGIN_GRPID`` and the other ``PMIX_ORIGIN_*`` attributes, beside
-``PMIX_REQUESTOR``. Whether to believe that is the receiving host's
-decision. PRRTE, receiving a relayed request itself, believes it from a
-relay running as the same user it names, as root, or as the user the DVM
-runs as. Any other relay's request is taken as the relay's own.
+data server - it passes the requester's ``PMIX_USERID`` and
+``PMIX_GRPID`` on as its own PMIx server gave them, with
+``PMIX_REQUESTOR``. The receiving PMIx server keeps them when the DVM runs
+as root or as that server's own user, and otherwise takes the request as
+the DVM's own. A request relayed to PRRTE is judged the same way: by the
+identity relayed from a peer of root or of the DVM's user, and as the
+peer's own from anyone else.
 
 Every request for new or extended resources (``PMIX_ALLOC_NEW``,
 ``PMIX_ALLOC_EXTEND``) also says whom the allocation is for, as

@@ -83,6 +83,7 @@
 #include "src/runtime/prte_globals.h"
 #include "src/runtime/runtime.h"
 #include "src/util/proc_info.h"
+#include "src/util/nidmap.h"
 #include "src/util/pmix_environ.h"
 
 #include "src/mca/plm/plm.h"
@@ -91,6 +92,8 @@
 #include "src/mca/schizo/base/base.h"
 #include "src/mca/state/base/base.h"
 #include "src/prted/prted.h"
+#include "src/mca/filem/filem.h"
+#include "src/mca/odls/odls_types.h"
 #include "src/util/prte_cmd_line.h"
 #include "src/hwloc/hwloc-internal.h"
 #include "src/grpcomm/grpcomm.h"
@@ -106,6 +109,9 @@
             failures++;                                       \
         }                                                     \
     } while (0)
+
+/* the identity PMIx came up with in test_access(), which brings it up */
+static pmix_proc_t pmix_me;
 
 /*
  * --prefix normalization.
@@ -331,6 +337,89 @@ static prte_job_t *fresh_job(void)
 /*
  * prte_pmix_xfer_job_info() -- the spawn directive translator.
  */
+/*
+ * prte_pmix_server_connect_endpt_check() -- a connect's endpoint entries.
+ * PMIx files a process entry under a PMIX_RANK anywhere in it ahead of its
+ * PMIX_PROCID, so the first element, which is what is judged, must be the
+ * only identifier that says anything.
+ */
+static bool endpt(const char *key, pmix_info_t *els, size_t nels,
+                  const pmix_proc_t *procs, size_t nprocs)
+{
+    pmix_info_t entry;
+    pmix_data_array_t darray;
+    const pmix_proc_t *proc;
+    const char *ns;
+
+    darray.type = PMIX_INFO;
+    darray.size = nels;
+    darray.array = els;
+    PMIX_INFO_CONSTRUCT(&entry);
+    PMIX_LOAD_KEY(entry.key, key);
+    entry.value.type = PMIX_DATA_ARRAY;
+    entry.value.data.darray = &darray;
+    return prte_pmix_server_connect_endpt_check(&entry, procs, nprocs, &proc, &ns);
+}
+
+static int test_connect_endpt(void)
+{
+    int failures = 0;
+    pmix_proc_t parts[2], me, other;
+    pmix_info_t els[3];
+    pmix_rank_t r;
+    pmix_nspace_t ns;
+
+    PMIX_LOAD_PROCID(&parts[0], "unit-test-cx@1", 0);
+    PMIX_LOAD_PROCID(&parts[1], "unit-test-cy@2", 0);
+    PMIX_LOAD_PROCID(&me, "unit-test-cx@1", 0);
+    PMIX_LOAD_PROCID(&other, "unit-test-cy@2", 5);
+
+    PMIX_INFO_LOAD(&els[0], PMIX_PROCID, &me, PMIX_PROC);
+    PMIX_INFO_LOAD(&els[1], "unit.test.key", "value", PMIX_STRING);
+    CHECK("endpt/participant", endpt(PMIX_PROC_INFO_ARRAY, els, 2, parts, 2));
+    PMIX_INFO_DESTRUCT(&els[1]);
+
+    r = 0;
+    PMIX_INFO_LOAD(&els[1], PMIX_RANK, &r, PMIX_PROC_RANK);
+    CHECK("endpt/agreeing-rank", endpt(PMIX_PROC_INFO_ARRAY, els, 2, parts, 2));
+    PMIX_INFO_DESTRUCT(&els[1]);
+    r = 5;
+    PMIX_INFO_LOAD(&els[1], PMIX_RANK, &r, PMIX_PROC_RANK);
+    CHECK("endpt/other-rank-refused", !endpt(PMIX_PROC_INFO_ARRAY, els, 2, parts, 2));
+    PMIX_INFO_DESTRUCT(&els[1]);
+    PMIX_INFO_LOAD(&els[1], PMIX_PROCID, &other, PMIX_PROC);
+    CHECK("endpt/second-procid-refused", !endpt(PMIX_PROC_INFO_ARRAY, els, 2, parts, 2));
+    PMIX_INFO_DESTRUCT(&els[1]);
+    PMIX_LOAD_NSPACE(ns, "unit-test-cy@2");
+    PMIX_INFO_LOAD(&els[1], PMIX_NSPACE, ns, PMIX_PROC_NSPACE);
+    CHECK("endpt/other-nspace-refused", !endpt(PMIX_PROC_INFO_ARRAY, els, 2, parts, 2));
+    PMIX_INFO_DESTRUCT(&els[1]);
+    PMIX_INFO_DESTRUCT(&els[0]);
+
+    /* a job entry names its namespace, and only it */
+    PMIX_LOAD_NSPACE(ns, "unit-test-cx@1");
+    PMIX_INFO_LOAD(&els[0], PMIX_NSPACE, ns, PMIX_PROC_NSPACE);
+    CHECK("endpt/job", endpt(PMIX_JOB_INFO_ARRAY, els, 1, parts, 2));
+    r = 0;
+    PMIX_INFO_LOAD(&els[1], PMIX_RANK, &r, PMIX_PROC_RANK);
+    CHECK("endpt/job-with-rank-refused", !endpt(PMIX_JOB_INFO_ARRAY, els, 2, parts, 2));
+    PMIX_INFO_DESTRUCT(&els[1]);
+    PMIX_INFO_LOAD(&els[1], PMIX_NSPACE, "unit-test-cy@2", PMIX_STRING);
+    CHECK("endpt/job-second-nspace-refused", !endpt(PMIX_JOB_INFO_ARRAY, els, 2, parts, 2));
+    PMIX_INFO_DESTRUCT(&els[1]);
+    PMIX_INFO_DESTRUCT(&els[0]);
+
+    /* still: a non-participant is refused */
+    PMIX_INFO_LOAD(&els[0], PMIX_PROCID, &other, PMIX_PROC);
+    CHECK("endpt/non-participant-refused", !endpt(PMIX_PROC_INFO_ARRAY, els, 1, parts, 2));
+    PMIX_INFO_DESTRUCT(&els[0]);
+
+    if (0 == failures) {
+        fprintf(stderr, "test_connect_endpt: PASS\n");
+    }
+    return failures;
+}
+
 static int test_xfer_job_info(void)
 {
     int failures = 0;
@@ -376,6 +465,37 @@ static int test_xfer_job_info(void)
     CHECK("xfer/notify-false-rc", PRTE_SUCCESS == prte_pmix_xfer_job_info(jdata, info, 1));
     CHECK("xfer/notify-false-silences",
           PRTE_ATTR_IS_TRUE(&jdata->attributes, PRTE_JOB_SILENT_TERMINATION));
+    PMIX_INFO_DESTRUCT(&info[0]);
+    PMIX_RELEASE(jdata);
+
+    /* resource limits are checked at the spawn and kept for the daemons;
+     * a list that cannot be read refuses the job */
+    jdata = fresh_job();
+    PMIX_INFO_LOAD(&info[0], PMIX_SPAWN_RLIMITS, "core=0:unlimited,nofile=64:128", PMIX_STRING);
+    CHECK("xfer/rlimits-rc", PRTE_SUCCESS == prte_pmix_xfer_job_info(jdata, info, 1));
+    str = NULL;
+    CHECK("xfer/rlimits-set",
+          prte_get_attribute(&jdata->attributes, PRTE_JOB_RLIMITS, (void **) &str, PMIX_STRING));
+    CHECK("xfer/rlimits-value",
+          NULL != str && 0 == strcmp(str, "core=0:unlimited,nofile=64:128"));
+    free(str);
+    PMIX_INFO_DESTRUCT(&info[0]);
+    PMIX_RELEASE(jdata);
+
+    jdata = fresh_job();
+    PMIX_INFO_LOAD(&info[0], PMIX_SPAWN_RLIMITS, "core=4:2", PMIX_STRING);
+    CHECK("xfer/rlimits-bad-refused",
+          PRTE_ERR_BAD_PARAM == prte_pmix_xfer_job_info(jdata, info, 1));
+    CHECK("xfer/rlimits-bad-not-kept",
+          !prte_get_attribute(&jdata->attributes, PRTE_JOB_RLIMITS, NULL, PMIX_STRING));
+    PMIX_INFO_DESTRUCT(&info[0]);
+    PMIX_RELEASE(jdata);
+
+    jdata = fresh_job();
+    u32 = 7;
+    PMIX_INFO_LOAD(&info[0], PMIX_SPAWN_RLIMITS, &u32, PMIX_UINT32);
+    CHECK("xfer/rlimits-wrong-type-refused",
+          PRTE_SUCCESS != prte_pmix_xfer_job_info(jdata, info, 1));
     PMIX_INFO_DESTRUCT(&info[0]);
     PMIX_RELEASE(jdata);
 
@@ -537,10 +657,54 @@ static int test_xfer_job_info(void)
     PMIX_RELEASE(jdata);
 
     jdata = fresh_job();
+    /* from the DVM itself, so that it is the value that is judged */
+    PMIX_XFER_PROCID(&jdata->originator, PRTE_PROC_MY_NAME);
     PMIX_INFO_LOAD(&info[0], PMIX_PARENT_ID, NULL, PMIX_PROC);
     CHECK("xfer/null-parent-id", PRTE_SUCCESS != prte_pmix_xfer_job_info(jdata, info, 1));
     PMIX_INFO_DESTRUCT(&info[0]);
     PMIX_RELEASE(jdata);
+
+    /* A job's parent is the process that asked for it, which the DVM records
+     * as its originator: a requester may not name one, whoever it names. Only
+     * the DVM's own process does, for prterun's proxy. */
+    {
+        pmix_proc_t parent, save_me;
+
+        memcpy(&save_me, PRTE_PROC_MY_NAME, sizeof(pmix_proc_t));
+        PMIX_LOAD_PROCID(PRTE_PROC_MY_NAME, "unit-test-dvm@0", 0);
+        PMIX_LOAD_PROCID(&parent, "unit-test-parent@1", 3);
+
+        jdata = fresh_job();
+        PMIX_LOAD_PROCID(&jdata->originator, "unit-test-requester@2", 0);
+        PMIX_INFO_LOAD(&info[0], PMIX_PARENT_ID, &parent, PMIX_PROC);
+        CHECK("xfer/parent-from-requester-refused",
+              PRTE_ERR_BAD_PARAM == prte_pmix_xfer_job_info(jdata, info, 1));
+        CHECK("...and the requester stays the originator",
+              PMIX_CHECK_NSPACE(jdata->originator.nspace, "unit-test-requester@2"));
+        PMIX_RELEASE(jdata);
+
+        jdata = fresh_job();
+        PMIX_LOAD_PROCID(&jdata->originator, "unit-test-requester@2", 0);
+        PMIX_LOAD_PROCID(&parent, "unit-test-requester@2", 0);
+        PMIX_INFO_DESTRUCT(&info[0]);
+        PMIX_INFO_LOAD(&info[0], PMIX_PARENT_ID, &parent, PMIX_PROC);
+        CHECK("xfer/parent-naming-itself-refused",
+              PRTE_ERR_BAD_PARAM == prte_pmix_xfer_job_info(jdata, info, 1));
+        PMIX_RELEASE(jdata);
+
+        jdata = fresh_job();
+        PMIX_LOAD_PROCID(&jdata->originator, PRTE_PROC_MY_NAME->nspace, PRTE_PROC_MY_NAME->rank);
+        PMIX_LOAD_PROCID(&parent, "unit-test-parent@1", 3);
+        PMIX_INFO_DESTRUCT(&info[0]);
+        PMIX_INFO_LOAD(&info[0], PMIX_PARENT_ID, &parent, PMIX_PROC);
+        CHECK("xfer/parent-from-dvm-accepted",
+              PRTE_SUCCESS == prte_pmix_xfer_job_info(jdata, info, 1));
+        CHECK("...and becomes the originator",
+              PMIX_CHECK_PROCID_STRICT(&jdata->originator, &parent));
+        PMIX_INFO_DESTRUCT(&info[0]);
+        PMIX_RELEASE(jdata);
+        memcpy(PRTE_PROC_MY_NAME, &save_me, sizeof(pmix_proc_t));
+    }
 
     /* ...and a key whose value we only ever hand onward stays a no-op: the
      * guard above must not have turned every empty value into a refusal */
@@ -567,6 +731,8 @@ static int test_xfer_job_info(void)
         PMIX_RELEASE(jdata);
 
         jdata = fresh_job();
+        /* from the DVM itself, so that it is the value that is judged */
+        PMIX_XFER_PROCID(&jdata->originator, PRTE_PROC_MY_NAME);
         PMIX_INFO_LOAD(&info[0], PMIX_PARENT_ID, "not-a-proc", PMIX_STRING);
         CHECK("xfer/parent-not-proc", PRTE_SUCCESS != prte_pmix_xfer_job_info(jdata, info, 1));
         PMIX_INFO_DESTRUCT(&info[0]);
@@ -2275,7 +2441,7 @@ static prte_pmix_server_req_t *mon_req(pmix_info_t *monitor, pmix_rank_t nexpect
         pmix_bitmap_set_bit(&req->expected_dmns, (int) r);
     }
     req->ndaemons = nexpect;
-    req->local_index = pmix_pointer_array_add(&prte_pmix_server_globals.local_reqs, req);
+    prte_pmix_server_req_track(req, PRTE_PMIX_SERVER_REQ_MONITOR);
     return req;
 }
 
@@ -2388,7 +2554,8 @@ static int test_monitor_accounting(void)
  * the daemon, and any later request for the same proc was parked behind it
  * and waited too.  It now rechecks once a second, is answered NOT_FOUND
  * after prte_pmix_dmodex_job_wait seconds, and no more than
- * prte_pmix_dmodex_job_wait_max wait at once. */
+ * prte_dmodex_wait_max wait at once for any one namespace - so requests for
+ * one namespace do not turn away a request for another. */
 #define DMDX_NREQ 4
 static int dmdx_calls[DMDX_NREQ];
 static pmix_status_t dmdx_status[DMDX_NREQ];
@@ -2427,13 +2594,137 @@ static void dmdx_spin(void)
     }
 }
 
+/* how many wait for a namespace, as the daemon's own table says */
+static unsigned int dmdx_count(const char *nspace)
+{
+    void *val = NULL;
+
+    if (PMIX_SUCCESS != pmix_hash_table_get_value_ptr(&prte_pmix_server_globals.dmdx_waiting,
+                                                      nspace, strnlen(nspace, PMIX_MAX_NSLEN),
+                                                      &val)) {
+        return 0;
+    }
+    return (unsigned int) (uintptr_t) val;
+}
+#define DMDX_COUNT(n) dmdx_count(n)
+
+/* how many requests local_reqs holds */
+static int dmdx_tracked(void)
+{
+    int i, n = 0;
+
+    for (i = 0; i < prte_pmix_server_globals.local_reqs.size; i++) {
+        if (NULL != pmix_pointer_array_get_item(&prte_pmix_server_globals.local_reqs, i)) {
+            ++n;
+        }
+    }
+    return n;
+}
+
+/* stand-ins in the daemon's table for namespaces with a request waiting */
+static int dmdx_nfill = 0;
+
+static void dmdx_fill(int n)
+{
+    char ns[PMIX_MAX_NSLEN + 1];
+    int i;
+
+    for (i = 0; i < n; i++) {
+        snprintf(ns, sizeof(ns), "unit-test-dmdx-fill@%d", i);
+        (void) pmix_hash_table_set_value_ptr(&prte_pmix_server_globals.dmdx_waiting, ns,
+                                             strnlen(ns, PMIX_MAX_NSLEN),
+                                             (void *) (uintptr_t) 1);
+    }
+    dmdx_nfill = n;
+}
+
+static void dmdx_unfill(void)
+{
+    char ns[PMIX_MAX_NSLEN + 1];
+    int i;
+
+    for (i = 0; i < dmdx_nfill; i++) {
+        snprintf(ns, sizeof(ns), "unit-test-dmdx-fill@%d", i);
+        (void) pmix_hash_table_remove_value_ptr(&prte_pmix_server_globals.dmdx_waiting, ns,
+                                                strnlen(ns, PMIX_MAX_NSLEN));
+    }
+    dmdx_nfill = 0;
+}
+
+/* Requests our own PMIx server makes for a proc we host. It makes one only
+ * when the proc is not connected to it, so if the proc has left, the request is
+ * answered; and one that had to wait, for a proc that had not left yet, is not
+ * in the way of a later one. */
+static int dmdx_own_proc(const pmix_proc_t *target)
+{
+    int failures = 0, i;
+    prte_job_t *jdata;
+    prte_node_t *node;
+    prte_proc_t *proc, *dmn;
+    prte_pmix_server_req_t *req;
+
+    memset(dmdx_calls, 0, sizeof(dmdx_calls));
+    jdata = PMIX_NEW(prte_job_t);
+    PMIX_LOAD_NSPACE(jdata->nspace, target->nspace);
+    dmn = PMIX_NEW(prte_proc_t);
+    PMIX_LOAD_PROCID(&dmn->name, PRTE_PROC_MY_NAME->nspace, PRTE_PROC_MY_NAME->rank);
+    node = PMIX_NEW(prte_node_t);
+    node->daemon = dmn;
+    proc = PMIX_NEW(prte_proc_t);
+    PMIX_LOAD_PROCID(&proc->name, target->nspace, target->rank);
+    proc->parent = PRTE_PROC_MY_NAME->rank;
+    proc->node = node;
+    proc->state = PRTE_PROC_STATE_RUNNING;
+    pmix_pointer_array_set_item(jdata->procs, target->rank, proc);
+    if (PRTE_SUCCESS != prte_set_job_data_object(jdata)) {
+        fprintf(stderr, "FAIL [dmdx_own_proc]: could not register a job\n");
+        ++failures;
+        goto done;
+    }
+
+    (void) pmix_server_dmodex_req_fn(target, NULL, 0, dmdx_cbfunc, (void *) 0);
+    dmdx_spin();
+    CHECK("a request for a local proc that has not left waits",
+          0 == dmdx_calls[0] && 1 == dmdx_tracked());
+    PRTE_FLAG_SET(proc, PRTE_PROC_FLAG_HAS_DEREG);
+    (void) pmix_server_dmodex_req_fn(target, NULL, 0, dmdx_cbfunc, (void *) 1);
+    dmdx_spin();
+    CHECK("one for a local proc that has finalized is not found, though another waits",
+          1 == dmdx_calls[1] && PMIX_ERR_NOT_FOUND == dmdx_status[1]);
+    PRTE_FLAG_UNSET(proc, PRTE_PROC_FLAG_HAS_DEREG);
+    proc->state = PRTE_PROC_STATE_TERMINATED;
+    (void) pmix_server_dmodex_req_fn(target, NULL, 0, dmdx_cbfunc, (void *) 2);
+    dmdx_spin();
+    CHECK("...nor is one for a local proc that has terminated",
+          1 == dmdx_calls[2] && PMIX_ERR_NOT_FOUND == dmdx_status[2]);
+    CHECK("...and neither is kept", 1 == dmdx_tracked());
+
+    /* drop the one that waits */
+    for (i = 0; i < prte_pmix_server_globals.local_reqs.size; i++) {
+        req = (prte_pmix_server_req_t *)
+            pmix_pointer_array_get_item(&prte_pmix_server_globals.local_reqs, i);
+        if (NULL != req) {
+            pmix_pointer_array_set_item(&prte_pmix_server_globals.local_reqs, i, NULL);
+            PMIX_RELEASE(req);
+        }
+    }
+    pmix_pointer_array_set_item(prte_job_data, jdata->index, NULL);
+
+done:
+    proc->node = NULL;
+    PMIX_RELEASE(jdata);
+    /* releases the daemon too */
+    PMIX_RELEASE(node);
+    return failures;
+}
+
 static int test_dmodex_job_wait(void)
 {
     int failures = 0;
     unsigned int saved_wait = prte_pmix_server_globals.dmdx_job_wait;
-    unsigned int saved_max = prte_pmix_server_globals.dmdx_job_wait_max;
+    unsigned int saved_max = prte_pmix_server_globals.dmdx_wait_max;
     bool made_array = false;
-    pmix_proc_t ghost, other;
+    pmix_proc_t ghost, ghost1, other, own;
     prte_job_t *jdata;
     time_t start;
 
@@ -2442,43 +2733,110 @@ static int test_dmodex_job_wait(void)
         pmix_pointer_array_init(prte_job_data, 8, INT32_MAX, 8);
         made_array = true;
     }
-    /* a waiting request is held in local_reqs, which nothing has set up
-     * here: zero storage has a block size of 0, and growing it divides by
-     * that */
+    /* an answered request passes through local_reqs, which nothing has set
+     * up here: zero storage has a block size of 0, and growing it divides
+     * by that */
     PMIX_CONSTRUCT(&prte_pmix_server_globals.local_reqs, pmix_pointer_array_t);
     pmix_pointer_array_init(&prte_pmix_server_globals.local_reqs, 8, INT32_MAX, 8);
+    PMIX_CONSTRUCT(&prte_pmix_server_globals.dmdx_waiting, pmix_hash_table_t);
+    pmix_hash_table_init(&prte_pmix_server_globals.dmdx_waiting, 8);
+    PMIX_CONSTRUCT(&prte_pmix_server_globals.dmdx_wait_list, pmix_list_t);
     memset(dmdx_calls, 0, sizeof(dmdx_calls));
     PMIX_LOAD_PROCID(&ghost, "unit-test-dmdx-ghost@1", 0);
     PMIX_LOAD_PROCID(&other, "unit-test-dmdx-ghost@2", 0);
+    PMIX_LOAD_PROCID(&ghost1, "unit-test-dmdx-ghost@1", 1);
+    PMIX_LOAD_PROCID(&own, "unit-test-dmdx-own@1", 0);
 
-    /* one may wait, for one second */
+    /* one may wait for each namespace, for one second */
     prte_pmix_server_globals.dmdx_job_wait = 1;
-    prte_pmix_server_globals.dmdx_job_wait_max = 1;
+    prte_pmix_server_globals.dmdx_wait_max = 1;
     CHECK("dmdx/upcall",
           PMIX_SUCCESS == pmix_server_dmodex_req_fn(&ghost, NULL, 0, dmdx_cbfunc, (void *) 0));
     dmdx_spin();
     CHECK("a request for an unknown job waits", 0 == dmdx_calls[0]);
-    CHECK("...and is counted", 1 == prte_pmix_server_globals.dmdx_awaiting_job);
+    CHECK("...and is counted against its namespace", 1 == DMDX_COUNT(ghost.nspace));
     (void) pmix_server_dmodex_req_fn(&other, NULL, 0, dmdx_cbfunc, (void *) 1);
     dmdx_spin();
-    CHECK("one past the cap is answered at once", 1 == dmdx_calls[1]);
-    CHECK("...as not found", PMIX_ERR_NOT_FOUND == dmdx_status[1]);
-    CHECK("the waiting one is answered when its wait runs out", dmdx_wait(0, 5));
-    CHECK("...as not found", PMIX_ERR_NOT_FOUND == dmdx_status[0]);
-    CHECK("...exactly once", 1 == dmdx_calls[0]);
-    CHECK("...and is no longer counted", 0 == prte_pmix_server_globals.dmdx_awaiting_job);
+    CHECK("one for another namespace waits too", 0 == dmdx_calls[1]);
+    CHECK("...counted against that namespace", 1 == DMDX_COUNT(other.nspace) &&
+                                                1 == DMDX_COUNT(ghost.nspace));
+    CHECK("waiting requests are on the wait list",
+          2 == pmix_list_get_size(&prte_pmix_server_globals.dmdx_wait_list));
+    CHECK("...and not in local_reqs", 0 == dmdx_tracked());
+    (void) pmix_server_dmodex_req_fn(&ghost1, NULL, 0, dmdx_cbfunc, (void *) 2);
+    dmdx_spin();
+    CHECK("one past the cap of its namespace is answered at once", 1 == dmdx_calls[2]);
+    CHECK("...as not found", PMIX_ERR_NOT_FOUND == dmdx_status[2]);
+    CHECK("the waiting ones are answered when their wait runs out",
+          dmdx_wait(0, 5) && dmdx_wait(1, 5));
+    CHECK("...as not found",
+          PMIX_ERR_NOT_FOUND == dmdx_status[0] && PMIX_ERR_NOT_FOUND == dmdx_status[1]);
+    CHECK("...exactly once", 1 == dmdx_calls[0] && 1 == dmdx_calls[1]);
+    CHECK("...and are no longer counted",
+          0 == DMDX_COUNT(ghost.nspace) && 0 == DMDX_COUNT(other.nspace));
+    CHECK("...nor on the wait list",
+          0 == pmix_list_get_size(&prte_pmix_server_globals.dmdx_wait_list));
+
+    /* no more than PRTE_PMIX_DMDX_MAX_NSPACES namespaces are waited for at
+     * once.  Fill the table to one short of that - entries stand for
+     * namespaces with a request waiting - and one more may wait; past it, a
+     * request for a new namespace is answered at once, while one for a
+     * namespace already waited for may still wait */
+    memset(dmdx_calls, 0, sizeof(dmdx_calls));
+    prte_pmix_server_globals.dmdx_job_wait = 3;
+    prte_pmix_server_globals.dmdx_wait_max = 8;
+    dmdx_fill(PRTE_PMIX_DMDX_MAX_NSPACES - 1);
+    (void) pmix_server_dmodex_req_fn(&ghost, NULL, 0, dmdx_cbfunc, (void *) 0);
+    dmdx_spin();
+    CHECK("the last namespace that fits waits",
+          0 == dmdx_calls[0] && 1 == DMDX_COUNT(ghost.nspace));
+    (void) pmix_server_dmodex_req_fn(&other, NULL, 0, dmdx_cbfunc, (void *) 1);
+    dmdx_spin();
+    CHECK("a namespace past the limit is answered at once",
+          1 == dmdx_calls[1] && PMIX_ERR_NOT_FOUND == dmdx_status[1]);
+    CHECK("...and not counted", 0 == DMDX_COUNT(other.nspace));
+    (void) pmix_server_dmodex_req_fn(&ghost1, NULL, 0, dmdx_cbfunc, (void *) 2);
+    dmdx_spin();
+    CHECK("a namespace already waited for may still wait",
+          0 == dmdx_calls[2] && 2 == DMDX_COUNT(ghost.nspace));
+    CHECK("both run out their wait", dmdx_wait(0, 5) && dmdx_wait(2, 5));
+    CHECK("...as not found",
+          PMIX_ERR_NOT_FOUND == dmdx_status[0] && PMIX_ERR_NOT_FOUND == dmdx_status[2]);
+    dmdx_unfill();
+
+    /* a waiting request coming back round its recheck is not refused when
+     * the table has filled since it began: it was counted then.  One
+     * request waits alone for its namespace, so the recheck takes that
+     * namespace out of the table, and the table holds the limit without
+     * it */
+    memset(dmdx_calls, 0, sizeof(dmdx_calls));
+    (void) pmix_server_dmodex_req_fn(&other, NULL, 0, dmdx_cbfunc, (void *) 1);
+    dmdx_spin();
+    CHECK("a request waits alone for its namespace",
+          0 == dmdx_calls[1] && 1 == DMDX_COUNT(other.nspace));
+    dmdx_fill(PRTE_PMIX_DMDX_MAX_NSPACES);
+    start = time(NULL);
+    while (time(NULL) - start < 2) {
+        prte_event_loop(prte_event_base, PRTE_EVLOOP_ONCE | PRTE_EVLOOP_NONBLOCK);
+    }
+    CHECK("...is not refused at its recheck though the table is full", 0 == dmdx_calls[1]);
+    CHECK("...and runs out its wait",
+          dmdx_wait(1, 5) && PMIX_ERR_NOT_FOUND == dmdx_status[1]);
+    dmdx_unfill();
+    CHECK("the limit test leaves nothing behind",
+          0 == pmix_hash_table_get_size(&prte_pmix_server_globals.dmdx_waiting) &&
+          0 == pmix_list_get_size(&prte_pmix_server_globals.dmdx_wait_list));
 
     /* two requests for the same proc of a job that turns up: neither may be
      * parked behind the other, and both are answered once it is known */
     memset(dmdx_calls, 0, sizeof(dmdx_calls));
     prte_pmix_server_globals.dmdx_job_wait = 30;
-    prte_pmix_server_globals.dmdx_job_wait_max = 8;
+    prte_pmix_server_globals.dmdx_wait_max = 8;
     (void) pmix_server_dmodex_req_fn(&ghost, NULL, 0, dmdx_cbfunc, (void *) 2);
     (void) pmix_server_dmodex_req_fn(&ghost, NULL, 0, dmdx_cbfunc, (void *) 3);
     dmdx_spin();
     CHECK("both requests for the same unknown proc wait",
-          0 == dmdx_calls[2] && 0 == dmdx_calls[3] &&
-          2 == prte_pmix_server_globals.dmdx_awaiting_job);
+          0 == dmdx_calls[2] && 0 == dmdx_calls[3] && 2 == DMDX_COUNT(ghost.nspace));
     jdata = PMIX_NEW(prte_job_t);
     PMIX_LOAD_NSPACE(jdata->nspace, ghost.nspace);
     if (PRTE_SUCCESS != prte_set_job_data_object(jdata)) {
@@ -2489,15 +2847,18 @@ static int test_dmodex_job_wait(void)
         CHECK("the first is answered once the job arrives", dmdx_wait(2, 5));
         CHECK("...and so is the second", dmdx_wait(3, 5));
         CHECK("...well before the wait would have run out", time(NULL) - start < 10);
-        CHECK("...and neither is counted any more",
-              0 == prte_pmix_server_globals.dmdx_awaiting_job);
+        CHECK("...and neither is counted any more", 0 == DMDX_COUNT(ghost.nspace));
         pmix_pointer_array_set_item(prte_job_data, jdata->index, NULL);
     }
     PMIX_RELEASE(jdata);
 
+    failures += dmdx_own_proc(&own);
+
     prte_pmix_server_globals.dmdx_job_wait = saved_wait;
-    prte_pmix_server_globals.dmdx_job_wait_max = saved_max;
+    prte_pmix_server_globals.dmdx_wait_max = saved_max;
     PMIX_DESTRUCT(&prte_pmix_server_globals.local_reqs);
+    PMIX_DESTRUCT(&prte_pmix_server_globals.dmdx_waiting);
+    PMIX_DESTRUCT(&prte_pmix_server_globals.dmdx_wait_list);
     if (made_array) {
         PMIX_RELEASE(prte_job_data);
         prte_job_data = NULL;
@@ -2519,6 +2880,7 @@ static int test_departed_jobs(void)
     /* the registry lives in the server globals, which a full
      * pmix_server_init() would have constructed for us */
     PMIX_CONSTRUCT(&prte_pmix_server_globals.departed_jobs, pmix_list_t);
+    PMIX_CONSTRUCT(&prte_pmix_server_globals.groups, pmix_list_t);
 
     PMIX_LOAD_NSPACE(ns, "unit-test-never-existed");
     CHECK("an unknown job has not departed", !prte_pmix_server_job_has_departed(ns));
@@ -2537,13 +2899,13 @@ static int test_departed_jobs(void)
           1 == pmix_list_get_size(&prte_pmix_server_globals.departed_jobs));
 
     /* the bound holds, and it is the OLDEST that is dropped */
-    for (i = 2; i <= 40; i++) {
+    for (i = 2; i <= 300; i++) {
         snprintf(ns, sizeof(ns), "unit-test-dep@%d", i);
         prte_pmix_server_job_departed(ns);
     }
     CHECK("the list stays bounded",
-          32 >= pmix_list_get_size(&prte_pmix_server_globals.departed_jobs));
-    PMIX_LOAD_NSPACE(last, "unit-test-dep@40");
+          256 >= pmix_list_get_size(&prte_pmix_server_globals.departed_jobs));
+    PMIX_LOAD_NSPACE(last, "unit-test-dep@300");
     CHECK("the most recent departure is still known",
           prte_pmix_server_job_has_departed(last));
     CHECK("the oldest has aged out", !prte_pmix_server_job_has_departed(first));
@@ -2551,6 +2913,7 @@ static int test_departed_jobs(void)
     /* LIST_DESTRUCT, not DESTRUCT: the latter only re-initializes the list
      * and would leak every entry still on it */
     PMIX_LIST_DESTRUCT(&prte_pmix_server_globals.departed_jobs);
+    PMIX_LIST_DESTRUCT(&prte_pmix_server_globals.groups);
 
     if (0 == failures) {
         fprintf(stdout, "PASSED test_departed_jobs\n");
@@ -3566,13 +3929,13 @@ static int test_tool_registration(void)
      * In a tool's own namespace the rank is also how far the array grows,
      * so it is held below prte_pmix_tool_rank_limit. */
     CHECK("a rank above INT_MAX is refused",
-          PRTE_ERR_BAD_PARAM == prte_pmix_server_tool_may_join(NULL, (pmix_rank_t) INT_MAX + 1,
+          PRTE_ERR_BAD_PARAM == prte_pmix_server_tool_may_join(NULL, NULL, (pmix_rank_t) INT_MAX + 1,
                                                                  prte_process_info.euid));
     prte_pmix_server_globals.tool_rank_limit = 16;
     CHECK("a tool rank at the limit is refused",
-          PRTE_ERR_BAD_PARAM == prte_pmix_server_tool_may_join(NULL, 16, prte_process_info.euid));
+          PRTE_ERR_BAD_PARAM == prte_pmix_server_tool_may_join(NULL, NULL, 16, prte_process_info.euid));
     CHECK("...and one below it accepted",
-          PRTE_SUCCESS == prte_pmix_server_tool_may_join(NULL, 15, prte_process_info.euid));
+          PRTE_SUCCESS == prte_pmix_server_tool_may_join(NULL, NULL, 15, prte_process_info.euid));
     req = PMIX_NEW(prte_pmix_server_req_t);
     PMIX_LOAD_PROCID(&req->target, "unit-test-tool@9", (pmix_rank_t) INT_MAX - 1);
     rc = prte_pmix_server_register_tool(req);
@@ -3642,7 +4005,7 @@ static int test_tool_registration(void)
     CHECK("a tool of a user the job does not admit may not join it",
           PRTE_EXISTS == prte_pmix_server_register_tool(req));
     CHECK("...and the relay on the master asks the same question",
-          PRTE_EXISTS == prte_pmix_server_tool_may_join(jdata, 0, (uid_t) 4343));
+          PRTE_EXISTS == prte_pmix_server_tool_may_join(jdata->nspace, jdata, 0, (uid_t) 4343));
     jdata->uid = (uid_t) 4343;
     CHECK("a tool of the job's own user may join it",
           PRTE_SUCCESS == prte_pmix_server_register_tool(req));
@@ -3655,6 +4018,15 @@ static int test_tool_registration(void)
      * retire and the job could never complete.  The relay on the master asks
      * the same question, through prte_pmix_server_tool_may_join(). */
     PRTE_FLAG_UNSET(jdata, PRTE_JOB_FLAG_TOOL);
+    proc = (prte_proc_t *) pmix_pointer_array_get_item(jdata->procs, 0);
+    CHECK("the tools that joined it were recorded, once",
+          NULL != proc && 1 == jdata->num_procs);
+    if (NULL != proc) {
+        /* an application job without that rank */
+        pmix_pointer_array_set_item(jdata->procs, 0, NULL);
+        PMIX_RELEASE(proc);
+        jdata->num_procs = 0;
+    }
     req = PMIX_NEW(prte_pmix_server_req_t);
     PMIX_LOAD_PROCID(&req->target, "unit-test-tool@2", 0);
     req->uid = prte_process_info.euid;
@@ -3665,11 +4037,12 @@ static int test_tool_registration(void)
     pmix_pointer_array_set_item(jdata->procs, 0, proc);
     CHECK("...but may take one it already has",
           PRTE_SUCCESS == prte_pmix_server_register_tool(req));
+    CHECK("...which does not add to the job", 0 == jdata->num_procs);
     req->target.rank = PMIX_RANK_UNDEF;
     CHECK("...and a sentinel rank is refused for a known namespace too",
           PRTE_ERR_BAD_PARAM == prte_pmix_server_register_tool(req));
     CHECK("the may-join check refuses the same sentinel on the relay's behalf",
-          PRTE_ERR_BAD_PARAM == prte_pmix_server_tool_may_join(NULL, PMIX_RANK_WILDCARD,
+          PRTE_ERR_BAD_PARAM == prte_pmix_server_tool_may_join(NULL, NULL, PMIX_RANK_WILDCARD,
                                                                  prte_process_info.euid));
     PMIX_RELEASE(req);
 
@@ -3708,6 +4081,48 @@ static int test_tool_registration(void)
                       NULL != proc && 2 == proc->name.rank && node == proc->node);
                 CHECK("...and an app with no argv",
                       NULL != app && NULL == app->argv && NULL == app->app);
+
+                /* A second tool of the same name, under a rank of its own.
+                 * The job ends when as many have departed as it counts, so
+                 * one it does not count is one it does not wait for */
+                PMIX_LOAD_PROCID(&req->target, "unit-test-tool@3", 1);
+                req->uid = prte_process_info.euid;
+                req->pid = 4321;
+                CHECK("a second tool may join under its own rank",
+                      PRTE_SUCCESS == prte_pmix_server_register_tool(req));
+                proc = (prte_proc_t *) pmix_pointer_array_get_item(jdata->procs, 1);
+                CHECK("...and is recorded with its pid and node",
+                      NULL != proc && 1 == proc->name.rank && 4321 == proc->pid &&
+                      node == proc->node && PRTE_PROC_STATE_RUNNING == proc->state);
+                CHECK("...and counted by the job and its app",
+                      2 == jdata->num_procs && NULL != app && 2 == app->num_procs &&
+                      1 == app->first_rank);
+                CHECK("the same rank again is not counted twice",
+                      PRTE_SUCCESS == prte_pmix_server_register_tool(req) &&
+                      2 == jdata->num_procs);
+                if (NULL != proc && NULL != app) {
+                    /* it departs, as prte_state_base_track_procs() counts
+                     * it, and comes back while the first is still here */
+                    PRTE_FLAG_SET(proc, PRTE_PROC_FLAG_RECORDED);
+                    proc->state = PRTE_PROC_STATE_TERMINATED;
+                    jdata->num_terminated = 1;
+                    app->num_terminated = 1;
+                    req->pid = 4322;
+                    CHECK("one that left may come back",
+                          PRTE_SUCCESS == prte_pmix_server_register_tool(req));
+                    CHECK("...and is counted as present",
+                          2 == jdata->num_procs && 0 == jdata->num_terminated &&
+                          0 == app->num_terminated && 4322 == proc->pid &&
+                          PRTE_PROC_STATE_RUNNING == proc->state &&
+                          !PRTE_FLAG_TEST(proc, PRTE_PROC_FLAG_RECORDED));
+                    /* once all have gone the job is ending */
+                    PRTE_FLAG_SET(proc, PRTE_PROC_FLAG_RECORDED);
+                    jdata->num_terminated = 2;
+                    app->num_terminated = 2;
+                    CHECK("a job that is ending keeps its counts",
+                          PRTE_SUCCESS == prte_pmix_server_register_tool(req) &&
+                          2 == jdata->num_terminated && 2 == jdata->num_procs);
+                }
                 pmix_pointer_array_set_item(prte_job_data, jdata->index, NULL);
                 PMIX_RELEASE(jdata);
             }
@@ -4336,6 +4751,305 @@ static void dep_drop_job(prte_job_t *jdata)
         pmix_pointer_array_set_item(prte_job_data, jdata->index, NULL);
         PMIX_RELEASE(jdata);
     }
+}
+
+/*
+ * An answer finds its request by the room number it echoes back, and that
+ * number comes off the wire into a table every kind of request shares.  A
+ * room is reused as soon as its occupant retires, so an answer that crossed a
+ * retirement - or a wrong one - can name a live request of another kind, and
+ * completing it calls a callback that request never set up and empties a room
+ * somebody else is waiting on.  Each answer must find only its own kind.
+ *
+ * The foreign request below has every callback these answers could call; it is filed
+ * as a monitor request, which none of them answers.  Each answer is then sent
+ * once more to a request of its own kind, so the test cannot pass by finding
+ * nothing at all.
+ */
+static int kind_calls;
+static void kind_opcb(pmix_status_t status, void *cbdata)
+{
+    PRTE_HIDE_UNUSED_PARAMS(status, cbdata);
+    ++kind_calls;
+}
+static void kind_spcb(pmix_status_t status, char nspace[], void *cbdata)
+{
+    PRTE_HIDE_UNUSED_PARAMS(status, nspace, cbdata);
+    ++kind_calls;
+}
+static void kind_infocb(pmix_status_t status, pmix_info_t *info, size_t ninfo, void *cbdata,
+                        pmix_release_cbfunc_t release_fn, void *release_cbdata)
+{
+    PRTE_HIDE_UNUSED_PARAMS(status, info, ninfo, cbdata, release_fn, release_cbdata);
+    ++kind_calls;
+}
+static void kind_lkcb(pmix_status_t status, pmix_pdata_t data[], size_t ndata, void *cbdata)
+{
+    PRTE_HIDE_UNUSED_PARAMS(status, data, ndata, cbdata);
+    ++kind_calls;
+}
+
+static prte_pmix_server_req_t *kind_req(prte_pmix_server_req_kind_t kind)
+{
+    prte_pmix_server_req_t *req = PMIX_NEW(prte_pmix_server_req_t);
+
+    req->opcbfunc = kind_opcb;
+    req->spcbfunc = kind_spcb;
+    req->infocbfunc = kind_infocb;
+    req->lkcbfunc = kind_lkcb;
+    prte_pmix_server_req_track(req, kind);
+    return req;
+}
+
+/* send each of the four answers to a room */
+static void answer_log(pmix_proc_t *hnp, int room)
+{
+    pmix_data_buffer_t *buf;
+    pmix_status_t st = PMIX_ERROR;
+
+    PMIX_DATA_BUFFER_CREATE(buf);
+    (void) PMIx_Data_pack(NULL, buf, &room, 1, PMIX_INT);
+    (void) PMIx_Data_pack(NULL, buf, &st, 1, PMIX_STATUS);
+    pmix_server_logging_resp(PRTE_SUCCESS, hnp, buf, PRTE_RML_TAG_LOGGING_RESP, NULL);
+    PMIX_DATA_BUFFER_RELEASE(buf);
+}
+static void answer_data(pmix_proc_t *hnp, int room)
+{
+    pmix_data_buffer_t *buf;
+
+    /* the room alone: the command cannot be read, which is answered as a
+     * failure to whoever is in the room */
+    PMIX_DATA_BUFFER_CREATE(buf);
+    (void) PMIx_Data_pack(NULL, buf, &room, 1, PMIX_INT);
+    pmix_server_keyval_client(PRTE_SUCCESS, hnp, buf, PRTE_RML_TAG_DATA_CLIENT, NULL);
+    PMIX_DATA_BUFFER_RELEASE(buf);
+}
+static void answer_sched(pmix_proc_t *hnp, int room)
+{
+    pmix_data_buffer_t *buf;
+    pmix_status_t st = PMIX_ERROR;
+
+    PMIX_DATA_BUFFER_CREATE(buf);
+    (void) PMIx_Data_pack(NULL, buf, &st, 1, PMIX_STATUS);
+    (void) PMIx_Data_pack(NULL, buf, &room, 1, PMIX_INT);
+    pmix_server_alloc_request_resp(PRTE_SUCCESS, hnp, buf, PRTE_RML_TAG_SCHED_RESP, NULL);
+    PMIX_DATA_BUFFER_RELEASE(buf);
+}
+static void answer_spawn(pmix_proc_t *hnp, int room)
+{
+    pmix_nspace_t none;
+
+    PRTE_HIDE_UNUSED_PARAMS(hnp);
+    PMIX_LOAD_NSPACE(none, NULL);
+    pmix_server_notify_spawn(none, room, PMIX_ERROR);
+}
+
+static int test_request_kinds(void)
+{
+    int failures = 0;
+    prte_pmix_server_req_t *foreign, *own;
+    pmix_proc_t hnp;
+    struct {
+        const char *what;
+        prte_pmix_server_req_kind_t kind;
+        void (*answer)(pmix_proc_t *, int);
+    } a[] = {
+        {"a log answer", PRTE_PMIX_SERVER_REQ_LOG, answer_log},
+        {"a data-server answer", PRTE_PMIX_SERVER_REQ_DATA, answer_data},
+        {"a scheduler answer", PRTE_PMIX_SERVER_REQ_SCHED, answer_sched},
+        {"a spawn answer", PRTE_PMIX_SERVER_REQ_SPAWN, answer_spawn},
+    };
+    char label[160];
+    int room;
+
+    PMIX_CONSTRUCT(&prte_pmix_server_globals.local_reqs, pmix_pointer_array_t);
+    pmix_pointer_array_init(&prte_pmix_server_globals.local_reqs, 8, INT32_MAX, 8);
+    PMIX_LOAD_PROCID(&hnp, PRTE_PROC_MY_NAME->nspace, 0);
+
+    CHECK("an unfiled request has no kind",
+          NULL == prte_pmix_server_req_find(-1, PRTE_PMIX_SERVER_REQ_LOG));
+
+    foreign = kind_req(PRTE_PMIX_SERVER_REQ_MONITOR);
+    room = foreign->local_index;
+    CHECK("the foreign request is filed", 0 <= room);
+    CHECK("...and found under its own kind",
+          foreign == prte_pmix_server_req_find(room, PRTE_PMIX_SERVER_REQ_MONITOR));
+
+    for (size_t n = 0; n < sizeof(a) / sizeof(a[0]); n++) {
+        kind_calls = 0;
+        a[n].answer(&hnp, room);
+        snprintf(label, sizeof(label), "%s does not complete another kind of request", a[n].what);
+        CHECK(label, 0 == kind_calls);
+        snprintf(label, sizeof(label), "%s leaves another kind's room occupied", a[n].what);
+        CHECK(label, foreign == pmix_pointer_array_get_item(&prte_pmix_server_globals.local_reqs,
+                                                           room));
+
+        own = kind_req(a[n].kind);
+        PMIX_RETAIN(own);   // so it can be inspected after an answer releases it
+        kind_calls = 0;
+        a[n].answer(&hnp, own->local_index);
+        snprintf(label, sizeof(label), "%s completes its own kind of request", a[n].what);
+        CHECK(label, 1 == kind_calls);
+        /* an answer that empties the room has released the request with it;
+         * the scheduler's leaves both to the release callback it passes on */
+        if (own == pmix_pointer_array_get_item(&prte_pmix_server_globals.local_reqs,
+                                               own->local_index)) {
+            pmix_pointer_array_set_item(&prte_pmix_server_globals.local_reqs,
+                                        own->local_index, NULL);
+            PMIX_RELEASE(own);
+        }
+        PMIX_RELEASE(own);
+    }
+
+    pmix_pointer_array_set_item(&prte_pmix_server_globals.local_reqs, room, NULL);
+    PMIX_RELEASE(foreign);
+    PMIX_DESTRUCT(&prte_pmix_server_globals.local_reqs);
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_request_kinds\n");
+    }
+    return failures;
+}
+
+/*
+ * A daemon's map of the DVM arrives from its parent as a nidmap: node names,
+ * aliases, a daemon vpid per node, and each node's slot in the node pool.
+ * The vpids size the daemon job's proc table, the slots size the node pool,
+ * and the vpid span sizes the failure bitmaps - and the message says nothing
+ * else that bounds them.  A slot the pool could not grow to was written past
+ * the end of the "seen" array anyway; an uncompressed name list that was not
+ * NUL-terminated was split past its end; and a list of names was split into a
+ * string per entry before anything checked it against the number of nodes.
+ */
+static void nidmap_bo(pmix_data_buffer_t *buf, const void *data, size_t len)
+{
+    pmix_byte_object_t bo;
+    bool compressed = false;
+
+    bo.bytes = (char *) data;
+    bo.size = len;
+    (void) PMIx_Data_pack(NULL, buf, &compressed, 1, PMIX_BOOL);
+    (void) PMIx_Data_pack(NULL, buf, &bo, 1, PMIX_BYTE_OBJECT);
+}
+
+static pmix_data_buffer_t *nidmap_msg(pmix_rank_t ndmns, const char *names, size_t nameslen,
+                                      const char *aliases, const pmix_rank_t *vpids,
+                                      const int32_t *ndidx, size_t nnodes)
+{
+    pmix_data_buffer_t *buf;
+    uint8_t u8 = 0;
+
+    PMIX_DATA_BUFFER_CREATE(buf);
+    (void) PMIx_Data_pack(NULL, buf, &u8, 1, PMIX_UINT8);
+    (void) PMIx_Data_pack(NULL, buf, &ndmns, 1, PMIX_PROC_RANK);
+    nidmap_bo(buf, names, nameslen);
+    nidmap_bo(buf, aliases, strlen(aliases) + 1);
+    nidmap_bo(buf, vpids, nnodes * sizeof(pmix_rank_t));
+    nidmap_bo(buf, ndidx, nnodes * sizeof(int32_t));
+    return buf;
+}
+
+static int test_nidmap_decode(void)
+{
+    int failures = 0, rc, poolsize;
+    prte_proc_type_t save_type = prte_process_info.proc_type;
+    pmix_rank_t save_ndmns = prte_process_info.num_daemons;
+    pmix_pointer_array_t *save_pool = prte_node_pool, *save_topos = prte_node_topologies;
+    pmix_pointer_array_t *save_jobs = prte_job_data;
+    prte_job_t *daemons;
+    prte_topology_t *t;
+    pmix_data_buffer_t *buf;
+    const char names[] = "nid-a,nid-b";
+    const char aliases[] = "PRTENONE;PRTENONE";
+    pmix_rank_t vp[2] = {0, 1};
+    int32_t ix[2] = {0, 1};
+    char *many;
+    pmix_proc_t save_name = *PRTE_PROC_MY_NAME;
+
+    /* the decoder unpacks as this process, which PMIx finds by nspace */
+    PMIX_LOAD_PROCID(PRTE_PROC_MY_NAME, pmix_me.nspace, 1);
+    prte_job_data = PMIX_NEW(pmix_pointer_array_t);
+    pmix_pointer_array_init(prte_job_data, 2, INT_MAX, 2);
+    prte_node_pool = PMIX_NEW(pmix_pointer_array_t);
+    pmix_pointer_array_init(prte_node_pool, 2, INT_MAX, 2);
+    prte_node_topologies = PMIX_NEW(pmix_pointer_array_t);
+    pmix_pointer_array_init(prte_node_topologies, 2, INT_MAX, 2);
+    t = PMIX_NEW(prte_topology_t);
+    pmix_pointer_array_set_item(prte_node_topologies, 0, t);
+    daemons = PMIX_NEW(prte_job_t);
+    PMIX_LOAD_NSPACE(daemons->nspace, PRTE_PROC_MY_NAME->nspace);
+    prte_set_job_data_object(daemons);
+    /* decode as a daemon, one that already knows the span - so a good map
+     * changes nothing the routing tree would be rebuilt for */
+    prte_process_info.proc_type = PRTE_PROC_DAEMON;
+    prte_process_info.num_daemons = 2;
+
+    /* a map that is fine, so the refusals below are refusals */
+    buf = nidmap_msg(2, names, sizeof(names), aliases, vp, ix, 2);
+    rc = prte_util_decode_nidmap(buf);
+    PMIX_DATA_BUFFER_RELEASE(buf);
+    CHECK("nidmap: a well-formed map decodes", PRTE_SUCCESS == rc);
+    CHECK("...and places both nodes",
+          NULL != pmix_pointer_array_get_item(prte_node_pool, 0) &&
+          NULL != pmix_pointer_array_get_item(prte_node_pool, 1));
+    poolsize = prte_node_pool->size;
+
+    /* an uncompressed name list without its terminator */
+    buf = nidmap_msg(2, names, sizeof(names) - 1, aliases, vp, ix, 2);
+    rc = prte_util_decode_nidmap(buf);
+    PMIX_DATA_BUFFER_RELEASE(buf);
+    CHECK("nidmap: an unterminated name list is refused", PRTE_SUCCESS != rc);
+
+    /* a pool slot no DVM has */
+    ix[1] = (1 << 22) + 8;
+    buf = nidmap_msg(2, names, sizeof(names), aliases, vp, ix, 2);
+    rc = prte_util_decode_nidmap(buf);
+    PMIX_DATA_BUFFER_RELEASE(buf);
+    ix[1] = 1;
+    CHECK("nidmap: a pool slot past any DVM is refused", PRTE_SUCCESS != rc);
+    CHECK("...without growing the pool to it", poolsize == prte_node_pool->size);
+
+    /* a vpid outside the span the message itself declares */
+    vp[1] = 7;
+    buf = nidmap_msg(2, names, sizeof(names), aliases, vp, ix, 2);
+    rc = prte_util_decode_nidmap(buf);
+    PMIX_DATA_BUFFER_RELEASE(buf);
+    vp[1] = 1;
+    CHECK("nidmap: a vpid outside the span is refused", PRTE_SUCCESS != rc);
+    CHECK("...and adds no daemon", NULL == pmix_pointer_array_get_item(daemons->procs, 7));
+
+    /* a vpid span no DVM has */
+    buf = nidmap_msg((pmix_rank_t) (1 << 22) + 8, names, sizeof(names), aliases, vp, ix, 2);
+    rc = prte_util_decode_nidmap(buf);
+    PMIX_DATA_BUFFER_RELEASE(buf);
+    CHECK("nidmap: a vpid span past any DVM is refused", PRTE_SUCCESS != rc);
+    CHECK("...and leaves the daemon count alone", 2 == prte_process_info.num_daemons);
+
+    /* far more names than nodes */
+    many = (char *) malloc(2 * 4096);
+    for (int i = 0; i < 4096; i++) {
+        many[2 * i] = 'a';
+        many[2 * i + 1] = ',';
+    }
+    many[2 * 4096 - 1] = '\0';
+    buf = nidmap_msg(2, many, 2 * 4096, aliases, vp, ix, 2);
+    rc = prte_util_decode_nidmap(buf);
+    PMIX_DATA_BUFFER_RELEASE(buf);
+    free(many);
+    CHECK("nidmap: a name list longer than the vpid list is refused", PRTE_SUCCESS != rc);
+
+    prte_process_info.proc_type = save_type;
+    prte_process_info.num_daemons = save_ndmns;
+    *PRTE_PROC_MY_NAME = save_name;
+    PMIX_RELEASE(prte_job_data);
+    PMIX_RELEASE(prte_node_pool);
+    PMIX_RELEASE(prte_node_topologies);
+    prte_job_data = save_jobs;
+    prte_node_pool = save_pool;
+    prte_node_topologies = save_topos;
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_nidmap_decode\n");
+    }
+    return failures;
 }
 
 static int test_connection_departures(void)
@@ -4980,6 +5694,8 @@ static int test_access(void)
         fprintf(stderr, "FAIL [access]: PMIx_tool_init: %s\n", PMIx_Error_string(prc));
         return 1;
     }
+    /* later tests unpack as this process, which PMIx resolves by nspace */
+    PMIX_XFER_PROCID(&pmix_me, &me);
     /* the users we judge, as the server's initialization would set up */
     PMIX_CONSTRUCT(&prte_pmix_server_globals.users, pmix_list_t);
 
@@ -5023,6 +5739,79 @@ static int test_access(void)
     CHECK("access/listed-second", prte_pmix_server_job_permitted(9998, jdata));
     CHECK("access/still-stranger", !prte_pmix_server_job_permitted(ACC_STRANGER, jdata));
     CHECK("access/still-owner", prte_pmix_server_job_permitted(ACC_OWNER, jdata));
+    /* ...but access is not acting as the job: what is done as the job is
+     * done as its owner, so only the owner, root and our own user may take
+     * one of its ranks or be the parent of a job of its */
+    CHECK("owner/owner", prte_pmix_server_job_owner_permitted(ACC_OWNER, jdata));
+    CHECK("owner/root", prte_pmix_server_job_owner_permitted(0, jdata));
+    CHECK("owner/our-user", prte_pmix_server_job_owner_permitted(prte_process_info.euid, jdata));
+    CHECK("owner/listed", !prte_pmix_server_job_owner_permitted(ACC_LISTED, jdata));
+    CHECK("owner/stranger", !prte_pmix_server_job_owner_permitted(ACC_STRANGER, jdata));
+    CHECK("owner/no-uid", !prte_pmix_server_job_owner_permitted(PRTE_INVALID_UID, jdata));
+    /* the owner's group goes with its uid wherever the DVM speaks for the
+     * owner - recorded, or else the owner's primary group */
+    {
+        prte_job_t *gj = PMIX_NEW(prte_job_t);
+        uint32_t g = 4343;
+        /* a user that exists and is not the one the DVM runs as */
+        uid_t pu = (0 == prte_process_info.euid) ? geteuid() : 0;
+        struct passwd *ppw = getpwuid(pu);
+
+        gj->uid = pu;
+        gj->gid = 4444;
+        prte_set_attribute(&gj->attributes, PRTE_JOB_OWNER_GID, PRTE_ATTR_GLOBAL, &g,
+                           PMIX_UINT32);
+        CHECK("owner-gid/recorded", 4343 == prte_pmix_server_job_owner_gid(gj));
+        prte_remove_attribute(&gj->attributes, PRTE_JOB_OWNER_GID);
+        CHECK("owner-gid/job", 4444 == prte_pmix_server_job_owner_gid(gj));
+        gj->gid = PRTE_INVALID_GID;
+        if (pu != prte_process_info.euid && NULL != ppw) {
+            CHECK("owner-gid/primary", ppw->pw_gid == prte_pmix_server_job_owner_gid(gj));
+        }
+        gj->uid = prte_process_info.euid;
+        CHECK("owner-gid/ours", prte_process_info.egid == prte_pmix_server_job_owner_gid(gj));
+        PMIX_RELEASE(gj);
+    }
+    {
+        pmix_proc_t parent;
+        bool made = false;
+        unsigned int savelimit = prte_pmix_server_globals.tool_rank_limit;
+
+        if (NULL == prte_job_data) {
+            prte_job_data = PMIX_NEW(pmix_pointer_array_t);
+            pmix_pointer_array_init(prte_job_data, 8, INT32_MAX, 8);
+            made = true;
+        }
+        PMIX_LOAD_NSPACE(jdata->nspace, "unit-test-access-parent@1");
+        CHECK("owner/job-filed", PRTE_SUCCESS == prte_set_job_data_object(jdata));
+        PMIX_LOAD_PROCID(&parent, "unit-test-access-parent@1", 0);
+        id = ACC_LISTED;
+        PMIX_INFO_LOAD(&info[0], PMIX_USERID, &id, PMIX_UINT32);
+        CHECK("parent/listed-refused",
+              !prte_pmix_server_parent_permitted(&other, info, 1, &parent));
+        PMIX_INFO_DESTRUCT(&info[0]);
+        PMIX_INFO_LOAD(&info[0], PMIX_USERID, &owner, PMIX_UINT32);
+        CHECK("parent/owner", prte_pmix_server_parent_permitted(&other, info, 1, &parent));
+        PMIX_INFO_DESTRUCT(&info[0]);
+        CHECK("parent/ourselves",
+              prte_pmix_server_parent_permitted(PRTE_PROC_MY_NAME, NULL, 0, &parent));
+        CHECK("parent/own-job", prte_pmix_server_parent_permitted(&parent, NULL, 0, &parent));
+        /* a tool's namespace takes any rank below the limit, so only the
+         * owner rule can refuse here */
+        prte_pmix_server_globals.tool_rank_limit = 1048576;
+        PRTE_FLAG_SET(jdata, PRTE_JOB_FLAG_TOOL);
+        CHECK("join/listed-refused",
+              PRTE_EXISTS == prte_pmix_server_tool_may_join(jdata->nspace, jdata, 0, ACC_LISTED));
+        CHECK("join/owner",
+              PRTE_SUCCESS == prte_pmix_server_tool_may_join(jdata->nspace, jdata, 0, ACC_OWNER));
+        PRTE_FLAG_UNSET(jdata, PRTE_JOB_FLAG_TOOL);
+        prte_pmix_server_globals.tool_rank_limit = savelimit;
+        pmix_pointer_array_set_item(prte_job_data, jdata->index, NULL);
+        if (made) {
+            PMIX_RELEASE(prte_job_data);
+            prte_job_data = NULL;
+        }
+    }
     CHECK("access/rtos-unknown-name",
           PRTE_SUCCESS != prte_state_base_set_runtime_options(jdata,
                                                               "users=prte-unit-no-such-user"));
@@ -5181,6 +5970,41 @@ static int test_access(void)
         PMIX_INFO_LOAD(&info[0], PMIX_USERID, &id, PMIX_UINT32);
         CHECK("dvm/no-scheduler-empty-name", !prte_pmix_server_dvm_permitted(&other, info, 1));
         PMIX_INFO_DESTRUCT(&info[0]);
+        /* the scheduler is its own name exactly: another rank of its
+         * namespace, or a wildcard, is not it */
+        PMIX_LOAD_PROCID(&prte_pmix_server_globals.scheduler, "unit-test-access-sched", 0);
+        CHECK("scheduler/exact", prte_pmix_server_is_scheduler(&prte_pmix_server_globals.scheduler));
+        PMIX_LOAD_PROCID(&other, "unit-test-access-sched", 1);
+        CHECK("scheduler/other-rank", !prte_pmix_server_is_scheduler(&other));
+        PMIX_LOAD_PROCID(&other, "unit-test-access-sched", PMIX_RANK_WILDCARD);
+        CHECK("scheduler/wildcard-rank", !prte_pmix_server_is_scheduler(&other));
+        CHECK("scheduler/namespace", prte_pmix_server_scheduler_nspace("unit-test-access-sched"));
+        CHECK("scheduler/other-namespace",
+              !prte_pmix_server_scheduler_nspace("unit-test-access-sched2"));
+        id = ACC_STRANGER;
+        PMIX_INFO_LOAD(&info[0], PMIX_USERID, &id, PMIX_UINT32);
+        CHECK("dvm/scheduler-other-rank", !prte_pmix_server_dvm_permitted(&other, info, 1));
+        PMIX_INFO_DESTRUCT(&info[0]);
+        /* and nothing may take that namespace as a tool, at any rank - a
+         * tool that took it from its environment is told it exists, so it
+         * connects again under a name of its own */
+        unsigned int savelimit = prte_pmix_server_globals.tool_rank_limit;
+        prte_pmix_server_globals.tool_rank_limit = 1048576;
+        CHECK("scheduler/tool-may-not-join-its-name",
+              PRTE_EXISTS == prte_pmix_server_tool_may_join("unit-test-access-sched", NULL, 0,
+                                                            prte_process_info.euid));
+        CHECK("scheduler/tool-may-not-join-its-namespace",
+              PRTE_EXISTS == prte_pmix_server_tool_may_join("unit-test-access-sched", NULL, 1,
+                                                            prte_process_info.euid));
+        CHECK("scheduler/tool-may-join-another",
+              PRTE_SUCCESS == prte_pmix_server_tool_may_join("unit-test-access-tool", NULL, 0,
+                                                             prte_process_info.euid));
+        PMIX_LOAD_PROCID(&prte_pmix_server_globals.scheduler, NULL, PMIX_RANK_INVALID);
+        CHECK("scheduler/none-reserves-nothing",
+              !prte_pmix_server_scheduler_nspace("unit-test-access-sched") &&
+              !prte_pmix_server_scheduler_nspace(""));
+        prte_pmix_server_globals.tool_rank_limit = savelimit;
+        PMIX_LOAD_PROCID(&other, "unit-test-access-tool", 0);
         prte_pmix_server_globals.scheduler = savesched;
 
         /* the DVM started with --rtos users=: those users too, and only
@@ -5246,10 +6070,38 @@ static int test_access(void)
         CHECK("sched/resolve", PRTE_SUCCESS == prte_pmix_server_scheduler_uids_resolve());
         CHECK("sched/listed", prte_pmix_server_scheduler_permitted(ACC_LISTED));
         CHECK("sched/still-stranger", !prte_pmix_server_scheduler_permitted(ACC_STRANGER));
+        /* the same users, as the PMIX_SERVER_UID list the DVM connects to
+         * its scheduler with: root, ours, the listed one, each once (root
+         * was listed by name too) */
+        {
+            char *ul = prte_pmix_server_scheduler_uid_list();
+            char want[64];
+
+            if (0 == prte_process_info.euid) {
+                snprintf(want, sizeof(want), "0,%u", (unsigned) ACC_LISTED);
+            } else {
+                snprintf(want, sizeof(want), "0,%u,%u", (unsigned) prte_process_info.euid,
+                         (unsigned) ACC_LISTED);
+            }
+            CHECK("sched/uid-list", NULL != ul && 0 == strcmp(ul, want));
+            free(ul);
+        }
         snprintf(list, sizeof(list), "prte-unit-no-such-user");
         prte_pmix_server_globals.scheduler_uids = list;
         CHECK("sched/unknown-name", PRTE_SUCCESS != prte_pmix_server_scheduler_uids_resolve());
         CHECK("sched/unknown-cleared", !prte_pmix_server_scheduler_permitted(ACC_LISTED));
+        {
+            char *ul = prte_pmix_server_scheduler_uid_list();
+            char want[32];
+
+            if (0 == prte_process_info.euid) {
+                snprintf(want, sizeof(want), "0");
+            } else {
+                snprintf(want, sizeof(want), "0,%u", (unsigned) prte_process_info.euid);
+            }
+            CHECK("sched/uid-list-unlisted", NULL != ul && 0 == strcmp(ul, want));
+            free(ul);
+        }
         prte_pmix_server_globals.scheduler_uids = saveuids;
         (void) prte_pmix_server_scheduler_uids_resolve();
     }
@@ -5335,14 +6187,13 @@ static int test_access(void)
         PMIX_RELEASE(prte_job_data);
         prte_job_data = NULL;
     }
-    /* relaying a request: whom a relay may speak for, whom we attribute
-     * its request to, and whom we say we act for when we pass it on */
+    /* relaying a request: whom a relay may act for, whom we attribute
+     * its request to, and what we pass on */
     {
-        pmix_info_t rel[4], out[4 + PRTE_PMIX_ORIGIN_MAX];
-        uint32_t ruid = ACC_LISTED, rgid = ACC_OWNGRP, claim = 4242, reqg = 77;
-        uint32_t myuid = (uint32_t) prte_process_info.euid, v = 0;
+        pmix_info_t rel[4], out[4];
+        uint32_t ruid = ACC_LISTED, rgid = ACC_OWNGRP, reqg = 77, v = 0;
         uid_t got = 0;
-        size_t nout, k, nuid, norig, nreq;
+        size_t nout, k, nuid, ngid, nreq;
 
         CHECK("relay/same-user-permitted",
               prte_pmix_server_relay_permitted(ACC_LISTED, ACC_LISTED));
@@ -5350,80 +6201,42 @@ static int test_access(void)
               prte_pmix_server_relay_permitted(prte_process_info.euid, 4242));
         CHECK("relay/other-user-refused", !prte_pmix_server_relay_permitted(ACC_LISTED, 4242));
 
-        /* a claim from a relay that may not make it is not believed */
-        PMIX_INFO_LOAD(&rel[0], PMIX_USERID, &ruid, PMIX_UINT32);
-        PMIX_INFO_LOAD(&rel[1], PMIX_ORIGIN_USERID, &claim, PMIX_UINT32);
-        CHECK("relay/unpermitted-claim-is-the-relays",
-              prte_pmix_server_requester_uid(rel, 2, &got) && ACC_LISTED == got);
-        PMIX_INFO_DESTRUCT(&rel[0]);
-        PMIX_INFO_LOAD(&rel[0], PMIX_USERID, &myuid, PMIX_UINT32);
-        CHECK("relay/trusted-claim-believed",
-              prte_pmix_server_requester_uid(rel, 2, &got) && 4242 == got);
-        PMIX_INFO_DESTRUCT(&rel[0]);
-        PMIX_INFO_DESTRUCT(&rel[1]);
-
-        /* the group is always that of the process the request is
-         * attributed to - never one process's user with another's group */
+        /* the request is the uid and gid PMIx gave us - the first of each,
+         * as PMIx gives only one */
         PMIX_INFO_LOAD(&rel[0], PMIX_USERID, &ruid, PMIX_UINT32);
         PMIX_INFO_LOAD(&rel[1], PMIX_GRPID, &rgid, PMIX_UINT32);
-        PMIX_INFO_LOAD(&rel[2], PMIX_ORIGIN_USERID, &claim, PMIX_UINT32);
-        PMIX_INFO_LOAD(&rel[3], PMIX_ORIGIN_GRPID, &reqg, PMIX_UINT32);
-        CHECK("relay/unpermitted-claim-group-is-the-relays",
-              (gid_t) ACC_OWNGRP == prte_pmix_server_requester_gid(rel, 4));
-        PMIX_INFO_DESTRUCT(&rel[0]);
-        PMIX_INFO_LOAD(&rel[0], PMIX_USERID, &myuid, PMIX_UINT32);
-        CHECK("relay/trusted-claim-group-believed",
-              (gid_t) 77 == prte_pmix_server_requester_gid(rel, 4));
-        CHECK("relay/trusted-claim-without-group-has-none",
-              PRTE_INVALID_GID == prte_pmix_server_requester_gid(rel, 3));
-        CHECK("relay/no-group-given",
-              PRTE_INVALID_GID == prte_pmix_server_requester_gid(rel, 1));
-        PMIX_INFO_DESTRUCT(&rel[0]);
-        PMIX_INFO_DESTRUCT(&rel[1]);
+        PMIX_INFO_LOAD(&rel[2], PMIX_REQUESTED_GRPID, &reqg, PMIX_UINT32);
+        CHECK("relay/requester-is-the-stamped-uid",
+              prte_pmix_server_requester_uid(rel, 3, &got) && ACC_LISTED == got);
+        CHECK("relay/requester-group-is-the-stamped-gid",
+              (gid_t) ACC_OWNGRP == prte_pmix_server_requester_gid(rel, 3));
+        CHECK("relay/requested-group-is-not-the-requesters",
+              PRTE_INVALID_GID == prte_pmix_server_requester_gid(&rel[2], 1));
+        CHECK("relay/no-uid-no-requester", !prte_pmix_server_requester_uid(&rel[1], 2, &got));
+        CHECK("relay/no-group-given", PRTE_INVALID_GID == prte_pmix_server_requester_gid(rel, 1));
         PMIX_INFO_DESTRUCT(&rel[2]);
-        PMIX_INFO_DESTRUCT(&rel[3]);
 
-        /* passing one on: our own stamped identity does not travel, the
-         * process we heard from goes as the origin, the rest as it was */
-        PMIX_INFO_LOAD(&rel[0], PMIX_USERID, &ruid, PMIX_UINT32);
-        PMIX_INFO_LOAD(&rel[1], "prte.unit.other", "x", PMIX_STRING);
-        PMIX_INFO_LOAD(&rel[2], PMIX_GRPID, &rgid, PMIX_UINT32);
+        /* passing one on: the identity PMIx gave us travels as it is, and
+         * the rest with it */
+        PMIX_INFO_LOAD(&rel[2], "prte.unit.data", "x", PMIX_STRING);
         PMIX_INFO_LOAD(&rel[3], PMIX_REQUESTED_GRPID, &reqg, PMIX_UINT32);
-        PMIX_INFO_CONSTRUCT(&out[0]);
         nout = prte_pmix_server_relay_copy(out, rel, 4);
-        nuid = norig = nreq = 0;
+        nuid = ngid = nreq = 0;
         for (k = 0; k < nout; k++) {
-            if (PMIX_CHECK_KEY(&out[k], PMIX_USERID) || PMIX_CHECK_KEY(&out[k], PMIX_GRPID)) {
+            if (PMIX_CHECK_KEY(&out[k], PMIX_USERID)) {
                 ++nuid;
-            } else if (PMIX_CHECK_KEY(&out[k], PMIX_ORIGIN_USERID)) {
-                ++norig;
                 v = out[k].value.data.uint32;
+            } else if (PMIX_CHECK_KEY(&out[k], PMIX_GRPID)) {
+                ++ngid;
+                CHECK("relay/stamped-gid-copied-unchanged", ACC_OWNGRP == out[k].value.data.uint32);
             } else if (PMIX_CHECK_KEY(&out[k], PMIX_REQUESTED_GRPID)) {
                 ++nreq;
             }
         }
-        CHECK("relay/stamped-identity-not-copied", 0 == nuid);
-        CHECK("relay/requester-goes-as-origin", 1 == norig && ACC_LISTED == v);
+        CHECK("relay/stamped-uid-copied-unchanged", 1 == nuid && ACC_LISTED == v);
+        CHECK("relay/stamped-gid-copied-once", 1 == ngid);
         CHECK("relay/requested-group-copied", 1 == nreq);
-        CHECK("relay/origin-uid-and-gid-added", 4 == nout);
-        for (k = 0; k < nout; k++) {
-            PMIX_INFO_DESTRUCT(&out[k]);
-        }
-        PMIX_INFO_DESTRUCT(&rel[0]);
-
-        /* a trusted relay's claim is what we pass on */
-        PMIX_INFO_LOAD(&rel[0], PMIX_ORIGIN_USERID, &claim, PMIX_UINT32);
-        PMIX_INFO_DESTRUCT(&rel[2]);
-        PMIX_INFO_LOAD(&rel[2], PMIX_USERID, &myuid, PMIX_UINT32);
-        nout = prte_pmix_server_relay_copy(out, rel, 4);
-        norig = 0;
-        for (k = 0; k < nout; k++) {
-            if (PMIX_CHECK_KEY(&out[k], PMIX_ORIGIN_USERID)) {
-                ++norig;
-                v = out[k].value.data.uint32;
-            }
-        }
-        CHECK("relay/trusted-claim-passed-on", 1 == norig && 4242 == v);
+        CHECK("relay/nothing-added", 4 == nout);
         for (k = 0; k < nout; k++) {
             PMIX_INFO_DESTRUCT(&out[k]);
         }
@@ -5453,6 +6266,45 @@ static int test_access(void)
                 PMIX_INFO_DESTRUCT(&out[k]);
             }
         }
+        /* nor is a requester type: PMIx stamps one on a spawn only, and
+         * nothing passed on here is a spawn, so it is the sender's word.
+         * The pid PMIx stamped goes on with the uid and gid */
+        {
+            pmix_info_t typ[5], tout[5];
+            pid_t rpid = 4321;
+            size_t ntype = 0, npid = 0, nid = 0;
+
+            PMIX_INFO_LOAD(&typ[0], PMIX_USERID, &ruid, PMIX_UINT32);
+            PMIX_INFO_LOAD(&typ[1], PMIX_GRPID, &rgid, PMIX_UINT32);
+            PMIX_INFO_LOAD(&typ[2], PMIX_REQUESTOR_PID, &rpid, PMIX_PID);
+            PMIX_INFO_LOAD(&typ[3], PMIX_REQUESTOR_IS_TOOL, NULL, PMIX_BOOL);
+            PMIX_INFO_LOAD(&typ[4], PMIX_REQUESTOR_IS_CLIENT, NULL, PMIX_BOOL);
+            CHECK("relay/type-keys-known",
+                  prte_pmix_server_is_requester_type_key(PMIX_REQUESTOR_IS_TOOL) &&
+                  prte_pmix_server_is_requester_type_key(PMIX_REQUESTOR_IS_CLIENT) &&
+                  !prte_pmix_server_is_requester_type_key(PMIX_REQUESTOR_PID));
+            nout = prte_pmix_server_relay_copy(tout, typ, 5);
+            for (k = 0; k < nout; k++) {
+                if (prte_pmix_server_is_requester_type_key(tout[k].key)) {
+                    ++ntype;
+                } else if (PMIX_CHECK_KEY(&tout[k], PMIX_REQUESTOR_PID)) {
+                    ++npid;
+                    CHECK("relay/pid-copied-unchanged", rpid == tout[k].value.data.pid);
+                } else if (PMIX_CHECK_KEY(&tout[k], PMIX_USERID) ||
+                           PMIX_CHECK_KEY(&tout[k], PMIX_GRPID)) {
+                    ++nid;
+                }
+            }
+            CHECK("relay/requester-type-not-copied", 0 == ntype);
+            CHECK("relay/pid-copied", 1 == npid);
+            CHECK("relay/type-dropped-identity-kept", 2 == nid && 3 == nout);
+            for (k = 0; k < nout; k++) {
+                PMIX_INFO_DESTRUCT(&tout[k]);
+            }
+            for (k = 0; k < 5; k++) {
+                PMIX_INFO_DESTRUCT(&typ[k]);
+            }
+        }
         for (k = 0; k < 4; k++) {
             PMIX_INFO_DESTRUCT(&rel[k]);
         }
@@ -5462,6 +6314,429 @@ static int test_access(void)
     /* PMIx is finalized in main(), after the frameworks are closed: in an
      * --enable-mca-dso build, finalizing it unloads the component code
      * those frameworks still have to close */
+    return failures;
+}
+
+/* what the daemon command handler handed filem's job_complete, if anything */
+static pmix_nspace_t completed_job;
+static void record_job_complete(const pmix_nspace_t job)
+{
+    PMIX_LOAD_NSPACE(completed_job, job);
+}
+
+/* a job-cleanup command for `job`, from `from` */
+static void cleanup_cmd(const pmix_proc_t *from, const char *job)
+{
+    prte_daemon_cmd_flag_t cmd = PRTE_DAEMON_DVM_CLEANUP_JOB_CMD;
+    pmix_data_buffer_t *buf;
+    pmix_proc_t sender = *from;
+    pmix_nspace_t ns;
+
+    PMIX_LOAD_NSPACE(ns, job);
+    PMIX_DATA_BUFFER_CREATE(buf);
+    (void) PMIx_Data_pack(NULL, buf, &cmd, 1, PMIX_UINT8);
+    (void) PMIx_Data_pack(NULL, buf, &ns, 1, PMIX_PROC_NSPACE);
+    prte_daemon_recv(PRTE_SUCCESS, &sender, buf, PRTE_RML_TAG_DAEMON, NULL);
+    PMIX_DATA_BUFFER_RELEASE(buf);
+}
+
+/*
+ * Only the master commands a daemon: directly, or by a broadcast, which
+ * grpcomm hands to the command tag as a message from the daemon itself.  A
+ * command from any other daemon is ignored.  The job-cleanup command shows
+ * it: before anything else, it has filem release what was staged for the
+ * job, whether or not this daemon knows the job.
+ */
+static int test_daemon_commands_from_master(void)
+{
+    int failures = 0;
+    pmix_proc_t save_me = *PRTE_PROC_MY_NAME, save_hnp = *PRTE_PROC_MY_HNP, peer;
+    prte_filem_base_job_complete_fn_t save_fn = prte_filem.job_complete;
+
+    PMIX_LOAD_PROCID(PRTE_PROC_MY_NAME, "prted-test-dvm", 3);
+    PMIX_LOAD_PROCID(PRTE_PROC_MY_HNP, "prted-test-dvm", 0);
+    PMIX_LOAD_PROCID(&peer, "prted-test-dvm", 5);
+    prte_filem.job_complete = record_job_complete;
+
+    memset(completed_job, 0, sizeof(completed_job));
+    cleanup_cmd(&peer, "prted-test-gone");
+    CHECK("a command from another daemon is ignored", '\0' == completed_job[0]);
+    cleanup_cmd(PRTE_PROC_MY_HNP, "prted-test-gone");
+    CHECK("one from the master is carried out",
+          PMIX_CHECK_NSPACE_STRICT(completed_job, "prted-test-gone"));
+    memset(completed_job, 0, sizeof(completed_job));
+    cleanup_cmd(PRTE_PROC_MY_NAME, "prted-test-gone");
+    CHECK("and so is one broadcast to us",
+          PMIX_CHECK_NSPACE_STRICT(completed_job, "prted-test-gone"));
+
+    prte_filem.job_complete = save_fn;
+    *PRTE_PROC_MY_NAME = save_me;
+    *PRTE_PROC_MY_HNP = save_hnp;
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_daemon_commands_from_master\n");
+    }
+    return failures;
+}
+
+/* a process-set entry for jdata, as registering the job makes one */
+static void add_pset(const char *name, prte_job_t *jdata)
+{
+    prte_pmix_server_pset_t *pset = PMIX_NEW(prte_pmix_server_pset_t);
+
+    pset->name = strdup(name);
+    PMIX_RETAIN(jdata);
+    pset->jdata = jdata;
+    pmix_list_append(&prte_pmix_server_globals.psets, &pset->super);
+}
+
+/*
+ * When the DVM declares a job complete, a daemon other than the master lets
+ * the job object go - and with it the process-set entries its apps named,
+ * each of which holds a reference to the job.  Only the master used to drop
+ * those, so on every other daemon the job lived on for the life of the DVM
+ * and answered for its pset's members.  Another job's entries stay.
+ */
+static int test_daemon_job_done(void)
+{
+    int failures = 0;
+    prte_proc_type_t save_type = prte_process_info.proc_type;
+    pmix_pointer_array_t *save_jobs = prte_job_data;
+    prte_job_t *gone, *stays;
+    prte_pmix_server_pset_t *ps;
+    pmix_nspace_t ns_gone, ns_stays;
+    size_t nstays = 0, ngone = 0;
+
+    prte_job_data = PMIX_NEW(pmix_pointer_array_t);
+    pmix_pointer_array_init(prte_job_data, 2, INT_MAX, 2);
+    PMIX_CONSTRUCT(&prte_pmix_server_globals.psets, pmix_list_t);
+    PMIX_CONSTRUCT(&prte_pmix_server_globals.departed_jobs, pmix_list_t);
+    PMIX_CONSTRUCT(&prte_pmix_server_globals.groups, pmix_list_t);
+
+    PMIX_LOAD_NSPACE(ns_gone, "prted-test-pset-gone");
+    PMIX_LOAD_NSPACE(ns_stays, "prted-test-pset-stays");
+    gone = PMIX_NEW(prte_job_t);
+    PMIX_LOAD_NSPACE(gone->nspace, ns_gone);
+    prte_set_job_data_object(gone);
+    stays = PMIX_NEW(prte_job_t);
+    PMIX_LOAD_NSPACE(stays->nspace, ns_stays);
+    prte_set_job_data_object(stays);
+    /* one job's two apps naming two sets, and the other's one */
+    add_pset("prted-test-set-a", gone);
+    add_pset("prted-test-set-b", gone);
+    add_pset("prted-test-set-c", stays);
+
+    /* the master runs its own job lifecycle: nothing here is its */
+    prte_process_info.proc_type = PRTE_PROC_MASTER;
+    prte_daemon_job_done(ns_gone);
+    CHECK("job done: the master's job is not let go here",
+          gone == prte_get_job_data_object(ns_gone));
+    CHECK("job done: ...nor its psets",
+          3 == pmix_list_get_size(&prte_pmix_server_globals.psets));
+
+    prte_process_info.proc_type = PRTE_PROC_DAEMON;
+    prte_daemon_job_done(ns_gone);
+    PMIX_LIST_FOREACH (ps, &prte_pmix_server_globals.psets, prte_pmix_server_pset_t) {
+        if (ps->jdata == stays) {
+            ++nstays;
+        } else {
+            ++ngone;
+        }
+    }
+    CHECK("job done: a daemon drops the ended job's psets", 0 == ngone);
+    CHECK("job done: ...and keeps another job's", 1 == nstays);
+    CHECK("job done: ...and the job object is gone",
+          NULL == prte_get_job_data_object(ns_gone));
+    CHECK("job done: ...and recorded as departed",
+          prte_pmix_server_job_has_departed(ns_gone));
+    CHECK("job done: the other job is still there",
+          stays == prte_get_job_data_object(ns_stays));
+    /* and a job the daemon never heard of is no trouble */
+    prte_daemon_job_done(ns_gone);
+    CHECK("job done: an unknown job changes nothing",
+          1 == pmix_list_get_size(&prte_pmix_server_globals.psets));
+
+    /* the other job goes the same way */
+    prte_daemon_job_done(ns_stays);
+    CHECK("job done: the last pset goes with its job",
+          0 == pmix_list_get_size(&prte_pmix_server_globals.psets));
+    CHECK("job done: ...and so does the job",
+          NULL == prte_get_job_data_object(ns_stays));
+
+    PMIX_LIST_DESTRUCT(&prte_pmix_server_globals.psets);
+    PMIX_LIST_DESTRUCT(&prte_pmix_server_globals.departed_jobs);
+    PMIX_LIST_DESTRUCT(&prte_pmix_server_globals.groups);
+    PMIX_RELEASE(prte_job_data);
+    prte_job_data = save_jobs;
+    prte_process_info.proc_type = save_type;
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_daemon_job_done\n");
+    }
+    return failures;
+}
+
+/* a group record, as a construct's release makes one, with a member in each
+ * of up to two jobs */
+static void add_group(const char *name, const char *job1, const char *job2)
+{
+    prte_pmix_server_pset_t *grp = PMIX_NEW(prte_pmix_server_pset_t);
+
+    grp->name = strdup(name);
+    grp->num_members = (NULL == job2) ? 1 : 2;
+    PMIX_PROC_CREATE(grp->members, grp->num_members);
+    PMIX_LOAD_PROCID(&grp->members[0], job1, 0);
+    if (NULL != job2) {
+        PMIX_LOAD_PROCID(&grp->members[1], job2, 0);
+    }
+    pmix_list_append(&prte_pmix_server_globals.groups, &grp->super);
+}
+
+static bool have_group(const char *name)
+{
+    prte_pmix_server_pset_t *grp;
+
+    PMIX_LIST_FOREACH (grp, &prte_pmix_server_globals.groups, prte_pmix_server_pset_t) {
+        if (0 == strcmp(grp->name, name)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/*
+ * A job may end without destructing its groups.  A daemon's record of a
+ * group goes when the last job with a member in it ends, and not before.
+ */
+static int test_groups_of_departed_jobs(void)
+{
+    int failures = 0, n;
+    pmix_pointer_array_t *save_jobs = prte_job_data;
+    pmix_nspace_t ns[3];
+    prte_job_t *jobs[3];
+
+    prte_job_data = PMIX_NEW(pmix_pointer_array_t);
+    pmix_pointer_array_init(prte_job_data, 3, INT_MAX, 2);
+    PMIX_CONSTRUCT(&prte_pmix_server_globals.groups, pmix_list_t);
+    PMIX_CONSTRUCT(&prte_pmix_server_globals.departed_jobs, pmix_list_t);
+    for (n = 0; n < 3; n++) {
+        PMIX_LOAD_NSPACE(ns[n], (0 == n) ? "prted-test-grp-a"
+                                         : (1 == n) ? "prted-test-grp-b" : "prted-test-grp-c");
+        jobs[n] = PMIX_NEW(prte_job_t);
+        PMIX_LOAD_NSPACE(jobs[n]->nspace, ns[n]);
+        prte_set_job_data_object(jobs[n]);
+    }
+    add_group("only-a", ns[0], NULL);
+    add_group("a-and-b", ns[0], ns[1]);
+    add_group("only-c", ns[2], NULL);
+
+    /* the job is still in the table as its departure is recorded - and is
+     * left there, as it is when something else holds a reference to it */
+    prte_pmix_server_job_departed(ns[0]);
+    CHECK("groups: an ended job's own group goes", !have_group("only-a"));
+    CHECK("groups: one shared with a running job stays", have_group("a-and-b"));
+    CHECK("groups: another job's stays", have_group("only-c"));
+
+    prte_pmix_server_job_departed(ns[1]);
+    CHECK("groups: a shared one goes with its last job", !have_group("a-and-b"));
+    CHECK("groups: ...and another job's still stays", have_group("only-c"));
+
+    prte_pmix_server_job_departed(ns[2]);
+    CHECK("groups: none are left with no job running",
+          0 == pmix_list_get_size(&prte_pmix_server_globals.groups));
+
+    PMIX_LIST_DESTRUCT(&prte_pmix_server_globals.groups);
+    PMIX_LIST_DESTRUCT(&prte_pmix_server_globals.departed_jobs);
+    for (n = 0; n < 3; n++) {
+        PMIX_RELEASE(jobs[n]);
+    }
+    PMIX_RELEASE(prte_job_data);
+    prte_job_data = save_jobs;
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_groups_of_departed_jobs\n");
+    }
+    return failures;
+}
+
+/* A direct modex is answered for its requester.
+ *
+ * PMIx asks us about a job that is not registered with it, and takes a
+ * success as leave for the requester to have the job's data. So a request
+ * is answered here only for a requester the job admits, is left to the
+ * daemon hosting the process while we cannot tell, and is never completed
+ * by the answer to another requester's. */
+static size_t dmdx_ident(pmix_info_t *info, uint32_t uid, const char *nspace, const char *key)
+{
+    pmix_proc_t who;
+    uint32_t gid = uid;
+
+    PMIX_LOAD_PROCID(&who, nspace, 0);
+    PMIX_INFO_LOAD(&info[0], PMIX_USERID, &uid, PMIX_UINT32);
+    PMIX_INFO_LOAD(&info[1], PMIX_GRPID, &gid, PMIX_UINT32);
+    PMIX_INFO_LOAD(&info[2], PMIX_REQUESTOR, &who, PMIX_PROC);
+    PMIX_INFO_LOAD(&info[3], PMIX_REQUIRED_KEY, key, PMIX_STRING);
+    return 4;
+}
+
+static void answer_dmdx(pmix_proc_t *hnp, pmix_proc_t *target, int room, pmix_status_t st)
+{
+    pmix_data_buffer_t *buf;
+    size_t none = 0;
+
+    PMIX_DATA_BUFFER_CREATE(buf);
+    (void) PMIx_Data_pack(NULL, buf, &st, 1, PMIX_STATUS);
+    (void) PMIx_Data_pack(NULL, buf, target, 1, PMIX_PROC);
+    (void) PMIx_Data_pack(NULL, buf, &room, 1, PMIX_INT);
+    (void) PMIx_Data_pack(NULL, buf, &none, 1, PMIX_SIZE);
+    pmix_server_dmdx_resp(PRTE_SUCCESS, hnp, buf, PRTE_RML_TAG_DIRECT_MODEX_RESP, NULL);
+    PMIX_DATA_BUFFER_RELEASE(buf);
+}
+
+static int test_dmodex_requester(void)
+{
+    static const char *tool = "unit-test-dmdx-tool@1", *tool2 = "unit-test-dmdx-tool@2";
+    int failures = 0;
+    bool made_array = false;
+    pmix_info_t info[DMDX_NREQ][4], acc[2];
+    pmix_data_array_t *ids;
+    pmix_proc_t target, hnp;
+    prte_job_t *jdata;
+    prte_proc_t *proc, *dmn;
+    prte_node_t *node;
+    uint32_t owner = ACC_OWNER;
+    size_t n;
+    struct {
+        const char *what;
+        uint32_t uid;
+        const char *nspace;
+        pmix_status_t expect;
+    } c[] = {
+        {"the job's owner is answered", ACC_OWNER, "unit-test-dmdx-tool@1", PMIX_SUCCESS},
+        {"a user on its access list is answered", ACC_LISTED, "unit-test-dmdx-tool@1", PMIX_SUCCESS},
+        {"a process of the job is answered", ACC_STRANGER, "unit-test-dmdx-job@1", PMIX_SUCCESS},
+        {"any other user is refused", ACC_STRANGER, "unit-test-dmdx-tool@1",
+         PMIX_ERR_NO_PERMISSIONS},
+    };
+
+    if (NULL == prte_job_data) {
+        prte_job_data = PMIX_NEW(pmix_pointer_array_t);
+        pmix_pointer_array_init(prte_job_data, 8, INT32_MAX, 8);
+        made_array = true;
+    }
+    PMIX_CONSTRUCT(&prte_pmix_server_globals.users, pmix_list_t);
+    PMIX_CONSTRUCT(&prte_pmix_server_globals.local_reqs, pmix_pointer_array_t);
+    pmix_pointer_array_init(&prte_pmix_server_globals.local_reqs, 8, INT32_MAX, 8);
+    PMIX_LOAD_PROCID(&hnp, PRTE_PROC_MY_NAME->nspace, 0);
+    PMIX_LOAD_PROCID(&target, "unit-test-dmdx-job@1", 0);
+
+    /* one process, on a node whose daemon is this one: a request we do not
+     * answer is then filed to wait, and sent nowhere */
+    jdata = fresh_job();
+    PMIX_LOAD_NSPACE(jdata->nspace, target.nspace);
+    prte_set_attribute(&jdata->attributes, PRTE_JOB_OWNER_UID, PRTE_ATTR_GLOBAL, &owner,
+                       PMIX_UINT32);
+    dmn = PMIX_NEW(prte_proc_t);
+    PMIX_XFER_PROCID(&dmn->name, PRTE_PROC_MY_NAME);
+    node = PMIX_NEW(prte_node_t);
+    node->name = strdup("unit-test-node");
+    node->daemon = dmn;
+    proc = PMIX_NEW(prte_proc_t);
+    PMIX_XFER_PROCID(&proc->name, &target);
+    PMIX_RETAIN(node);
+    proc->node = node;
+    pmix_pointer_array_set_item(jdata->procs, 0, proc);
+    CHECK("dmdx/job-filed", PRTE_SUCCESS == prte_set_job_data_object(jdata));
+
+    /* not registered here yet: we know its owner, and not whom else it
+     * admits */
+    memset(dmdx_calls, 0, sizeof(dmdx_calls));
+    n = dmdx_ident(info[0], ACC_OWNER, tool, PMIX_HOSTNAME);
+    (void) pmix_server_dmodex_req_fn(&target, info[0], n, dmdx_cbfunc, (void *) 0);
+    dmdx_spin();
+    CHECK("the owner of a job not registered yet is answered",
+          1 == dmdx_calls[0] && PMIX_SUCCESS == dmdx_status[0] && 0 == dmdx_tracked());
+    PMIX_INFO_DESTRUCT(&info[0][0]);
+    PMIX_INFO_DESTRUCT(&info[0][1]);
+    PMIX_INFO_DESTRUCT(&info[0][2]);
+    PMIX_INFO_DESTRUCT(&info[0][3]);
+
+    /* two requests of one requester, one of another user, and one of the
+     * first user from another namespace */
+    memset(dmdx_calls, 0, sizeof(dmdx_calls));
+    (void) dmdx_ident(info[0], ACC_STRANGER, tool, PMIX_HOSTNAME);
+    (void) dmdx_ident(info[1], ACC_STRANGER, tool, PMIX_HOSTNAME);
+    (void) dmdx_ident(info[2], ACC_LISTED, tool, PMIX_HOSTNAME);
+    (void) dmdx_ident(info[3], ACC_STRANGER, tool2, PMIX_HOSTNAME);
+    for (n = 0; n < DMDX_NREQ; n++) {
+        (void) pmix_server_dmodex_req_fn(&target, info[n], 4, dmdx_cbfunc, (void *) (intptr_t) n);
+        dmdx_spin();
+    }
+    CHECK("anyone else's is left to the hosting daemon",
+          0 == dmdx_calls[0] && 0 == dmdx_calls[1] && 0 == dmdx_calls[2] && 0 == dmdx_calls[3] &&
+          DMDX_NREQ == dmdx_tracked());
+    answer_dmdx(&hnp, &target, 0, PMIX_ERR_NO_PERMISSIONS);
+    CHECK("an answer completes the requester's own requests",
+          1 == dmdx_calls[0] && 1 == dmdx_calls[1] &&
+          PMIX_ERR_NO_PERMISSIONS == dmdx_status[0] && PMIX_ERR_NO_PERMISSIONS == dmdx_status[1]);
+    CHECK("...and nobody else's",
+          0 == dmdx_calls[2] && 0 == dmdx_calls[3] && 2 == dmdx_tracked());
+    answer_dmdx(&hnp, &target, 2, PMIX_SUCCESS);
+    CHECK("another user has an answer of its own",
+          1 == dmdx_calls[2] && PMIX_SUCCESS == dmdx_status[2] && 0 == dmdx_calls[3]);
+    answer_dmdx(&hnp, &target, 3, PMIX_ERR_NO_PERMISSIONS);
+    CHECK("...as has another namespace",
+          1 == dmdx_calls[3] && PMIX_ERR_NO_PERMISSIONS == dmdx_status[3] && 0 == dmdx_tracked());
+    for (n = 0; n < DMDX_NREQ; n++) {
+        for (size_t k = 0; k < 4; k++) {
+            PMIX_INFO_DESTRUCT(&info[n][k]);
+        }
+    }
+
+    /* registered: the whole rule is known, and applied here */
+    PMIX_DATA_ARRAY_CREATE(ids, 1, PMIX_UINT32);
+    ((uint32_t *) ids->array)[0] = ACC_LISTED;
+    PMIX_INFO_LOAD(&acc[0], PMIX_USERID, &owner, PMIX_UINT32);
+    PMIX_INFO_LOAD(&acc[1], PMIX_ACCESS_USERIDS, ids, PMIX_DATA_ARRAY);
+    PMIX_DATA_ARRAY_FREE(ids);
+    CHECK("dmdx/registered", PMIX_SUCCESS == prte_pmix_server_access_record(jdata, acc, 2));
+    PMIX_INFO_DESTRUCT(&acc[0]);
+    PMIX_INFO_DESTRUCT(&acc[1]);
+    for (n = 0; n < sizeof(c) / sizeof(c[0]); n++) {
+        memset(dmdx_calls, 0, sizeof(dmdx_calls));
+        (void) dmdx_ident(info[0], c[n].uid, c[n].nspace, PMIX_HOSTNAME);
+        (void) pmix_server_dmodex_req_fn(&target, info[0], 4, dmdx_cbfunc, (void *) 0);
+        dmdx_spin();
+        CHECK(c[n].what,
+              1 == dmdx_calls[0] && c[n].expect == dmdx_status[0] && 0 == dmdx_tracked());
+        for (size_t k = 0; k < 4; k++) {
+            PMIX_INFO_DESTRUCT(&info[0][k]);
+        }
+    }
+    /* a tool's job is never registered, so its owner is the whole rule */
+    PRTE_FLAG_SET(jdata, PRTE_JOB_FLAG_TOOL);
+    (void) dmdx_ident(info[0], ACC_STRANGER, tool, PMIX_HOSTNAME);
+    CHECK("a tool's data is refused to another user",
+          PMIX_ERR_NO_PERMISSIONS == prte_pmix_server_data_permitted(info[0], 4, jdata));
+    CHECK("a job we know nothing of is not ours to judge",
+          PMIX_ERR_NOT_AVAILABLE == prte_pmix_server_data_permitted(info[0], 4, NULL));
+    CHECK("a request naming no requester is our own",
+          PMIX_SUCCESS == prte_pmix_server_data_permitted(NULL, 0, jdata));
+    for (size_t k = 0; k < 4; k++) {
+        PMIX_INFO_DESTRUCT(&info[0][k]);
+    }
+
+    pmix_pointer_array_set_item(prte_job_data, jdata->index, NULL);
+    PMIX_RELEASE(jdata);
+    node->daemon = NULL;
+    PMIX_RELEASE(node);
+    PMIX_RELEASE(dmn);
+    PMIX_DESTRUCT(&prte_pmix_server_globals.local_reqs);
+    PMIX_LIST_DESTRUCT(&prte_pmix_server_globals.users);
+    if (made_array) {
+        PMIX_RELEASE(prte_job_data);
+        prte_job_data = NULL;
+    }
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_dmodex_requester\n");
+    }
     return failures;
 }
 
@@ -5544,6 +6819,7 @@ int main(void)
     failures += test_singleton_id();
     failures += test_appfile();
     failures += test_xfer_job_info();
+    failures += test_connect_endpt();
     failures += test_xfer_app();
     failures += test_job_info_cache();
     failures += test_session_time();
@@ -5564,6 +6840,13 @@ int main(void)
     /* it packs what it would broadcast, which needs the PMIx that
      * test_access() leaves up */
     failures += test_connection_departures();
+    /* the answers are unpacked from buffers, which needs PMIx up too */
+    failures += test_request_kinds();
+    failures += test_dmodex_requester();
+    failures += test_nidmap_decode();
+    failures += test_daemon_commands_from_master();
+    failures += test_daemon_job_done();
+    failures += test_groups_of_departed_jobs();
 
     (void) pmix_mca_base_framework_close(&prte_schizo_base_framework);
     (void) pmix_mca_base_framework_close(&prte_state_base_framework);

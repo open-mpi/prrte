@@ -123,6 +123,20 @@ Because of `TAKE_NEXT_OPTION`, **the first thing a component does is
 decide whether the job is for it**. RM components gate on their env var
 and bail with `TAKE_NEXT_OPTION` (or a hard error) when absent.
 
+Before any module sees a request, `prte_ras_base_modify()` checks it
+(`ras_base_check_request()`): each directive of the type the PMIx standard
+gives it and a value it can take (`num_nodes=2`, not `num_nodes=foo`); a
+job (`PMIX_SESSION_APP`/`JOB`) only with the apps of a NEW;
+`PMIX_ALLOC_TIME_LIMIT` not on a NEW and not with `PMIX_ALLOC_TIME`; and a
+NEW asking for some resource (a node list, add-host/hostfile, a count of
+nodes or cpus, cpus, memory, or blocks). A request that fails is answered
+`PMIX_ERR_BAD_PARAM` with `ras-base:bad-request`. It judges the pieces of
+the request, never whether they can be served: that is the module's - and
+the scheduler's - to say (Ralph, 2026-12-20), so blocks with nodes, or a
+count of blocks naming none, pass. DynaSched's intake
+(`dsched_req_received()`) applies the same rules; keep the two in step.
+`test_request_check` in `test/unit/ras` covers it.
+
 The `modify()` path has its own protocol (`prte_ras_base_modify`):
 `PMIX_SUCCESS`/`OPERATION_IN_PROGRESS` → module owns the callback;
 `PMIX_OPERATION_SUCCEEDED` → done atomically, base completes it;
@@ -238,7 +252,13 @@ is judged in three places, with the same rule:
 - `prte_ras_base_modify()`, for an allocation request: a NEW or EXTEND that
   names nodes (`ras_base_names_hosts()`), and every ACTIVATE. A grow is not judged there when `ras/pmix` is the
   selected module: its scheduler decides, and is told who asked
-  (`PMIX_REQUESTOR`). Every other module acts on the names itself.
+  (`PMIX_REQUESTOR`). Every other module acts on the names itself. Under
+  any other scheduler-owned module (`ras/slurm`, `ras/lsf`, `ras/flux`,
+  `ras/gridengine`, `ras/pbs`) every NEW and EXTEND is judged, named nodes
+  or not, and an EXTEND for time alone too: the resource manager grants it
+  in the DVM's own name - `ras/slurm` runs `salloc` as the DVM's user and
+  records the session as that user's - and any nodes it brings join the
+  DVM.
   An allocation a spawn carries (`PMIX_SPAWN_ALLOC`) comes here too, built
   by `prte_ras_base_spawn_alloc()`, and is judged as the job's owner: that
   function drops every identity key from the client's array
@@ -549,6 +569,20 @@ input list.** Walk it carefully before touching allocation code:
   instead is how a PBS node file naming the HNP's node
   `n01.cluster.org`, on a host that calls itself `n01`, got that node
   into the pool twice and a second daemon started beside the HNP.
+- **Name check, before that.** Every node on the list is held to
+  `prte_util_node_name_ok()` (`util/dash_host`) - not empty, at most 255
+  bytes, no space or control character, not beginning with `-` - and one
+  that fails refuses the whole list with `ras-base:bad-node-name` before
+  any node goes in, so the pool is left as it was. This is the one check
+  for every resource manager's names (Slurm's environment and JSON, the
+  PBS node file, `PE_HOSTFILE`, LSF, Flux) and for any component added
+  later; do not add per-component copies. It is deliberately looser than
+  `prte_util_host_name_ok()`, which `--host` and hostfiles are held to: what
+  a resource manager calls a node is not PRRTE's to narrow. So a name may
+  carry `& < > " '`, and the `--display ...:parseable` writers escape it
+  with `prte_xml_escape()` (`util/name_fns`). The HNP applies the same rule
+  to the name and aliases a daemon reports for its node
+  (`prte_plm_base_daemon_callback`).
 - **`DO_NOT_LAUNCH` daemons.** When the daemon job carries
   `PRTE_JOB_DO_NOT_LAUNCH` (offline mapper tests), a synthetic
   `prte_proc_t` daemon is attached to each node so the mapper sees a
@@ -938,7 +972,22 @@ Elastic shrink is a two-phase collective: `PMIX_ALLOC_RELEASE` records a
 `prte_shrink_campaign_t`, xcasts the shrink command with a completion
 callback (`shrink_xcast_complete` → thread-shifted
 `shrink_campaign_complete`), which does a single batch routing-tree
-repair and per-target HNP teardown. Outside `prte_elastic_mode` a release
+repair and per-target HNP teardown.
+
+**The teardown accounts the node out of every job that used it.**
+`release_node_procs()` kills the procs still running there, and then takes
+*every* application proc off the node - the ones that had already finished
+too - through `prte_state_base_recover_resources()`, which also drops the
+node from a job's map once that job has nothing left on it. A finished proc
+normally stays on its node until its whole job ends, because its daemon
+reports the job's procs together; once the node has left the DVM that is
+wrong. The job's map is what a daemon joining later is told about the job
+(the catch-up in `src/util/nidmap.c`), so a daemon started on the same node
+again took the finished proc for its own and registered it as a local client
+of a job with no local procs there - its PMIx server then never answered a
+`PMIx_Get` about that job (#2980) - and the proc's slot stayed counted
+against the node. The ranks stay in their jobs; `prte_job_pack` carries a job
+with an unplaced rank (see `src/runtime/data_type_support/AGENTS.md`). Outside `prte_elastic_mode` a release
 that would remove a daemon is refused (see "Only an elastic DVM changes
 size" above).
 
@@ -998,11 +1047,12 @@ deviation*.)
 | `scheduler_owned` | Does an external RM own our allocation? Copied from the selected module. |
 | `total_slots_alloc` | Sum of `slots` across the pool. |
 | `multiplier` | `ras_base_multiplier` — fabricate N daemons/node to simulate scale (default 1). |
-| `launch_orted_on_hn` | `ras_base_launch_orted_on_hn` — run a daemon on the head node. |
+| `launch_orted_on_hn` | `ras_base_launch_orted_on_hn` — run a daemon on the head node, which hosts the procs there. Registered in `prte_register_params()`, not here: the HNP reads it at `pmix_server_init()`, before `ras` opens, to leave that daemon the node's PMIx rendezvous names (see `src/prted/pmix/AGENTS.md`). |
 | `allocation_established` | Latched true once the first allocation completes; drives the reuse guard. |
 
 MCA params: `prte_ras_base_multiplier`,
-`prte_ras_base_launch_orted_on_hn` (framework), plus per-component params
+`prte_ras_base_launch_orted_on_hn` (framework, registered with the runtime's
+own parameters - see above), plus per-component params
 documented in each component's guide.
 
 ---
@@ -1145,8 +1195,8 @@ prototype here compiles and then mismatches the real library.
 
 **`ras/slurm`'s `modify` surface is covered in `contrib/dockerswarm`, not
 in the unit test.
-** Extend, release and cancel shell out to
-`sbatch`/`scontrol` and only mean anything across several nodes, and each
+** Extend, release and cancel run
+`salloc`/`scontrol`/`scancel` and only mean anything across several nodes, and each
 of them returns `PRTE_ERR_NOT_AVAILABLE` outright unless the component's
 **extensions** were built — which needs jansson *and* SLURM 24.05 or later
 at configure time (`PRTE_HAVE_SLURM_EXTENSIONS`, see
@@ -1157,7 +1207,7 @@ harnesses pass `--with-jansson` deliberately and are the only automated
 builds anywhere that even compile the `ras_slurm_jansson*.c` files — but only
 [`contrib/slurmswarm`](../../../contrib/slurmswarm/) *runs* it, against ten
 containers holding a real `slurmctld`. `validate_hostname`,
-`prte_ras_slurm_drain_cmd_output` and the JSON parser live on that path only
+the commands it runs and the JSON parser live on that path only
 and are exercised there, as are the paths that exist purely to survive a
 misbehaving scheduler (a failing `scancel`, unparsable JSON, a request
 cancelled while its job is still `PENDING`) — the last of which a live

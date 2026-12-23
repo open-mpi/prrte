@@ -47,7 +47,8 @@ number, the payload length, and a message ``type``:
 
 * ``AUTH_HELLO`` / ``AUTH_CHALLENGE`` / ``AUTH_RESPONSE`` and ``IDENT`` /
   ``PROBE`` — the connection handshake, and
-* ``USER`` — a normal message.
+* ``USER`` — a normal message, and
+* ``FRAG_START`` / ``FRAG`` — a message longer than a fragment (see below).
 
 ``origin`` and ``dst`` are **ranks**, not full process identifiers, and a data
 message carries no namespace at all — 30 bytes in total.  There is only ever
@@ -56,11 +57,52 @@ nothing else, and every send entry point takes a rank that is resolved in the
 sender's own namespace, so the receiver rebuilds both identifiers with its
 own.  The connection handshake is the exception, and the reason the rest can
 be silent: it does carry a namespace, and a peer presenting any namespace but
-ours is refused rather than adopted.
+ours is refused rather than adopted.  Neither rank may be a sentinel such as
+``PMIX_RANK_WILDCARD``: a message naming one at either end closes the
+connection.
 
 The header is exchanged **only** among daemons of the same DVM, all running the
 same build, so it is **not** a stable ABI.  Its layout may change freely, but
 every daemon in a build must agree; there is no versioning.
+
+Messages longer than a fragment
+-------------------------------
+
+The header's payload length is 32 bits, and one read is bounded by what one
+fragment holds, so a message longer than a fragment - 64 MiB - goes out as
+several wire messages, back to back on its connection:
+
+* a ``FRAG_START``, whose payload is the whole message's length, and then
+* ``FRAG`` messages of at most a fragment each, until that many bytes have
+  come.
+
+Each is a wire message of its own, tagged on its own on a connection that tags
+its messages, and each names the same message.  The receiver allocates the
+whole message once, at the ``FRAG_START``, reads each ``FRAG`` into place, and
+acts on the message only when the last one is in; while it is reassembling
+one, anything else on the connection closes it.  Nothing else for the same
+peer goes out between the fragments.
+
+A fragmented message is still one send.  The transport replays nothing: if its
+connection is lost part way through, the receiver drops what it had and the
+sender completes the message as a failure, whole, for the layers above to
+replay - reliable messaging, the broadcast's acknowledgement rounds, or a
+collective's restart - as for any other message.
+
+A message, fragmented or not, is bounded by PMIx's
+``bfrops_base_max_unpack_size``, the one size limit PMIx holds its own
+messages and unpacks to, and is checked by the sender before it sends and
+by the receiver before it allocates.  It is 0 by default: no limit of
+its own.  Whatever it allows, a message is no larger than
+``prte_msg_size_ceiling`` - 4 GiB by default, settable with an M or G
+suffix, and 0 for no ceiling - so a fragmented message cannot announce a
+length the receiver would then grow toward without end.  A broadcast is
+checked once more at its origin, whose own copy never crosses the
+transport, so that an oversize one fails the operation that sent it
+instead of being refused after it arrived, and its payload is checked
+again when it is decompressed.  ``prte_max_msg_size`` (MBytes)
+is deprecated, and still applied when set; a daemon whose
+``prte_max_msg_size`` is set larger than PMIx's limit refuses to start.
 
 Interfaces and listeners
 ------------------------
@@ -109,7 +151,9 @@ progress thread, where ``prte_oob_base_send_nb`` (``oob_base_stubs.c``) runs:
 #. **Find or build the peer.**  If a ``prte_oob_tcp_peer_t`` for that hop already
    exists, use it.  Otherwise obtain the hop's contact URI — directly for the
    HNP, from the PMIx store otherwise, or (in a bootstrapped DVM) synthesized
-   from configuration — and build the peer with ``process_uri`` / ``set_addr``.
+   from configuration — and build the peer with ``prte_oob_base_process_uri`` /
+   ``set_addr``.  A URI that names any process but the hop it was fetched for
+   is refused.
 
 #. **Queue.**  If the peer is connected, the message is queued for immediate
    transmission (``MCA_OOB_TCP_QUEUE_SEND``).  Otherwise it is queued as pending
@@ -161,7 +205,11 @@ acceptor (``recv_handler`` in ``oob_tcp.c``, plus ``oob_tcp_listener.c`` for
 the accept socket) checks the identity and either acks or nacks.  Because two
 daemons can try to connect to each other simultaneously, the handshake resolves
 which socket survives so a pair of peers does not end up with two half-open
-connections.
+connections.  A daemon that already has a working connection to this one and
+dials again is refused, and the working connection kept, unless the old
+socket has already failed or the dial comes from a newly started instance of
+that daemon; a connection left half-open is retired by keepalive.  A daemon
+of another version is refused before any of that.
 
 The handshake runs on the progress thread, and the listening port answers
 anything that connects to it, so the handshake is read as its bytes arrive
@@ -174,7 +222,9 @@ many of them:
   runs out; one this daemon opened is treated as a failed address, so the
   daemon moves on to the peer's next address, or reports the peer
   unreachable when none is left, instead of waiting on a port that accepted
-  the connection and never answered;
+  the connection and never answered.  It is also how long a daemon that gave
+  up its own connection in favor of one the other end was making waits for
+  that connection before it tries again;
 * ``prte_oob_max_pending`` (default: half the process's file-descriptor limit)
   bounds how many inbound connections may be part way through their handshake
   at once, counted from the moment ``accept()`` returns them, and

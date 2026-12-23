@@ -1140,6 +1140,7 @@ static void prte_node_construct(prte_node_t *node)
     node->jobcache = hwloc_bitmap_alloc();
 
     node->num_procs = 0;
+    node->num_tool_procs = 0;
     node->procs = PMIX_NEW(pmix_pointer_array_t);
     pmix_pointer_array_init(node->procs, PRTE_GLOBAL_ARRAY_BLOCK_SIZE, PRTE_GLOBAL_ARRAY_MAX_SIZE,
                             PRTE_GLOBAL_ARRAY_BLOCK_SIZE);
@@ -1233,6 +1234,7 @@ static void prte_proc_construct(prte_proc_t *proc)
     proc->app_rank = -1;
     proc->last_errmgr_state = PRTE_PROC_STATE_UNDEF;
     proc->state = PRTE_PROC_STATE_UNDEF;
+    proc->launch = PRTE_PROC_LAUNCH_UNKNOWN;
     proc->app_idx = 0;
     proc->node = NULL;
     proc->obj = NULL;

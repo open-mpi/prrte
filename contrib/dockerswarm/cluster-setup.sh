@@ -125,12 +125,14 @@ groupcon   contrib/dockerswarm/groupcon.c
 connector  contrib/dockerswarm/connector.c
 groupinv   contrib/dockerswarm/groupinv.c
 fencer     contrib/dockerswarm/fencer.c
+jobend     contrib/dockerswarm/jobend.c
 pmixloop   contrib/dockerswarm/pmixloop.c
 faulty     contrib/dockerswarm/faulty.c
 envspawn   contrib/dockerswarm/envspawn.c
 roletool   contrib/dockerswarm/roletool.c
 peerinfo   contrib/dockerswarm/peerinfo.c
 slotinfo   contrib/dockerswarm/slotinfo.c
+regrow     contrib/dockerswarm/regrow.c
 scaletest  contrib/scaling/scaletest.c
 dynamic    examples/dynamic.c
 sessionctrl examples/sessionctrl.c

@@ -76,6 +76,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/wait.h>
 
 #include "constants.h"
 #include "types.h"
@@ -105,6 +106,7 @@ extern int test_dvm_key(void);
 extern int test_session_dir(void);
 extern int test_output_file(void);
 extern int test_config_file(void);
+extern int test_child(void);
 
 #define CHECK(label, cond)                                              \
     do {                                                                \
@@ -891,6 +893,48 @@ static int test_dash_host_names(void)
                          0 == pmix_list_get_size(&nodes));
         free(spec);
         PMIX_LIST_DESTRUCT(&nodes);
+    }
+
+    /* "*N" selects N empty nodes, and N is a whole number: "*x" was read
+     * as zero nodes and "*2x" as two */
+    {
+        static const struct {
+            const char *spec;
+            int marked;     /* -1: refused */
+        } star[] = {{"*2", 2}, {"*1", 1}, {"*x", -1}, {"*2x", -1}, {"*-1", -1}};
+        pmix_list_t *list;
+        size_t b;
+        int i, rc, marked;
+        char name[32];
+
+        for (b = 0; b < sizeof(star) / sizeof(star[0]); b++) {
+            char label[96];
+
+            list = PMIX_NEW(pmix_list_t);
+            for (i = 0; i < 3; i++) {
+                nd = PMIX_NEW(prte_node_t);
+                snprintf(name, sizeof(name), "starnode%d", i);
+                nd->name = strdup(name);
+                nd->slots = 2;
+                pmix_list_append(list, &nd->super);
+            }
+            spec = strdup(star[b].spec);
+            rc = prte_util_filter_dash_host_nodes(list, spec, false, NULL, 0);
+            free(spec);
+            marked = 0;
+            PMIX_LIST_FOREACH(nd, list, prte_node_t) {
+                if (PRTE_FLAG_TEST(nd, PRTE_NODE_FLAG_MAPPED)) {
+                    marked++;
+                }
+            }
+            snprintf(label, sizeof(label), "names: --host %s", star[b].spec);
+            if (0 > star[b].marked) {
+                CHECK(label, PRTE_ERR_SILENT == rc && 0 == marked);
+            } else {
+                CHECK(label, PRTE_SUCCESS == rc && star[b].marked == marked);
+            }
+            PMIX_LIST_RELEASE(list);
+        }
     }
 
     if (0 == failures) {
@@ -1849,6 +1893,154 @@ static prte_json_scan_status_t scan_value_in_pieces(const char *buf, size_t len,
  * it the scanner should measure.  Whatever follows that piece belongs to the
  * caller, not to this value.
  */
+/*
+ * PMIX_SPAWN_RLIMITS: the limits a job's requester asks for.  The spawn
+ * refuses a value it cannot read; a resource this system lacks is skipped,
+ * as the attribute allows.  A tool sends its own limits, which must read
+ * back.  And a child is only ever lowered to them: never raised, and never
+ * left with a soft limit above its hard one.
+ */
+static int test_spawn_rlimits(void)
+{
+    int failures = 0, rc, status = 0;
+    prte_rlimit_t *lims = NULL;
+    size_t n = 0;
+    char *mine;
+    pid_t pid;
+    static const char *bad[] = {"core", "core=1", "core=:1", "core=1:", "core=a:b",
+                                "core=-1:4", "core=5:4", "=1:2", "core=1:2,core=0:0",
+                                ",", "core=0:0,,nofile=1:2", "core=1 :2", NULL};
+
+    rc = prte_rlimits_parse("core=0:unlimited,nofile=256:1024", &lims, &n);
+    CHECK("rlimits: a good list parses", PRTE_SUCCESS == rc && 2 == n && NULL != lims);
+    CHECK("rlimits: ...with its values",
+          2 == n && 0 == lims[0].soft && RLIM_INFINITY == lims[0].hard &&
+          256 == lims[1].soft && 1024 == lims[1].hard);
+    CHECK("rlimits: ...and its resources",
+          2 == n && RLIMIT_CORE == lims[0].resource && RLIMIT_NOFILE == lims[1].resource);
+    free(lims);
+
+    rc = prte_rlimits_parse("nosuchlimit=1:2,core=0:0", &lims, &n);
+    CHECK("rlimits: a resource this system lacks is skipped",
+          PRTE_SUCCESS == rc && 1 == n && RLIMIT_CORE == lims[0].resource);
+    free(lims);
+
+    /* two names that are one resource here - macOS makes RLIMIT_RSS
+     * RLIMIT_AS - are both kept, and each only lowers it */
+    rc = prte_rlimits_parse("rss=1:2,as=3:4", &lims, &n);
+    CHECK("rlimits: two names for one resource are both kept", PRTE_SUCCESS == rc && 2 == n);
+    free(lims);
+
+    rc = prte_rlimits_parse("nosuchlimit=1:2", &lims, &n);
+    CHECK("rlimits: nothing left is nothing asked", PRTE_SUCCESS == rc && 0 == n && NULL == lims);
+    rc = prte_rlimits_parse("", &lims, &n);
+    CHECK("rlimits: an empty list asks for nothing", PRTE_SUCCESS == rc && 0 == n && NULL == lims);
+    rc = prte_rlimits_parse("core=0:0,", &lims, &n);
+    CHECK("rlimits: a trailing comma ends the list", PRTE_SUCCESS == rc && 1 == n);
+    free(lims);
+
+    rc = prte_rlimits_parse("core=99999999999999999999999999:unlimited", &lims, &n);
+    CHECK("rlimits: a number past any limit is unlimited",
+          PRTE_SUCCESS == rc && 1 == n && RLIM_INFINITY == lims[0].soft);
+    free(lims);
+
+    CHECK("rlimits: no value is refused", PRTE_ERR_BAD_PARAM == prte_rlimits_parse(NULL, &lims, &n));
+    for (int k = 0; NULL != bad[k]; k++) {
+        lims = NULL;
+        rc = prte_rlimits_parse(bad[k], &lims, &n);
+        if (PRTE_ERR_BAD_PARAM != rc || NULL != lims) {
+            fprintf(stderr, "FAIL [rlimits: \"%s\" is refused]\n", bad[k]);
+            failures++;
+        }
+        free(lims);
+    }
+
+    /* what a tool sends is what it runs under, and reads back */
+    mine = prte_rlimits_collect();
+    CHECK("rlimits: our own limits are collected", NULL != mine);
+    CHECK("rlimits: ...naming the open-file limit",
+          NULL != mine && NULL != strstr(mine, "nofile="));
+    rc = prte_rlimits_parse(mine, &lims, &n);
+    CHECK("rlimits: ...and they read back", PRTE_SUCCESS == rc && 0 < n);
+    free(lims);
+    free(mine);
+
+    /* lowering, in a child of our own so this process keeps its limits:
+     * each failed check sets a bit of the exit status */
+    pid = fork();
+    if (0 == pid) {
+        struct rlimit before, after;
+        prte_rlimit_t ask;
+        int bits = 0;
+
+        if (0 != getrlimit(RLIMIT_NOFILE, &before) || RLIM_INFINITY == before.rlim_cur ||
+            4 > before.rlim_cur) {
+            _exit(64);
+        }
+        /* a lower soft limit, and a hard one asked unlimited: the soft
+         * limit drops, the hard one is not raised */
+        ask.resource = RLIMIT_NOFILE;
+        ask.soft = before.rlim_cur - 1;
+        ask.hard = RLIM_INFINITY;
+        prte_rlimits_lower(&ask, 1);
+        (void) getrlimit(RLIMIT_NOFILE, &after);
+        if (after.rlim_cur != before.rlim_cur - 1) {
+            bits |= 1;
+        }
+        if (after.rlim_max != before.rlim_max) {
+            bits |= 2;
+        }
+        /* a soft limit asked back up to where it was, under the hard one
+         * - which the process itself could do - is not raised */
+        ask.soft = before.rlim_cur;
+        ask.hard = after.rlim_max;
+        prte_rlimits_lower(&ask, 1);
+        (void) getrlimit(RLIMIT_NOFILE, &after);
+        if (after.rlim_cur != before.rlim_cur - 1) {
+            bits |= 32;
+        }
+        /* a soft limit asked unlimited and a hard one below the current
+         * soft: the hard limit drops, and the soft one with it */
+        ask.soft = RLIM_INFINITY;
+        ask.hard = after.rlim_cur - 1;
+        prte_rlimits_lower(&ask, 1);
+        (void) getrlimit(RLIMIT_NOFILE, &before);
+        if (before.rlim_max != ask.hard) {
+            bits |= 4;
+        }
+        if (before.rlim_cur != ask.hard) {
+            bits |= 8;
+        }
+        /* nothing asked for higher is raised */
+        ask.soft = RLIM_INFINITY;
+        ask.hard = RLIM_INFINITY;
+        prte_rlimits_lower(&ask, 1);
+        (void) getrlimit(RLIMIT_NOFILE, &after);
+        if (after.rlim_cur != before.rlim_cur || after.rlim_max != before.rlim_max) {
+            bits |= 16;
+        }
+        _exit(bits);
+    }
+    CHECK("rlimits: a child to lower limits in", 0 < pid);
+    if (0 < pid) {
+        (void) waitpid(pid, &status, 0);
+        if (WIFEXITED(status) && 64 == WEXITSTATUS(status)) {
+            fprintf(stdout, "SKIP [rlimits: lowering]: the open-file limit is too low to test\n");
+        } else {
+            CHECK("rlimits: the child ran", WIFEXITED(status));
+            CHECK("rlimits: a lower soft limit is taken", 0 == (WEXITSTATUS(status) & 1));
+            CHECK("rlimits: ...and the hard one is not raised", 0 == (WEXITSTATUS(status) & 2));
+            CHECK("rlimits: a lower hard limit is taken", 0 == (WEXITSTATUS(status) & 4));
+            CHECK("rlimits: ...and the soft one is held under it",
+                  0 == (WEXITSTATUS(status) & 8));
+            CHECK("rlimits: nothing is raised", 0 == (WEXITSTATUS(status) & 16));
+            CHECK("rlimits: ...not even a soft limit under its hard one",
+                  0 == (WEXITSTATUS(status) & 32));
+        }
+    }
+    return failures;
+}
+
 static int test_json_scan_extent(void)
 {
     static const struct {
@@ -2365,6 +2557,68 @@ static int test_json_window_resizes(void)
     return failures;
 }
 
+/*
+ * A node's name as a resource manager or a daemon gives it is taken unless
+ * it is empty, over 255 bytes, holds a space or control character, or
+ * begins with '-' - and so may hold any of the characters XML gives a
+ * meaning, which the parseable displays escape.
+ */
+static int test_node_names_and_xml(void)
+{
+    int failures = 0;
+    char name[300];
+    char *x;
+    size_t k;
+    const char *ok[] = {"n1", "node-01.cluster", "n@1", "a+b:c%d=e", "a&b<c>d\"e'f", "UPPER_x",
+                        "\xc3\xa9t\xc3\xa9", NULL};
+    const char *bad[] = {"", "-n1", "n 1", "n\t1", "n\n1", "n\r1", "n\x7f" "1", "n\x01" "1", NULL};
+    const struct {
+        const char *in, *out;
+    } esc[] = {{"plain", "plain"},
+               {"a&b", "a&amp;b"},
+               {"<n>", "&lt;n&gt;"},
+               {"q\"q'q", "q&quot;q&apos;q"},
+               {"&&", "&amp;&amp;"},
+               {"", ""}};
+
+    for (k = 0; NULL != ok[k]; k++) {
+        char label[96];
+
+        snprintf(label, sizeof(label), "nodename: \"%s\" is taken", ok[k]);
+        CHECK(label, prte_util_node_name_ok(ok[k]));
+    }
+    for (k = 0; NULL != bad[k]; k++) {
+        char label[96];
+
+        snprintf(label, sizeof(label), "nodename: bad case %zu is refused", k);
+        CHECK(label, !prte_util_node_name_ok(bad[k]));
+    }
+    CHECK("nodename: NULL is refused", !prte_util_node_name_ok(NULL));
+    memset(name, 'a', sizeof(name));
+    name[255] = '\0';
+    CHECK("nodename: 255 bytes is taken", prte_util_node_name_ok(name));
+    name[255] = 'a';
+    name[256] = '\0';
+    CHECK("nodename: 256 bytes is refused", !prte_util_node_name_ok(name));
+
+    for (k = 0; k < sizeof(esc) / sizeof(esc[0]); k++) {
+        char label[96];
+
+        x = prte_xml_escape(esc[k].in);
+        snprintf(label, sizeof(label), "xml: \"%s\" escapes", esc[k].in);
+        CHECK(label, NULL != x && 0 == strcmp(x, esc[k].out));
+        free(x);
+    }
+    x = prte_xml_escape(NULL);
+    CHECK("xml: NULL is an empty string", NULL != x && '\0' == x[0]);
+    free(x);
+
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_node_names_and_xml\n");
+    }
+    return failures;
+}
+
 int main(void)
 {
     int rc, failures = 0;
@@ -2397,6 +2651,7 @@ int main(void)
     failures += test_attr_round_trip();
     failures += test_dash_host();
     failures += test_dash_host_names();
+    failures += test_node_names_and_xml();
     failures += test_hostfile();
     failures += test_filter_empty();
     failures += test_hostname_domain();
@@ -2405,10 +2660,12 @@ int main(void)
     failures += test_hostfile_corpus();
     failures += test_rankfile_corpus();
     failures += test_sys_limits();
+    failures += test_spawn_rlimits();
     failures += test_dvm_key();
     failures += test_session_dir();
     failures += test_output_file();
     failures += test_config_file();
+    failures += test_child();
 
     prte_finalize();
 
