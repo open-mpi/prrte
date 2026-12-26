@@ -462,7 +462,9 @@ exception is a relay that may act for any user (root or the DVM's own,
 `prte_pmix_server_privileged()`), the rule for a relay that may act for
 any user: another DVM's master reissues every one of its processes' lookups as
 one tool, so each is counted as the process it is for, and the cap stays
-per process. A parked lookup is dropped when either its requestor or its
+per process. It follows that the cap does not bound what such a relay has
+parked in total, which is intended; `docs/how-things-work/publish-lookup.rst`
+says so to users. A parked lookup is dropped when either its requestor or its
 caller ends (`drop_parked()`), so a relay's lookups go with the relay. A lookup beyond the cap is not
 parked: `prte_ds_lookup()` returns `PMIX_ERR_OUT_OF_RESOURCE`, which the
 report path sends at once, and the daemon reads as a status with no
@@ -557,8 +559,8 @@ data that never leaves this DVM.
 Two things that had to be got right here, both of which were once wrong:
 
 - **A daemon's share of a job finishing is not a lifetime ending.**
-  `state_prted.c`'s `job_teardown()` runs when the procs of a job that
-  *this daemon hosted* have terminated (`num_terminated ==
+  `state_prted.c`'s `track_procs()` finds when the procs of a job that
+  *this daemon hosted* have all terminated (`num_terminated ==
   num_local_procs`), which says nothing about the rest of the job. It used
   to send the DVM-wide purge from there, so the first node to finish its
   share purged the entire namespace's `APP` and `PROC` data out of the

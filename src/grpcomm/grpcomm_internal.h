@@ -456,7 +456,12 @@ PRTE_EXPORT pmix_status_t prte_grpcomm_merge_procs(pmix_proc_t **have, size_t *n
                                                    prte_grpcomm_procidx_t **idxp,
                                                    const pmix_proc_t *in, size_t nin);
 
-/* the procs a blob names, as given - the caller frees *procs */
+/* The procs the blob of a solo call names - the caller frees *procs. There
+ * is one, and where it is its job's only proc on its node the PMIx server
+ * gives it as PMIX_RANK_LOCAL_PEERS, as it does any job all of whose procs
+ * there took part. That says who it is only along with the node, so it is
+ * given its own rank here: two such callers on two nodes are not one. None
+ * are returned if that cannot be told. */
 PRTE_EXPORT pmix_status_t prte_grpcomm_blob_procs(const pmix_byte_object_t *bo,
                                                   pmix_proc_t **procs, size_t *nprocs);
 
@@ -812,6 +817,24 @@ typedef struct {
     // are merged into them - made at the first merge
     prte_grpcomm_procidx_t *members_idx;
     prte_grpcomm_procidx_t *addmembers_idx;
+
+    /*** ADDED MEMBERS ***/
+    // a construct's added members each call on their own, naming nobody, and
+    // their daemon passes the call straight to the controller. "rollup" says
+    // that a call naming the members has been seen, and so that dmns and
+    // nexpected are set: until one is, or a bootstrap leader's, the tracker
+    // holds only calls from added members and cannot complete
+    bool rollup;
+    // on the controller, for a construct that is not a bootstrap: the added
+    // members yet to call - keyed as solo_seen is - and how many calls came
+    // from a server that did not say whose they were
+    pmix_hash_table_t *added_due;
+    size_t nunnamed;
+    // on the controller: what the added members' calls carried. Kept apart,
+    // as no daemon sends it again when a fault restarts the rollup, and put
+    // with the rest when the operation completes
+    void *added_grpinfo;
+    void *added_endpts;
 
     /*** BOOTSTRAP TRACKERS ***/
     // "leaders" are group members reporting as

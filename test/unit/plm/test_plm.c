@@ -904,6 +904,7 @@ static int unpack_and_check(pmix_data_buffer_t *bkt, const char *expect_nspace,
     uint32_t state;
     int32_t exit_code;
     int32_t count;
+    prte_conn_type_t conn;
     pmix_status_t rc;
 
     count = 1;
@@ -937,6 +938,9 @@ static int unpack_and_check(pmix_data_buffer_t *bkt, const char *expect_nspace,
         count = 1;
         rc = PMIx_Data_unpack(NULL, bkt, &exit_code, &count, PMIX_INT32);
         CHECK("wire: exit code unpacks", PMIX_SUCCESS == rc);
+        count = 1;
+        rc = PMIx_Data_unpack(NULL, bkt, &conn, &count, PMIX_UINT8);
+        CHECK("wire: connection type unpacks", PMIX_SUCCESS == rc);
         if (PMIX_SUCCESS != rc) {
             break;
         }
@@ -945,6 +949,7 @@ static int unpack_and_check(pmix_data_buffer_t *bkt, const char *expect_nspace,
             CHECK("wire: pid round-trips", expect[n]->pid == pid);
             CHECK("wire: state round-trips", (uint32_t) expect[n]->state == state);
             CHECK("wire: exit code round-trips", expect[n]->exit_code == exit_code);
+            CHECK("wire: connection type round-trips", expect[n]->conn_type == conn);
         }
         ++n;
     }
@@ -969,6 +974,7 @@ static int test_state_update_wire(void)
     expect[1] = add_child("jobA", 1, false);
     expect[1]->state = PRTE_PROC_STATE_TERM_NON_ZERO;
     expect[1]->exit_code = 42;
+    expect[1]->conn_type = PRTE_CONN_TOOL;
 
     jdata = PMIX_NEW(prte_job_t);
     PMIX_LOAD_NSPACE(jdata->nspace, "jobA");
@@ -1137,6 +1143,130 @@ static prte_node_t *pool_node(const char *name, prte_node_state_t state)
  * target, or colocated with a job's procs - goes on the nodes of the
  * session holding them, and only where its user may use that session.
  */
+/* a job as a launch request brings it, its apps given these process set names */
+static prte_job_t *pset_job(const char *nspace, const char *first, const char *second)
+{
+    prte_job_t *jdata = PMIX_NEW(prte_job_t);
+    prte_app_context_t *app;
+    const char *names[2] = {first, second};
+    int n;
+
+    PMIX_LOAD_NSPACE(jdata->nspace, nspace);
+    for (n = 0; n < 2; n++) {
+        app = PMIX_NEW(prte_app_context_t);
+        app->idx = n;
+        if (NULL != names[n]) {
+            prte_set_attribute(&app->attributes, PRTE_APP_PSET_NAME, PRTE_ATTR_GLOBAL,
+                               (void *) names[n], PMIX_STRING);
+        }
+        pmix_pointer_array_set_item(jdata->apps, n, app);
+        jdata->num_apps++;
+    }
+    return jdata;
+}
+
+/* what a job giving its apps these names would be told */
+static int pset_try(const char *first, const char *second, const char *taken)
+{
+    prte_job_t *jdata = pset_job("pset.new", first, second);
+    char *name = NULL;
+    int rc;
+
+    rc = prte_plm_base_check_psets(jdata, &name);
+    if ((NULL == taken) != (NULL == name) || (NULL != taken && 0 != strcmp(taken, name))) {
+        rc = PRTE_ERROR;
+    }
+    free(name);
+    PMIX_RELEASE(jdata);
+    return rc;
+}
+
+/*
+ * A process set name is unique in the DVM. It is a job's from the moment the
+ * job is accepted, which is before the job is in the job pool, until the job
+ * completes.
+ */
+static int test_pset_names(void)
+{
+    int failures = 0;
+    bool made = (NULL == prte_sessions);
+    prte_session_t *session;
+    prte_job_t *held;
+
+    if (made) {
+        prte_sessions = PMIX_NEW(pmix_pointer_array_t);
+        pmix_pointer_array_init(prte_sessions, 8, INT32_MAX, 8);
+    }
+    PMIX_CONSTRUCT(&prte_pmix_server_globals.psets, pmix_list_t);
+    PMIX_CONSTRUCT(&prte_pmix_server_globals.departed_jobs, pmix_list_t);
+    session = PMIX_NEW(prte_session_t);
+    session->session_id = 4711;
+    prte_set_session_object(session);
+    held = pset_job("pset.held", NULL, "taken");
+    pmix_pointer_array_add(session->jobs, held);
+
+    CHECK("pset: a job naming no set is accepted", PRTE_SUCCESS == pset_try(NULL, NULL, NULL));
+    CHECK("pset: a new name is accepted", PRTE_SUCCESS == pset_try("one", "two", NULL));
+    CHECK("pset: an accepted job's name is refused",
+          PRTE_EXISTS == pset_try("one", "taken", "taken"));
+    CHECK("pset: one name for two apps of a job is refused",
+          PRTE_EXISTS == pset_try("one", "one", "one"));
+    {
+        char *name = NULL;
+
+        CHECK("pset: a job is not in its own way",
+              PRTE_SUCCESS == prte_plm_base_check_psets(held, &name) && NULL == name);
+    }
+
+    /* a job refused after it was accepted gives its names back */
+    held->session = session;
+    prte_plm_base_leave_session(held);
+    held->session = NULL;
+    CHECK("pset: a refused job leaves its session",
+          NULL == pmix_pointer_array_get_item(session->jobs, 0));
+    /* a job whose session has gone is found in the pool, until it ends */
+    CHECK("pset: a name no job holds is free", PRTE_SUCCESS == pset_try("taken", NULL, NULL));
+    CHECK("pset: register the job", PRTE_SUCCESS == prte_set_job_data_object(held));
+    held->state = PRTE_JOB_STATE_RUNNING;
+    CHECK("pset: a running job's name is refused", PRTE_EXISTS == pset_try("taken", NULL, "taken"));
+    held->state = PRTE_JOB_STATE_TERMINATED;
+    CHECK("pset: ...and is free when the job has ended",
+          PRTE_SUCCESS == pset_try("taken", NULL, NULL));
+    CHECK("pset: a job's namespace is refused",
+          PRTE_EXISTS == pset_try("pset.held", NULL, "pset.held"));
+
+    /* a set defined while the DVM runs has its name for as long as the job of
+     * a member is here */
+    {
+        prte_pmix_server_pset_t *set = PMIX_NEW(prte_pmix_server_pset_t);
+
+        set->name = strdup("defined");
+        set->num_members = 1;
+        set->members = (pmix_proc_t *) calloc(1, sizeof(pmix_proc_t));
+        PMIX_LOAD_PROCID(&set->members[0], "pset.held", 0);
+        pmix_list_append(&prte_pmix_server_globals.psets, &set->super);
+        CHECK("pset: the name of a set defined at run time is refused",
+              PRTE_EXISTS == pset_try("defined", NULL, "defined"));
+        PMIX_LOAD_PROCID(&set->members[0], "pset.gone", 0);
+        CHECK("pset: ...and is free when its members' jobs have gone",
+              PRTE_SUCCESS == pset_try("defined", NULL, NULL));
+    }
+    PMIX_LIST_DESTRUCT(&prte_pmix_server_globals.psets);
+    PMIX_LIST_DESTRUCT(&prte_pmix_server_globals.departed_jobs);
+
+    PMIX_RELEASE(held);
+    pmix_pointer_array_set_item(prte_sessions, session->index, NULL);
+    PMIX_RELEASE(session);
+    if (made) {
+        PMIX_RELEASE(prte_sessions);
+        prte_sessions = NULL;
+    }
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_pset_names\n");
+    }
+    return failures;
+}
+
 static int test_target_session(void)
 {
     int failures = 0;
@@ -1698,6 +1828,9 @@ static pmix_data_buffer_t *plm_cmd(prte_plm_cmd_flag_t cmd)
     return buf;
 }
 
+/* what the reports below say their proc connected as */
+static prte_conn_type_t report_conn = PRTE_CONN_NONE;
+
 /* one proc's state update, as a daemon's errmgr packs it */
 static pmix_data_buffer_t *state_update(const char *job, pmix_rank_t rank, pid_t pid,
                                         prte_proc_state_t state)
@@ -1713,6 +1846,7 @@ static pmix_data_buffer_t *state_update(const char *job, pmix_rank_t rank, pid_t
     (void) PMIx_Data_pack(NULL, buf, &pid, 1, PMIX_PID);
     (void) PMIx_Data_pack(NULL, buf, &state, 1, PMIX_UINT32);
     (void) PMIx_Data_pack(NULL, buf, &ec, 1, PMIX_INT32);
+    (void) PMIx_Data_pack(NULL, buf, &report_conn, 1, PMIX_UINT8);
     (void) PMIx_Data_pack(NULL, buf, &end, 1, PMIX_PROC_RANK);
     return buf;
 }
@@ -1745,6 +1879,7 @@ static pmix_data_buffer_t *registration(const char *job, pmix_rank_t rank)
     PMIX_LOAD_NSPACE(ns, job);
     (void) PMIx_Data_pack(NULL, buf, &ns, 1, PMIX_PROC_NSPACE);
     (void) PMIx_Data_pack(NULL, buf, &rank, 1, PMIX_PROC_RANK);
+    (void) PMIx_Data_pack(NULL, buf, &report_conn, 1, PMIX_UINT8);
     return buf;
 }
 
@@ -1859,6 +1994,33 @@ static int test_reports_from_host_daemon(void)
     CHECK("and a daemon's own", PRTE_PROC_STATE_CALLED_ABORT == recorded_proc_state &&
                                     5555 == dmn[2]->pid);
 
+    /* A job's procs are all clients or all tools. The first report that says
+     * which settles it; one that disagrees ends the job, once. */
+    CHECK("a report that names no type leaves the job's open",
+          PRTE_CONN_NONE == app->conn_type);
+    app->state = PRTE_JOB_STATE_RUNNING;
+    recorded_job_state = -1;
+    report_conn = PRTE_CONN_MIXED;
+    deliver(&d1, state_update("plm-test-app", 0, 4242, PRTE_PROC_STATE_RUNNING));
+    CHECK("a type no proc can have is refused", PRTE_CONN_NONE == app->conn_type);
+    report_conn = PRTE_CONN_TOOL;
+    deliver(&d1, state_update("plm-test-app", 0, 4242, PRTE_PROC_STATE_RUNNING));
+    CHECK("the first type reported is the job's",
+          PRTE_CONN_TOOL == app->conn_type && PRTE_CONN_TOOL == p->conn_type);
+    deliver(&d1, state_update("plm-test-app", 0, 4242, PRTE_PROC_STATE_RUNNING));
+    CHECK("...and the same again changes nothing", -1 == recorded_job_state);
+    report_conn = PRTE_CONN_CLIENT;
+    deliver(&d1, registration("plm-test-app", 0));
+    CHECK("a report of the other type ends the job",
+          PRTE_JOB_STATE_ABORTED == recorded_job_state && 0 != app->exit_code &&
+          PRTE_CONN_MIXED == app->conn_type);
+    recorded_job_state = -1;
+    deliver(&d1, state_update("plm-test-app", 0, 4242, PRTE_PROC_STATE_RUNNING));
+    CHECK("...once", -1 == recorded_job_state);
+    report_conn = PRTE_CONN_NONE;
+    app->conn_type = PRTE_CONN_NONE;
+    app->num_reported = 1;
+
     /* a command that names no proc of a job is still taken only from a
      * daemon of this DVM */
     {
@@ -1907,11 +2069,13 @@ static int test_reports_from_host_daemon(void)
         (void) PMIx_Data_pack(NULL, buf, &pid, 1, PMIX_PID);
         (void) PMIx_Data_pack(NULL, buf, &st, 1, PMIX_UINT32);
         (void) PMIx_Data_pack(NULL, buf, &ec, 1, PMIX_INT32);
+        (void) PMIx_Data_pack(NULL, buf, &report_conn, 1, PMIX_UINT8);
         r = 0;
         (void) PMIx_Data_pack(NULL, buf, &r, 1, PMIX_PROC_RANK);
         (void) PMIx_Data_pack(NULL, buf, &pid, 1, PMIX_PID);
         (void) PMIx_Data_pack(NULL, buf, &st, 1, PMIX_UINT32);
         (void) PMIx_Data_pack(NULL, buf, &ec, 1, PMIX_INT32);
+        (void) PMIx_Data_pack(NULL, buf, &report_conn, 1, PMIX_UINT8);
         (void) PMIx_Data_pack(NULL, buf, &end, 1, PMIX_PROC_RANK);
         deliver(&d1, buf);
         CHECK("a state update for a rank the job does not have does not end the DVM",
@@ -2313,6 +2477,7 @@ int main(void)
     failures += test_naming();
     failures += test_job_owner();
     failures += test_target_session();
+    failures += test_pset_names();
     failures += test_state_update_wire();
     failures += test_remote_launch_wire();
     failures += test_launch_answered_without_job();

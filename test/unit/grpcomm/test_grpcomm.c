@@ -3791,6 +3791,49 @@ static bool solo_counts(prte_grpcomm_group_t *coll, const pmix_proc_t *procs, si
     return isnew;
 }
 
+#if PRTE_TEST_GRPCOMM_INTERNALS
+/* as solo_counts(), for daemon `from`'s only proc of a job, which its PMIx
+ * server gives as PMIX_RANK_LOCAL_PEERS */
+static bool solo_peer_counts(prte_grpcomm_group_t *coll, const char *nspace, pmix_rank_t from)
+{
+    pmix_rank_t me = PRTE_PROC_MY_NAME->rank;
+    pmix_proc_t p;
+    pmix_byte_object_t bo;
+    bool isnew;
+
+    PMIX_LOAD_PROCID(&p, nspace, PMIX_RANK_LOCAL_PEERS);
+    PRTE_PROC_MY_NAME->rank = from;
+    isnew = solo_blob(&p, 1, &bo);
+    PRTE_PROC_MY_NAME->rank = me;
+    if (!isnew) {
+        return false;
+    }
+    isnew = prte_grpcomm_solo_is_new(coll, &bo);
+    PMIX_BYTE_OBJECT_DESTRUCT(&bo);
+    return isnew;
+}
+
+/* the DVM's daemons, each on the node of the proc of nspace of its rank */
+static void solo_daemons(const char *dvm, const char *nspace, pmix_rank_t n)
+{
+    prte_job_t *daemons = add_job(dvm, PRTE_JOB_STATE_RUNNING), *jdata;
+    prte_proc_t *dmn, *proc;
+    pmix_nspace_t ns;
+    pmix_rank_t r;
+
+    PMIX_LOAD_NSPACE(ns, nspace);
+    jdata = prte_get_job_data_object(ns);
+    for (r = 0; r < n; r++) {
+        proc = (prte_proc_t *) pmix_pointer_array_get_item(jdata->procs, r);
+        dmn = PMIX_NEW(prte_proc_t);
+        PMIX_LOAD_PROCID(&dmn->name, dvm, r);
+        dmn->node = proc->node;
+        pmix_pointer_array_add(proc->node->procs, proc);
+        pmix_pointer_array_set_item(daemons->procs, r, dmn);
+    }
+}
+#endif
+
 static int test_solo_counted_once(void)
 {
     int failures = 0;
@@ -3831,6 +3874,32 @@ static int test_solo_counted_once(void)
               solo_counts(coll, &q, 1));
     }
     PMIX_RELEASE(coll);
+
+#if PRTE_TEST_GRPCOMM_INTERNALS
+    /* one proc a node: every server gives its caller the same rank */
+    {
+        pmix_proc_t save_name = *PRTE_PROC_MY_NAME, q;
+
+        if (NULL == prte_job_data) {
+            prte_job_data = PMIX_NEW(pmix_pointer_array_t);
+            pmix_pointer_array_init(prte_job_data, 8, INT_MAX, 8);
+        }
+        PMIX_LOAD_PROCID(PRTE_PROC_MY_NAME, "solo-dvm", 0);
+        build_job("solo-peers", 3);
+        solo_daemons("solo-dvm", "solo-peers", 3);
+        coll = PMIX_NEW(prte_grpcomm_group_t);
+        CHECK("solo: a node's only proc counts", solo_peer_counts(coll, "solo-peers", 0));
+        CHECK("solo: ...and so does another node's", solo_peer_counts(coll, "solo-peers", 2));
+        CHECK("solo: ...but neither twice", !solo_peer_counts(coll, "solo-peers", 0) &&
+                                                !solo_peer_counts(coll, "solo-peers", 2));
+        PMIX_LOAD_PROCID(&q, "solo-peers", 2);
+        CHECK("solo: ...by its own rank", !solo_counts(coll, &q, 1));
+        PMIX_LOAD_PROCID(&q, "solo-peers", 1);
+        CHECK("solo: ...which is no other's", solo_counts(coll, &q, 1));
+        PMIX_RELEASE(coll);
+        *PRTE_PROC_MY_NAME = save_name;
+    }
+#endif
     if (0 == failures) {
         fprintf(stdout, "PASSED test_solo_counted_once\n");
     }
@@ -4676,6 +4745,24 @@ static int test_round_matching(void)
           NULL != coll && 9 == coll->generation && 2 == coll->nreported);
     rounds_drop();
 
+    /* a request for a round's expiry can be lost with the daemon that was
+     * carrying it, so the restart that follows lets it be made again */
+    for (g = 0; g < 2; g++) {
+        bool *asked;
+
+        rounds_contribute(1 == g, 3, 4);
+        asked = (1 == g)
+                    ? &((prte_grpcomm_group_t *) pmix_list_get_first(
+                            &prte_grpcomm_globals.group_ops))->expired
+                    : &((prte_grpcomm_fence_t *) pmix_list_get_first(
+                            &prte_grpcomm_globals.fence_ops))->expired;
+        *asked = true;
+        prte_grpcomm_advance_epoch(prte_grpcomm_current_epoch() + 1);
+        CHECK("rounds: a restart lets the expiry be asked for again",
+              1 == rounds_open(1 == g) && !*asked);
+        rounds_drop();
+    }
+
     /* the controller, asked by a daemon that knows no number to expire a
      * fence: it means the one the controller has open */
     grow_view_release();
@@ -4697,6 +4784,9 @@ static int test_round_matching(void)
                                           PRTE_GRPCOMM_FROM_ANY, false);
     CHECK("rounds: a request with no number expires the round that is open",
           1 == rounds_open(false) && NULL != coll && coll->expired);
+    prte_grpcomm_advance_epoch(prte_grpcomm_current_epoch() + 1);
+    CHECK("rounds: which the controller orders once, restart or not",
+          1 == rounds_open(false) && coll->expired);
     rounds_drop();
 
     /* and where it has heard nothing of the operation yet, the round it opens
@@ -4983,6 +5073,7 @@ static int test_job_ended(void)
     PMIX_CONSTRUCT(&prte_grpcomm_globals.departed, pmix_list_t);
     PMIX_CONSTRUCT(&prte_grpcomm_globals.live_groups, pmix_list_t);
     PMIX_CONSTRUCT(&prte_pmix_server_globals.groups, pmix_list_t);
+    PMIX_CONSTRUCT(&prte_pmix_server_globals.psets, pmix_list_t);
     prte_grpcomm_release_bcast = stub_xcast;
     build_job("ended-dead", 8);
     map_job("ended-dead");
@@ -5201,6 +5292,7 @@ static int test_job_ended(void)
     PMIX_LIST_DESTRUCT(&prte_grpcomm_globals.live_groups);
     memset(&prte_grpcomm_globals.live_groups, 0, sizeof(prte_grpcomm_globals.live_groups));
     PMIX_LIST_DESTRUCT(&prte_pmix_server_globals.groups);
+    PMIX_LIST_DESTRUCT(&prte_pmix_server_globals.psets);
     memset(&prte_pmix_server_globals.groups, 0, sizeof(prte_pmix_server_globals.groups));
     if (ops_made) {
         PMIX_LIST_DESTRUCT(&prte_grpcomm_globals.group_ops);
@@ -5215,6 +5307,308 @@ static int test_job_ended(void)
 
     if (0 == failures) {
         fprintf(stdout, "PASSED test_job_ended\n");
+    }
+    return failures;
+}
+
+#if PRTE_TEST_GRPCOMM_INTERNALS
+/* One call to construct "added-group", as it arrives from daemon `from`. An
+ * added member's names nobody, and says which proc of "added-job" it is.
+ * A founder's names ranks 0 and 1 as the members and, if `nadd` is not
+ * zero, those of `add` as the ones to add. */
+static void added_call(pmix_rank_t from, bool founder, pmix_rank_t who, const pmix_rank_t *add,
+                       size_t nadd)
+{
+    pmix_data_buffer_t *buf;
+    pmix_proc_t sender, procs[2], adds[4], me;
+    pmix_byte_object_t bo;
+    size_t zero = 0, two = 2, one = 1, n;
+    int op = PMIX_GROUP_CONSTRUCT, timeout = 0;
+    uint32_t gen = 4;
+    char *id = "added-group";
+    bool f = false, t = true, named = false;
+    pmix_status_t st = PMIX_SUCCESS;
+
+    PMIX_LOAD_PROCID(&sender, PRTE_PROC_MY_NAME->nspace, from);
+    PMIX_LOAD_PROCID(&procs[0], "added-job", 0);
+    PMIX_LOAD_PROCID(&procs[1], "added-job", 1);
+    for (n = 0; n < nadd; n++) {
+        PMIX_LOAD_PROCID(&adds[n], "added-job", add[n]);
+    }
+    PMIX_DATA_BUFFER_CREATE(buf);
+    (void) PMIx_Data_pack(NULL, buf, &prte_grpcomm_globals.recovery_epoch, 1, PMIX_UINT32);
+    (void) PMIx_Data_pack(NULL, buf, &op, 1, PMIX_INT);
+    (void) PMIx_Data_pack(NULL, buf, &id, 1, PMIX_STRING);
+    (void) PMIx_Data_pack(NULL, buf, &gen, 1, PMIX_UINT32);
+    (void) PMIx_Data_pack(NULL, buf, &f, 1, PMIX_BOOL);     // assignID
+    (void) PMIx_Data_pack(NULL, buf, &f, 1, PMIX_BOOL);     // ctxid_assigned
+    (void) PMIx_Data_pack(NULL, buf, founder ? &two : &zero, 1, PMIX_SIZE);
+    if (founder) {
+        (void) PMIx_Data_pack(NULL, buf, procs, 2, PMIX_PROC);
+    }
+    (void) PMIx_Data_pack(NULL, buf, &zero, 1, PMIX_SIZE);  // bootstrap
+    (void) PMIx_Data_pack(NULL, buf, founder ? &f : &t, 1, PMIX_BOOL);
+    (void) PMIx_Data_pack(NULL, buf, &nadd, 1, PMIX_SIZE);
+    if (0 < nadd) {
+        (void) PMIx_Data_pack(NULL, buf, adds, (int32_t) nadd, PMIX_PROC);
+    }
+    (void) PMIx_Data_pack(NULL, buf, &f, 1, PMIX_BOOL);     // ft_collective
+    (void) PMIx_Data_pack(NULL, buf, &st, 1, PMIX_STATUS);
+    (void) PMIx_Data_pack(NULL, buf, &timeout, 1, PMIX_INT);
+    (void) PMIx_Data_pack(NULL, buf, &zero, 1, PMIX_SIZE);  // group info
+    (void) PMIx_Data_pack(NULL, buf, &zero, 1, PMIX_SIZE);  // endpoints
+    if (!founder && PMIX_RANK_INVALID != who) {
+        /* on its own node, a proc is the only one of its job */
+        pmix_rank_t self = PRTE_PROC_MY_NAME->rank;
+
+        PMIX_LOAD_PROCID(&me, "added-job", (from == who) ? PMIX_RANK_LOCAL_PEERS : who);
+        PRTE_PROC_MY_NAME->rank = from;
+        named = solo_blob(&me, 1, &bo);
+        PRTE_PROC_MY_NAME->rank = self;
+    }
+    if (named) {
+        (void) PMIx_Data_pack(NULL, buf, &t, 1, PMIX_BOOL); // participants known
+        (void) PMIx_Data_pack(NULL, buf, &one, 1, PMIX_SIZE);
+        (void) PMIx_Data_pack(NULL, buf, &bo, 1, PMIX_BYTE_OBJECT);
+        PMIX_BYTE_OBJECT_DESTRUCT(&bo);
+    } else {
+        /* a founder's daemon has nothing to say when all of them called */
+        (void) PMIx_Data_pack(NULL, buf, founder ? &t : &f, 1, PMIX_BOOL);
+        (void) PMIx_Data_pack(NULL, buf, &zero, 1, PMIX_SIZE);
+    }
+    prte_grpcomm_grp_recv(PRTE_SUCCESS, &sender, buf, PRTE_RML_TAG_GROUP, NULL);
+    PMIX_DATA_BUFFER_RELEASE(buf);
+}
+
+/* the members a construct's release says never took part */
+static size_t added_nnonpart;
+static pmix_proc_t added_nonpart;
+
+static int added_stub_xcast(prte_rml_tag_t tag, pmix_data_buffer_t *msg)
+{
+    int op;
+    char *id = NULL;
+    uint32_t gen;
+    bool flag;
+    size_t n = 0, i;
+    pmix_proc_t procs[4];
+    pmix_status_t st;
+    int32_t cnt;
+
+    fence_xcast_calls++;
+    fence_xcast_tag = tag;
+    ENDED_UNPACK(&op, 1, PMIX_INT);
+    ENDED_UNPACK(&id, 1, PMIX_STRING);
+    free(id);
+    ENDED_UNPACK(&gen, 1, PMIX_UINT32);
+    ENDED_UNPACK(&flag, 1, PMIX_BOOL);      // assignID
+    ENDED_UNPACK(&flag, 1, PMIX_BOOL);      // ctxid_assigned
+    for (i = 0; i < 2; i++) {               // members, then added members
+        ENDED_UNPACK(&n, 1, PMIX_SIZE);
+        if (4 < n) {
+            return PRTE_ERROR;
+        }
+        if (0 < n) {
+            ENDED_UNPACK(procs, (int32_t) n, PMIX_PROC);
+        }
+        if (0 == i) {
+            ENDED_UNPACK(&n, 1, PMIX_SIZE);     // bootstrap
+            ENDED_UNPACK(&flag, 1, PMIX_BOOL);  // follower
+        }
+    }
+    ENDED_UNPACK(&flag, 1, PMIX_BOOL);      // ft_collective
+    ENDED_UNPACK(&st, 1, PMIX_STATUS);
+    ENDED_UNPACK(&n, 1, PMIX_SIZE);         // nonparticipants
+    if (0 < n && 4 >= n) {
+        ENDED_UNPACK(procs, (int32_t) n, PMIX_PROC);
+        added_nonpart = procs[0];
+    }
+    added_nnonpart = n;
+    return PRTE_SUCCESS;
+}
+
+/* the next case: nothing is open, and no group of the name was made */
+static void added_reset(void)
+{
+    rounds_drop();
+    PMIX_LIST_DESTRUCT(&prte_grpcomm_globals.live_groups);
+    PMIX_CONSTRUCT(&prte_grpcomm_globals.live_groups, pmix_list_t);
+    fence_xcast_calls = 0;
+}
+
+static prte_grpcomm_group_t *added_op(void)
+{
+    return (prte_grpcomm_group_t *) pmix_list_get_first(&prte_grpcomm_globals.group_ops);
+}
+#endif
+
+/*
+ * A construct whose founders all name each other can add members, just as a
+ * bootstrap can.  The founders' calls come up the routing tree and the added
+ * members' straight to the controller, in any order, and the group is
+ * complete when it has both - not when it has the first of them, and not
+ * never because an added member called before any founder did.
+ *
+ * "added-job" runs on daemons 0 to 7 at radix 2, and ranks 0 and 1 are the
+ * founders: so the controller waits for itself and for its child 1.
+ */
+static int test_added_members(void)
+{
+    int failures = 0;
+#if PRTE_TEST_GRPCOMM_INTERNALS
+    pmix_proc_t save_name = *PRTE_PROC_MY_NAME;
+    pmix_rank_t save_ndaemons = prte_process_info.num_daemons;
+    prte_proc_type_t save_type = prte_process_info.proc_type;
+    int save_radix = prte_rml_base.radix;
+    bool ops_made = (NULL == prte_grpcomm_globals.group_ops.super.obj_class);
+    const pmix_rank_t add[2] = {2, 3}, both[2] = {1, 2}, all[1] = {PMIX_RANK_WILDCARD};
+    pmix_rank_t r;
+
+    if (PRTE_SUCCESS != prte_event_base_open()) {
+        fprintf(stderr, "FAIL [added]: cannot open an event base\n");
+        return 1;
+    }
+    if (NULL == prte_job_data) {
+        prte_job_data = PMIX_NEW(pmix_pointer_array_t);
+        pmix_pointer_array_init(prte_job_data, 8, INT_MAX, 8);
+    }
+    PMIX_LOAD_NSPACE(PRTE_PROC_MY_NAME->nspace, "added-dvm");
+    if (ops_made) {
+        PMIX_CONSTRUCT(&prte_grpcomm_globals.group_ops, pmix_list_t);
+    }
+    PMIX_CONSTRUCT(&prte_grpcomm_globals.fence_ops, pmix_list_t);
+    PMIX_CONSTRUCT(&prte_grpcomm_globals.completed_group_ops, pmix_list_t);
+    PMIX_CONSTRUCT(&prte_grpcomm_globals.live_groups, pmix_list_t);
+    PMIX_CONSTRUCT(&prte_pmix_server_globals.groups, pmix_list_t);
+    prte_grpcomm_release_bcast = stub_xcast;
+    build_job("added-job", 8);
+    map_job("added-job");
+
+    /* a daemon above two founders, one of them its own, when a member to add
+     * on its node has called first */
+    grow_view(1, 8, NULL, 0);
+    added_reset();
+    added_call(1, false, 3, NULL, 0);
+    CHECK("added: a daemon passes nothing up for one", !rounds_converged(true, 4));
+    added_call(1, true, 1, add, 2);
+    CHECK("added: but a founder's call after it does start the rollup",
+          1 == rounds_open(true) && rounds_converged(true, 4));
+    CHECK("added: which goes up as a founder's",
+          !added_op()->sig->follower && 2 == added_op()->sig->nmembers &&
+          2 == added_op()->sig->naddmembers);
+
+    /* the controller */
+    grow_view_release();
+    grow_view(0, 8, NULL, 0);
+    prte_process_info.proc_type = PRTE_PROC_MASTER;
+    solo_daemons("added-dvm", "added-job", 8);
+
+    added_reset();
+    added_call(0, true, 0, add, 2);
+    added_call(1, true, 1, NULL, 0);
+    CHECK("added: the founders alone do not complete it", !rounds_converged(true, 4));
+    added_call(2, false, 2, NULL, 0);
+    added_call(2, false, 2, NULL, 0);
+    CHECK("added: nor one added member, calling twice", !rounds_converged(true, 4));
+    added_call(4, false, 4, NULL, 0);
+    CHECK("added: nor one that nobody added", !rounds_converged(true, 4));
+    added_call(3, false, 3, NULL, 0);
+    CHECK("added: all of them do", 1 == fence_xcast_calls && rounds_converged(true, 4) &&
+                                       PMIX_SUCCESS == added_op()->status);
+
+    added_reset();
+    added_call(3, false, 3, NULL, 0);
+    added_call(2, false, 2, NULL, 0);
+    CHECK("added: the added members alone do not", !rounds_converged(true, 4));
+    added_call(1, true, 1, NULL, 0);
+    CHECK("added: nor with one founder", !rounds_converged(true, 4));
+    added_call(0, true, 0, add, 2);
+    CHECK("added: but with both, in that order too",
+          1 == fence_xcast_calls && rounds_converged(true, 4) &&
+              PMIX_SUCCESS == added_op()->status);
+    CHECK("added: and all four are in it",
+          2 == added_op()->sig->nmembers && 2 == added_op()->sig->naddmembers);
+
+    /* a founder named again as one to add takes part as a founder */
+    added_reset();
+    added_call(0, true, 0, both, 2);
+    added_call(1, true, 1, NULL, 0);
+    CHECK("added: it waits for the one that is not a founder", !rounds_converged(true, 4));
+    added_call(2, false, 2, NULL, 0);
+    CHECK("added: and for no other", rounds_converged(true, 4));
+
+    /* the whole job, by WILDCARD: ranks 2 to 7 are the ones to call */
+    added_reset();
+    added_call(2, false, 2, NULL, 0);
+    added_call(0, true, 0, all, 1);
+    added_call(1, true, 1, NULL, 0);
+    for (r = 3; r < 8; r++) {
+        CHECK("added: a WILDCARD is every proc of the job", !rounds_converged(true, 4));
+        added_call(r, false, r, NULL, 0);
+    }
+    CHECK("added: that is not a founder", rounds_converged(true, 4));
+
+    /* a server that does not say whose call it is: it stands for one */
+    added_reset();
+    added_call(0, true, 0, add, 2);
+    added_call(1, true, 1, NULL, 0);
+    added_call(2, false, PMIX_RANK_INVALID, NULL, 0);
+    CHECK("added: a call with no name counts as one", !rounds_converged(true, 4));
+    added_call(3, false, PMIX_RANK_INVALID, NULL, 0);
+    CHECK("added: and two as two", rounds_converged(true, 4));
+
+    /* a fault restarts the rollup. The founders' daemons send theirs again,
+     * and nobody sends the added members' */
+    added_reset();
+    added_call(2, false, 2, NULL, 0);
+    added_call(3, false, 3, NULL, 0);
+    added_call(1, true, 1, add, 2);
+    prte_grpcomm_group_restart();
+    CHECK("added: a restart waits for the founders again",
+          1 == rounds_open(true) && 0 == added_op()->nreported && !rounds_converged(true, 4));
+    added_call(0, true, 0, add, 2);
+    added_call(1, true, 1, add, 2);
+    CHECK("added: and has kept the added members' calls",
+          rounds_converged(true, 4) && PMIX_SUCCESS == added_op()->status);
+
+    /* out of time, with an added member that never called */
+    added_reset();
+    added_call(0, true, 0, add, 2);
+    added_call(1, true, 1, NULL, 0);
+    added_call(2, false, 2, NULL, 0);
+    added_op()->expired = true;
+    added_nnonpart = 0;
+    prte_grpcomm_release_bcast = added_stub_xcast;
+    added_call(4, false, 4, NULL, 0);
+    CHECK("added: when the time runs out it waits no longer, and says so",
+          rounds_converged(true, 4) && PMIX_ERR_TIMEOUT == added_op()->status);
+    CHECK("added: and says who never called",
+          1 == added_nnonpart && 3 == added_nonpart.rank &&
+              PMIX_CHECK_NSPACE_STRICT(added_nonpart.nspace, "added-job"));
+
+    prte_grpcomm_release_bcast = prte_grpcomm_xcast;
+    rounds_drop();
+    grow_view_release();
+    PMIX_LIST_DESTRUCT(&prte_grpcomm_globals.completed_group_ops);
+    memset(&prte_grpcomm_globals.completed_group_ops, 0,
+           sizeof(prte_grpcomm_globals.completed_group_ops));
+    PMIX_LIST_DESTRUCT(&prte_grpcomm_globals.live_groups);
+    memset(&prte_grpcomm_globals.live_groups, 0, sizeof(prte_grpcomm_globals.live_groups));
+    PMIX_LIST_DESTRUCT(&prte_pmix_server_globals.groups);
+    memset(&prte_pmix_server_globals.groups, 0, sizeof(prte_pmix_server_globals.groups));
+    if (ops_made) {
+        PMIX_LIST_DESTRUCT(&prte_grpcomm_globals.group_ops);
+        memset(&prte_grpcomm_globals.group_ops, 0, sizeof(prte_grpcomm_globals.group_ops));
+    }
+    prte_rml_base.radix = save_radix;
+    prte_process_info.num_daemons = save_ndaemons;
+    prte_process_info.proc_type = save_type;
+    *PRTE_PROC_MY_NAME = save_name;
+    prte_event_base_close();
+#endif
+
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_added_members\n");
     }
     return failures;
 }
@@ -5397,6 +5791,7 @@ int main(void)
     failures += test_fence_departed();
     failures += test_round_matching();
     failures += test_job_ended();
+    failures += test_added_members();
     failures += test_fence_tracker_unmapped_daemon();
     failures += test_xcast_pieces();
     failures += test_solo_counted_once();

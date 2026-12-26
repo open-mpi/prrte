@@ -537,7 +537,8 @@ PRTE_EXPORT extern void pmix_server_query_resp(int status, pmix_proc_t *sender,
                                                void *cbdata);
 
 PRTE_EXPORT extern int prte_pmix_server_tool_may_join(const char *nspace, prte_job_t *jdata,
-                                                      pmix_rank_t rank, uid_t uid);
+                                                      pmix_rank_t rank, uid_t uid,
+                                                      pmix_rank_t daemon);
 PRTE_EXPORT extern int prte_pmix_server_register_tool(prte_pmix_server_req_t *cd);
 /* Count a tool that joins a job we already hold - see the definition */
 PRTE_EXPORT extern int prte_pmix_server_tool_joined(prte_job_t *jdata, const pmix_proc_t *tool,
@@ -556,6 +557,11 @@ PRTE_EXPORT extern int prte_pmix_xfer_app(prte_job_t *jdata, pmix_app_t *app);
 PRTE_EXPORT extern void pmix_server_alloc_request_resp(int status, pmix_proc_t *sender,
                                                 pmix_data_buffer_t *buffer, prte_rml_tag_t tg,
                                                 void *cbdata);
+
+/* A scheduler request another daemon relayed to the master */
+PRTE_EXPORT extern void pmix_server_sched(int status, pmix_proc_t *sender,
+                                          pmix_data_buffer_t *buffer, prte_rml_tag_t tg,
+                                          void *cbdata);
 
 PRTE_EXPORT extern pmix_status_t prte_pmix_set_scheduler(void);
 
@@ -616,6 +622,9 @@ PRTE_EXPORT extern void pmix_server_monitor_resp(int status, pmix_proc_t *sender
 /* Pass a resource-block definition on to the scheduler. Carries the
  * directive, the block's name and its units after the common header. */
 #define PRTE_PMIX_RESBLK         3
+/* Define or delete a process set. Which one, and its name, are in the
+ * directives; the targets of the request follow the common header. */
+#define PRTE_PMIX_PSET           4
 
 PRTE_EXPORT extern pmix_status_t
 pmix_server_session_ctrl_fn(const pmix_proc_t *requestor,
@@ -681,6 +690,15 @@ PRTE_EXPORT void prte_pmix_server_session_change_limit(prte_session_t *session,
 PRTE_EXPORT extern void
 prte_pmix_server_session_ctrl_local(prte_pmix_server_req_t *req);
 
+/* Pass a session control request on to the scheduler for the process that made
+ * it, req->tproc. The request's info is replaced by the copy that is sent
+ * (prte_pmix_server_relay_copy), with that process as its PMIX_REQUESTOR. On
+ * success cbfunc is called with the request once the scheduler has answered;
+ * on an error it is not, and the request is still the caller's to answer. */
+PRTE_EXPORT extern pmix_status_t
+prte_pmix_server_session_to_scheduler(prte_pmix_server_req_t *req,
+                                      pmix_info_cbfunc_t cbfunc);
+
 
 /* exposed shared variables */
 typedef struct {
@@ -691,6 +709,42 @@ typedef struct {
     size_t num_members;
 } prte_pmix_server_pset_t;
 PRTE_EXPORT PMIX_CLASS_DECLARATION(prte_pmix_server_pset_t);
+
+/* The process sets. One named at launch holds the job it is part of (jdata);
+ * one defined while the DVM runs, by a job-control request, has no job of its
+ * own, and lasts until it is deleted or the jobs of all its members have ended.
+ * The master decides what may be defined and deleted, does it here at once, and
+ * then tells the other daemons. */
+
+/* the set of this name, NULL if there is none */
+PRTE_EXPORT prte_pmix_server_pset_t *prte_pmix_server_pset_find(const char *name);
+
+/* Is the job of any member of this set still here? */
+PRTE_EXPORT bool prte_pmix_server_pset_live(const prte_pmix_server_pset_t *set);
+
+/* Drop our record of the set of this name, and nothing else */
+PRTE_EXPORT void prte_pmix_server_pset_forget(const char *name);
+
+/* Record a set defined while the DVM runs, in place of any of the same name,
+ * and tell our PMIx server of it. The members are copied. */
+PRTE_EXPORT void prte_pmix_server_pset_define(const char *name, const pmix_proc_t *members,
+                                              size_t nmembers);
+
+/* Forget the set of this name, however it was defined, and tell our PMIx
+ * server that it is gone. A job that named it at launch no longer does. */
+PRTE_EXPORT void prte_pmix_server_pset_delete(char *name);
+
+/* A set on the wire: its name, a count, and its members. The caller of unpack
+ * frees the name, and the members with PMIx_Proc_free. */
+PRTE_EXPORT pmix_status_t prte_pmix_server_pset_pack(pmix_data_buffer_t *buf, const char *name,
+                                                     const pmix_proc_t *members, size_t nmembers);
+PRTE_EXPORT pmix_status_t prte_pmix_server_pset_unpack(pmix_data_buffer_t *buf, char **name,
+                                                       pmix_proc_t **members, int32_t *nmembers);
+
+/* Serve a job-control request to define or delete a process set. Master only.
+ * On PMIX_SUCCESS the request is answered, through its infocbfunc, once every
+ * daemon has been told; on an error it is still the caller's to answer. */
+PRTE_EXPORT pmix_status_t prte_pmix_server_pset_request(prte_pmix_server_req_t *req);
 
 /* A set of processes recorded as "connected" by PMIx_Connect.
  *
@@ -867,7 +921,6 @@ typedef struct {
     pmix_info_t *scheduler_directives;
     size_t nscheddirs;
     bool tool_support;
-    bool require_pid_match;
     pmix_proc_t scheduler;
     /* PMIx directs a tool's client-side operations at whichever attached
      * server is currently PRIMARY, and only one server may be primary at a

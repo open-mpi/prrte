@@ -53,6 +53,7 @@
 #include "src/runtime/prte_locks.h"
 #include "src/threads/pmix_threads.h"
 #include "src/util/name_fns.h"
+#include "src/util/proc_info.h"
 #include "src/util/pmix_show_help.h"
 #include "src/util/prte_show_help.h"
 
@@ -65,6 +66,7 @@ static void _client_conn(int sd, short args, void *cbdata)
 {
     prte_pmix_server_op_caddy_t *cd = (prte_pmix_server_op_caddy_t *) cbdata;
     prte_proc_t *p = NULL, *p2;
+    prte_job_t *jdata;
     pmix_status_t rc = PMIX_SUCCESS;
     size_t n;
     uid_t euid, runas_uid;
@@ -78,8 +80,6 @@ static void _client_conn(int sd, short args, void *cbdata)
     if (NULL != cd->server_object) {
         /* we were passed back the prte_proc_t */
         p = (prte_proc_t *) cd->server_object;
-        PRTE_FLAG_SET(p, PRTE_PROC_FLAG_REG);
-        PRTE_ACTIVATE_PROC_STATE(&p->name, PRTE_PROC_STATE_REGISTERED);
     }
 
     // since this is a client of mine, look it up
@@ -125,8 +125,8 @@ static void _client_conn(int sd, short args, void *cbdata)
      * job's processes are started as here, which is the user and group its
      * registration named (prte_pmix_server_job_run_as) - our own, or the
      * job's owner when we start its processes as the owner */
+    jdata = prte_get_job_data_object(cd->proc.nspace);
     {
-        prte_job_t *jdata = prte_get_job_data_object(cd->proc.nspace);
         bool change;
 
         if (NULL == jdata ||
@@ -164,26 +164,41 @@ static void _client_conn(int sd, short args, void *cbdata)
             }
             continue;
         }
-        if (prte_pmix_server_globals.require_pid_match) {
-            if (PMIx_Check_key(cd->info[n].key, PMIX_PROC_PID)) {
-                rc = PMIx_Value_get_number(&cd->info[n].value, (void*)&pid, PMIX_PID);
-                if (PMIX_SUCCESS != rc) {
-                    PMIX_ERROR_LOG(rc);
-                    goto complete;
-                }
-                if (singleton) {
-                    // we didn't know the pid initially, so update it here
-                    p->pid = pid;
-                } else {
-                    if (p->pid != pid) {
-                        rc = PMIX_ERR_NOT_SUPPORTED;
-                        PMIX_ERROR_LOG(rc);
-                        goto complete;
-                    }
-                }
-                continue;
+        if (PMIx_Check_key(cd->info[n].key, PMIX_PROC_PID)) {
+            rc = PMIx_Value_get_number(&cd->info[n].value, (void*)&pid, PMIX_PID);
+            if (PMIX_SUCCESS != rc) {
+                PMIX_ERROR_LOG(rc);
+                goto complete;
             }
+            if (singleton) {
+                /* we did not start it, so this is where we learn its pid */
+                p->pid = pid;
+            } else if (!prte_pid_descends_from(pid, p->pid)) {
+                /* neither the process we started nor one that it did - a
+                 * script we started runs the client as its child */
+                rc = PMIX_ERR_NOT_SUPPORTED;
+                PMIX_ERROR_LOG(rc);
+                goto complete;
+            }
+            continue;
         }
+    }
+
+    /* a job a tool has connected in is a job of tools until it ends */
+    if (!prte_job_note_conn(jdata, p, PRTE_CONN_CLIENT)) {
+        pmix_output_verbose(2, prte_pmix_server_globals.output,
+                            "%s refusing client %s: its job is a job of tools",
+                            PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_NAME_PRINT(&cd->proc));
+        rc = PMIX_ERR_NOT_SUPPORTED;
+        goto complete;
+    }
+
+    /* Only now is it one of ours: a proc marked as registered is expected
+     * to finalize, and is counted toward its job's having registered -
+     * once, though it may finalize and then initialize again */
+    if (NULL != cd->server_object && !PRTE_FLAG_TEST(p, PRTE_PROC_FLAG_REG)) {
+        PRTE_FLAG_SET(p, PRTE_PROC_FLAG_REG);
+        PRTE_ACTIVATE_PROC_STATE(&p->name, PRTE_PROC_STATE_REGISTERED);
     }
 
 complete:
@@ -554,6 +569,33 @@ void pmix_server_tconn_return(int status, pmix_proc_t *sender,
     PMIX_RELEASE(req);
 }
 
+/* A tool on a rank of an application job is there as the tool a job script
+ * started, so it is the process we started for that rank or a descendant of
+ * it, and no client of the job has connected. Only the daemon hosting the
+ * process can tell the one, and it is the first to know of the other, so
+ * both are asked where the tool connected, before the master is. Whether it
+ * may have the rank otherwise - one that is not on this node included - is
+ * prte_pmix_server_tool_may_join()'s to say. PMIx gives no pid where the
+ * kernel reports none for the connection. */
+static bool tool_may_stand_in(const pmix_proc_t *tool, bool pid_given, pid_t pid)
+{
+    prte_job_t *jdata = prte_get_job_data_object(tool->nspace);
+    prte_proc_t *proc;
+
+    if (NULL == jdata || PRTE_FLAG_TEST(jdata, PRTE_JOB_FLAG_TOOL)) {
+        return true;
+    }
+    proc = (prte_proc_t *) pmix_pointer_array_get_item(jdata->procs, tool->rank);
+    if (NULL == proc || NULL == proc->node || NULL == proc->node->daemon ||
+        PRTE_PROC_MY_NAME->rank != proc->node->daemon->name.rank) {
+        return true;
+    }
+    if (PRTE_CONN_CLIENT == jdata->conn_type) {
+        return false;
+    }
+    return !pid_given || prte_pid_descends_from(pid, proc->pid);
+}
+
 static void _toolconn(int sd, short args, void *cbdata)
 {
     prte_pmix_server_req_t *cd = (prte_pmix_server_req_t *) cbdata;
@@ -567,6 +609,7 @@ static void _toolconn(int sd, short args, void *cbdata)
     bool nspace_given = false;
     bool rank_given = false;
     bool uid_given = false;
+    bool pid_given = false;
     prte_job_t *holder;
     prte_proc_t *hproc;
     pid_t hpid;
@@ -655,6 +698,8 @@ static void _toolconn(int sd, short args, void *cbdata)
                 trc = PMIx_Value_get_number(&cd->info[n].value, (void*)&cd->pid, PMIX_PID);
                 if (PMIX_SUCCESS == xrc && PMIX_SUCCESS != trc) {
                     xrc = trc;
+                } else if (PMIX_SUCCESS == trc) {
+                    pid_given = true;
                 }
             }
         }
@@ -777,6 +822,18 @@ static void _toolconn(int sd, short args, void *cbdata)
     /* if they gave us a namespace but not a rank, then assume rank=0 */
     if (!rank_given) {
         cd->target.rank = 0;
+    }
+
+    if (nspace_given && !tool_may_stand_in(&cd->target, pid_given, cd->pid)) {
+        pmix_output_verbose(2, prte_pmix_server_globals.output,
+                            "%s refusing tool %s: pid %d is not of the process we started, "
+                            "or its job is a job of clients",
+                            PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
+                            PRTE_NAME_PRINT(&cd->target), (int) cd->pid);
+        /* one that took the name from its environment is connected again
+         * under a namespace of its own */
+        rc = PMIX_ERR_EXISTS;
+        goto complete;
     }
 
     /* if we are the HNP, we can handle this ourselves */
@@ -1356,6 +1413,7 @@ static void pmix_server_stdin_push(int sd, short args, void *cbdata)
     pmix_byte_object_t *bo = (pmix_byte_object_t *) cd->server_object;
     uint8_t *bytes;
     size_t nbytes, n;
+    prte_job_t *jdata;
     bool backed_up = false;
     PRTE_HIDE_UNUSED_PARAMS(sd, args);
 
@@ -1404,6 +1462,14 @@ static void pmix_server_stdin_push(int sd, short args, void *cbdata)
                              PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
                              PRTE_NAME_PRINT(&cd->procs[n]),
                              nbytes));
+        /* whoever feeds a job is who has to be paused when it falls behind.
+         * End-of-input needs no pausing */
+        if (0 < nbytes) {
+            jdata = prte_get_job_data_object(cd->procs[n].nspace);
+            if (NULL != jdata) {
+                prte_iof_base_stdin_producer(jdata, &cd->proc);
+            }
+        }
         if (PRTE_ERR_OUT_OF_RESOURCE == prte_iof.push_stdin(&cd->procs[n], bytes, nbytes)) {
             /* a sink here has passed PRTE_IOF_MAX_INPUT_BUFFERS. The data
              * was still queued - the module refuses nothing - so this is
@@ -1422,9 +1488,8 @@ static void pmix_server_stdin_push(int sd, short args, void *cbdata)
     } else if (backed_up) {
         /* PMIx reads this as "I have the data, suspend the stream" and
          * stops the producer at its source. It is not reported to the
-         * tool as an error, and nothing has been dropped. The XON that
-         * releases it comes from the hnp module's write handler when the
-         * sink drains - see release_flow_control() there */
+         * tool as an error, and nothing has been dropped. What releases it
+         * is prte_iof_base_stdin_resume(), when the job catches up */
         cd->cbfunc(PMIX_ERR_IOF_XOFF, cd->cbdata);
     } else {
         cd->cbfunc(PMIX_SUCCESS, cd->cbdata);

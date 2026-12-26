@@ -488,6 +488,15 @@ typedef struct {
 } prte_node_t;
 PRTE_EXPORT PMIX_CLASS_DECLARATION(prte_node_t);
 
+/* What a process connected to its PMIx server as, going by which of its
+ * host's functions the PMIx server called. A job's processes are all of one
+ * type, set by the first to connect. Packed as PMIX_UINT8. */
+typedef uint8_t prte_conn_type_t;
+#define PRTE_CONN_NONE   0 /* has not connected */
+#define PRTE_CONN_CLIENT 1
+#define PRTE_CONN_TOOL   2
+#define PRTE_CONN_MIXED  3 /* of a job alone: both, and it is being ended for it */
+
 typedef struct prte_job_t {
     /** Base object so this can be put on a list */
     pmix_list_item_t super;
@@ -532,6 +541,8 @@ typedef struct prte_job_t {
     prte_node_t *bookmark;
     /* state of the overall job */
     prte_job_state_t state;
+    /* what its processes connect as */
+    prte_conn_type_t conn_type;
     /* number of procs mapped */
     pmix_rank_t num_mapped;
     /* number of procs launched */
@@ -561,6 +572,19 @@ typedef struct prte_job_t {
      * HNP-local; never packed. Nothing below the HNP relays, so no other
      * daemon has any use for it. */
     pmix_bitmap_t iof_daemons;
+    /* Stdin flow control - see src/mca/iof/AGENTS.md. None of it is packed.
+     *
+     * stdin_behind: one of this job's procs on THIS node is not keeping up
+     * with its stdin, and we have asked for it to be paused.
+     *
+     * stdin_producers: the processes that have pushed stdin to this job
+     * through us (pmix_proclist_t) - on the master, the daemons that relay
+     * it for their own tools among them.
+     *
+     * stdin_paused: they have been told to pause on this job's account. */
+    bool stdin_behind;
+    bool stdin_paused;
+    pmix_list_t stdin_producers;
     /* number of local procs */
     pmix_rank_t num_local_procs;
     /* flags */
@@ -669,6 +693,8 @@ struct prte_proc_t {
     prte_proc_state_t state;
     /* how its launch went - progress thread only */
     prte_proc_launch_t launch;
+    /* what it connected as */
+    prte_conn_type_t conn_type;
     /* exit code */
     prte_exit_code_t exit_code;
     /* the app_context that generated this proc */
@@ -689,6 +715,10 @@ struct prte_proc_t {
 };
 typedef struct prte_proc_t prte_proc_t;
 PRTE_EXPORT PMIX_CLASS_DECLARATION(prte_proc_t);
+
+/* Record that a proc of an application job connected as the given type.
+ * Returns false, recording nothing, if its job is already of the other. */
+PRTE_EXPORT bool prte_job_note_conn(prte_job_t *jdata, prte_proc_t *proc, prte_conn_type_t type);
 
 /** Get session object.
  *

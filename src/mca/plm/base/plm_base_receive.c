@@ -104,6 +104,12 @@ int prte_plm_base_pack_state_for_proc(pmix_data_buffer_t *alert, prte_proc_t *ch
         PMIX_ERROR_LOG(rc);
         return rc;
     }
+    /* pack what it connected as */
+    rc = PMIx_Data_pack(NULL, alert, &child->conn_type, 1, PMIX_UINT8);
+    if (PMIX_SUCCESS != rc) {
+        PMIX_ERROR_LOG(rc);
+        return rc;
+    }
 
     return PRTE_SUCCESS;
 }
@@ -214,6 +220,105 @@ static bool target_usable(prte_job_t *tjob, const pmix_proc_t *requestor, uid_t 
         }
     }
     return true;
+}
+
+/* Was one of the first napps apps of this job given this process set name? */
+static bool names_pset(prte_job_t *jdata, int napps, const char *name)
+{
+    prte_app_context_t *app;
+    char *other;
+    bool same;
+    int n;
+
+    for (n = 0; n < napps && n < jdata->apps->size; n++) {
+        app = (prte_app_context_t *) pmix_pointer_array_get_item(jdata->apps, n);
+        other = NULL;
+        if (NULL == app ||
+            !prte_get_attribute(&app->attributes, PRTE_APP_PSET_NAME, (void **) &other,
+                                PMIX_STRING) ||
+            NULL == other) {
+            continue;
+        }
+        same = (0 == strcmp(name, other));
+        free(other);
+        if (same) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* See plm_private.h. A job is in its session's list from the moment it is
+ * accepted, before it is in the job pool, until it completes. The pool is read
+ * as well for a job whose session has been taken down while it runs. */
+bool prte_plm_base_pset_in_use(prte_job_t *jdata, const char *name)
+{
+    prte_pmix_server_pset_t *set;
+    prte_session_t *session;
+    prte_job_t *jptr;
+    pmix_nspace_t nspace;
+    int n, k;
+
+    for (n = 0; NULL != prte_sessions && n < prte_sessions->size; n++) {
+        session = (prte_session_t *) pmix_pointer_array_get_item(prte_sessions, n);
+        if (NULL == session || NULL == session->jobs) {
+            continue;
+        }
+        for (k = 0; k < session->jobs->size; k++) {
+            jptr = (prte_job_t *) pmix_pointer_array_get_item(session->jobs, k);
+            if (NULL != jptr && jptr != jdata && names_pset(jptr, jptr->apps->size, name)) {
+                return true;
+            }
+        }
+    }
+    for (n = 0; NULL != prte_job_data && n < prte_job_data->size; n++) {
+        jptr = (prte_job_t *) pmix_pointer_array_get_item(prte_job_data, n);
+        if (NULL != jptr && jptr != jdata && PRTE_JOB_STATE_UNTERMINATED > jptr->state &&
+            names_pset(jptr, jptr->apps->size, name)) {
+            return true;
+        }
+    }
+    /* a set defined while the DVM runs is no job's */
+    set = prte_pmix_server_pset_find(name);
+    if (NULL != set && NULL == set->jdata && prte_pmix_server_pset_live(set)) {
+        return true;
+    }
+    /* a namespace is at most PMIX_MAX_NSLEN characters, and the lookup
+     * compares only that many: a longer name is no job's. An empty one
+     * would match any job */
+    if ('\0' != name[0] && PMIX_MAX_NSLEN >= strlen(name)) {
+        PMIX_LOAD_NSPACE(nspace, name);
+        if (NULL != prte_get_job_data_object(nspace)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* see plm_private.h */
+int prte_plm_base_check_psets(prte_job_t *jdata, char **name)
+{
+    prte_app_context_t *app;
+    char *pset;
+    int n;
+
+    *name = NULL;
+    for (n = 0; n < jdata->apps->size; n++) {
+        app = (prte_app_context_t *) pmix_pointer_array_get_item(jdata->apps, n);
+        pset = NULL;
+        if (NULL == app ||
+            !prte_get_attribute(&app->attributes, PRTE_APP_PSET_NAME, (void **) &pset,
+                                PMIX_STRING) ||
+            NULL == pset) {
+            continue;
+        }
+        if (names_pset(jdata, n, pset) || prte_plm_base_pset_in_use(jdata, pset)) {
+            *name = pset;
+            return PRTE_EXISTS;
+        }
+        free(pset);
+    }
+    return PRTE_SUCCESS;
 }
 
 /* see plm_private.h */
@@ -458,6 +563,21 @@ void prte_plm_base_spawn_alloc_granted(prte_job_t *jdata, const char *alloc_id)
     prte_plm.spawn(jdata);
 }
 
+void prte_plm_base_leave_session(prte_job_t *jdata)
+{
+    int n;
+
+    if (NULL == jdata->session || NULL == jdata->session->jobs) {
+        return;
+    }
+    /* by identity, not by namespace - see check_complete_resume() in state/dvm */
+    for (n = 0; n < jdata->session->jobs->size; n++) {
+        if (jdata == (prte_job_t *) pmix_pointer_array_get_item(jdata->session->jobs, n)) {
+            pmix_pointer_array_set_item(jdata->session->jobs, n, NULL);
+        }
+    }
+}
+
 void prte_plm_base_spawn_alloc_failed(prte_job_t *jdata, pmix_status_t status)
 {
     PMIX_OUTPUT_VERBOSE((2, prte_plm_base_framework.framework_output,
@@ -476,6 +596,7 @@ void prte_plm_base_spawn_alloc_failed(prte_job_t *jdata, pmix_status_t status)
      * status is reported by the allocator itself, through show_help and its
      * own events. */
     PRTE_HIDE_UNUSED_PARAMS(status);
+    prte_plm_base_leave_session(jdata);
     prte_plm_base_spawn_response(PMIX_ERR_JOB_ALLOC_FAILED, jdata);
 }
 
@@ -695,7 +816,7 @@ static void report_refused(const pmix_proc_t *sender, const pmix_proc_t *proc, c
                         "%s %s for %s from %s refused: %s",
                         PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), what, PRTE_NAME_PRINT(proc),
                         PRTE_NAME_PRINT(sender),
-                        "not from its daemon, or a pid or state no proc can have");
+                        "not from its daemon, or a pid, state or type no proc can have");
 }
 
 /* A report for a proc this DVM does not hold is dropped: nothing in the
@@ -706,6 +827,29 @@ static void report_unknown(const pmix_proc_t *sender, const pmix_proc_t *proc, c
                         "%s %s for %s from %s dropped: no such proc",
                         PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), what, PRTE_NAME_PRINT(proc),
                         PRTE_NAME_PRINT(sender));
+}
+
+/* Take a daemon's word for what a proc connected as. Each daemon holds the
+ * procs on its own node to one type, and refuses the one that breaks it; two
+ * nodes can each have accepted a different one before we heard of either, and
+ * then the job is ended, once, as neither can be turned away any more. */
+static void note_conn(prte_job_t *jdata, prte_proc_t *proc, prte_conn_type_t type)
+{
+    if (PRTE_CONN_NONE == type || PRTE_CONN_MIXED == jdata->conn_type ||
+        PRTE_FLAG_TEST(jdata, PRTE_JOB_FLAG_TOOL) || prte_job_note_conn(jdata, proc, type)) {
+        return;
+    }
+    prte_show_help_job(jdata, "help-plm-base.txt", "job-mixes-types", true, jdata->nspace,
+                       PRTE_CONN_TOOL == type ? "tool" : "client", proc->name.rank,
+                       NULL == proc->node ? "unknown" : proc->node->name,
+                       PRTE_CONN_TOOL == type ? "client" : "tool");
+    jdata->conn_type = PRTE_CONN_MIXED;
+    if (PRTE_JOB_STATE_UNTERMINATED > jdata->state) {
+        if (0 == jdata->exit_code) {
+            jdata->exit_code = PRTE_ERROR_DEFAULT_EXIT_CODE;
+        }
+        PRTE_ACTIVATE_JOB_STATE(jdata, PRTE_JOB_STATE_ABORTED);
+    }
 }
 
 void prte_plm_base_recv(int status, pmix_proc_t *sender,
@@ -731,6 +875,7 @@ void prte_plm_base_recv(int status, pmix_proc_t *sender,
     prte_proc_t *proc, *dproc;
     prte_proc_state_t state;
     prte_exit_code_t exit_code;
+    prte_conn_type_t conn;
     int32_t rc = PRTE_SUCCESS, ret;
     uint32_t ui32, *ui32_ptr;
     prte_app_context_t *app, *child_app;
@@ -854,7 +999,8 @@ void prte_plm_base_recv(int status, pmix_proc_t *sender,
         jdata = NULL;
         if (PRTE_SUCCESS == rc) {
             jdata = prte_get_job_data_object(name.nspace);
-            rc = prte_pmix_server_tool_may_join(name.nspace, jdata, name.rank, tooluid);
+            rc = prte_pmix_server_tool_may_join(name.nspace, jdata, name.rank, tooluid,
+                                                sender->rank);
         }
         /* a tool that named itself - not one we just named - takes a name
          * of the DVM's own family only to join a job there */
@@ -1144,6 +1290,16 @@ void prte_plm_base_recv(int status, pmix_proc_t *sender,
             }
         }
 
+        /* A process set name is unique in the DVM */
+        tmp = NULL;
+        rc = prte_plm_base_check_psets(jdata, &tmp);
+        if (PRTE_SUCCESS != rc) {
+            prte_show_help_job(jdata, "help-plm-base.txt", "pset-exists", true,
+                               PRTE_JOB_NSPACE(jdata), tmp);
+            free(tmp);
+            goto ANSWER_LAUNCH;
+        }
+
         /* Procs to be added to a running job belong to that job: its
          * session, its spawn tree, its owner.  The request is checked here,
          * where its requester can still be told why it was refused, and goes
@@ -1422,6 +1578,9 @@ addhosts:
             PMIX_RELEASE(jdata);
             jdata = NULL;
             own_jdata = false;
+        } else if (NULL != jdata) {
+            /* refused after its session took it */
+            prte_plm_base_leave_session(jdata);
         }
 
         /* setup the response */
@@ -1505,6 +1664,13 @@ addhosts:
                     PMIX_ERROR_LOG(rc);
                     goto CLEANUP;
                 }
+                /* unpack what it connected as */
+                count = 1;
+                rc = PMIx_Data_unpack(NULL, buffer, &conn, &count, PMIX_UINT8);
+                if (PMIX_SUCCESS != rc) {
+                    PMIX_ERROR_LOG(rc);
+                    goto CLEANUP;
+                }
 
                 PMIX_OUTPUT_VERBOSE((5, prte_plm_base_framework.framework_output,
                                      "%s plm:base:receive got update_proc_state for vpid %u pid %d state %s exit_code %d",
@@ -1517,7 +1683,7 @@ addhosts:
                     if (NULL == proc) {
                         report_unknown(sender, &name, "state update");
                     } else if (!from_host_daemon(sender, proc) || !pid_reportable(pid) ||
-                        !prte_proc_state_reportable(state)) {
+                        !prte_proc_state_reportable(state) || PRTE_CONN_TOOL < conn) {
                         report_refused(sender, &name, "state update");
                     } else {
                         /* NEVER update the proc state before activating the state
@@ -1526,6 +1692,7 @@ addhosts:
                         proc->pid = pid;
                         proc->exit_code = exit_code;
                         note_launch(proc, state, pid);
+                        note_conn(jdata, proc, conn);
                         PRTE_ACTIVATE_PROC_STATE(&name, state);
                     }
                 }
@@ -1651,19 +1818,27 @@ addhosts:
             PMIX_OUTPUT_VERBOSE((5, prte_plm_base_framework.framework_output,
                                  "%s plm:base:receive got registered for vpid %u",
                                  PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), vpid));
+            count = 1;
+            rc = PMIx_Data_unpack(NULL, buffer, &conn, &count, PMIX_UINT8);
+            if (PMIX_SUCCESS != rc) {
+                PMIX_ERROR_LOG(rc);
+                goto CLEANUP;
+            }
             proc = (prte_proc_t *) pmix_pointer_array_get_item(jdata->procs, vpid);
             if (NULL == proc) {
                 name.rank = vpid;
                 report_unknown(sender, &name, "registration");
-            } else if (!from_host_daemon(sender, proc)) {
+            } else if (!from_host_daemon(sender, proc) || PRTE_CONN_TOOL < conn) {
                 report_refused(sender, &proc->name, "registration");
             } else {
+                note_conn(jdata, proc, conn);
                 proc->state = PRTE_PROC_STATE_REGISTERED;
                 jdata->num_reported++;
             }
             count = 1;
         }
-        if (jdata->num_reported == jdata->num_procs) {
+        /* a job being ended for mixing types does not move on */
+        if (jdata->num_reported == jdata->num_procs && PRTE_CONN_MIXED != jdata->conn_type) {
             PRTE_ACTIVATE_JOB_STATE(jdata, PRTE_JOB_STATE_REGISTERED);
         }
         break;

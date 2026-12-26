@@ -45,7 +45,7 @@ upcall; each file below implements a related group of them.
 | `pmix_server_pub.c` | `publish`/`lookup`/`unpublish` (relayed to the data server; `init_server()` attaches the master to an **external** one). |
 | `pmix_server_notify.c` | `notify_event` (up), and the RML receive that fans a peer's event out to local clients (down). |
 | `pmix_server_group.c` | `group` — a thin pass-through to grpcomm. |
-| `pmix_server_job_ctrl.c` | `job_control` — kill/terminate/signal/define-pset, as daemon commands. |
+| `pmix_server_job_ctrl.c` | `job_control` — kill/terminate/signal, as daemon commands; define-pset/delete-pset, decided by the master — see "Process sets" below. |
 | `pmix_server_monitor.c` | `monitor` — heartbeat/file monitoring, fanned out to all daemons and collected. |
 | `pmix_server_alloc*.c` | `allocate`, relayed to the DVM master and on to a scheduler. |
 | `pmix_server_session.c` | `session_control` — see its own section below. |
@@ -269,7 +269,10 @@ The discriminator is `mdxcbfunc`, not `tproc`: `PRTE_DMX_REQ` is the only
 thing that builds a direct-modex request and it always sets one, and no other
 operation sets it at all. Both halves of `pmix_server_dmdx_resp()` test it —
 the sweep, and the indexed lookup above it, where the index arrived on the
-wire and names a slot that is reused the moment its occupant retires. **So
+wire and names a slot that is reused the moment its occupant retires. The
+de-duplication loop in `dmodex_req()` tests it too: a modex request parked
+behind a scheduler relay was never answered, since that relay's answer
+completes nothing but itself (`dmdx_beside_sched` in `test_prted.c`). **So
 if you add an operation to `local_reqs`, do not set `mdxcbfunc`**, and if you
 ever need to clear it, remember that `rqcon()` NULLing it is the only reason
 a recycled block does not carry the previous occupant's — which this code
@@ -307,18 +310,19 @@ before this change.
 **A request waits here for a key only while its proc is there to post it.**
 When a daemon asks for a key of a proc we host and our PMIx server does not
 have it, `dmdx_check()` looks again every two seconds until it does. PMIx
-drops what a proc posted when it finalizes, so for a proc that had left, that
-wait lasted until the job ended. `prte_pmix_server_proc_has_left()` ends it,
+gives another node nothing that a terminated proc posted, though it holds it,
+and answers a client on the proc's own node, until the namespace is
+deregistered. So for a proc that had left, that wait lasted until the job
+ended. `prte_pmix_server_proc_has_left()` ends it,
 both when the request arrives and at each look, by going on to
 `PMIx_server_dmodex_request2()`. Do not answer
 `PRTE_ERR_NOT_FOUND` for every such proc instead: a proc may initialize again
 after it finalizes, `PRTE_PROC_FLAG_HAS_DEREG` stays set when it does, and
-only the PMIx server knows which of the two it is. The exception is
-`proc_nspace_gone()`: once every proc of the job on this node has terminated,
-its namespace is deregistered here while the job may still run elsewhere, and
-the PMIx server holds a request for a namespace it does not know. We answer
-`PRTE_ERR_NOT_FOUND` for that one. `test_prted` in the container suite covers
-it.
+only the PMIx server knows which of the two it is. It can say so for as long
+as it knows the namespace, which is until the master says the job is over: a
+daemon does not deregister a job because the procs it hosts have ended (see
+[`src/mca/state/prted/AGENTS.md`](../../mca/state/prted/AGENTS.md)).
+`test_prted` in the container suite covers it.
 
 **The same goes for a request from one of our own clients**, which comes
 through `dmodex_req()`. Our PMIx server answers for a local proc itself and
@@ -822,13 +826,8 @@ statuses the loop already treats as success. This needs a PMIx that has
 `PMIX_NSPACE_UPDATE`; without it (`PRTE_PMIX_NSPACE_UPDATE` is 0) the spawn
 directive is refused in `interim()` and not advertised.
 
-A daemon that had finished with the job - its last local proc ended, and
-`state/prted` deregistered the namespace - gives PMIx the grown job as a new
-namespace: `PRTE_JOB_GROW_RANK` is set and `PRTE_JOB_NSPACE_UPDATE` is not.
-`nlocalprocs` is counted as above. PMIx has forgotten the local procs that
-ended with the old registration, and would hold a request for one's data as
-though the proc were still to come, so each is registered and deregistered
-again, which records that it has gone.
+This is so too on a daemon whose own procs of the job have all ended: the
+namespace stays registered until the master says the job is over everywhere.
 
 **None of this is the lazy-procdata derivation.** That answers a request for
 a *per-proc* placement key (`prte_pmix_server_derivable_key()` — rank,
@@ -1020,6 +1019,42 @@ Naming another's reservation (`PMIX_ALLOC_ID`) or a node in it
 for its properties. Whether a caller may operate on a session can take a
 group lookup, so `visible_build()` decides it once per session for the
 query rather than once per node.
+
+Process sets and groups are told the same way: `set_visible()` lets a caller
+see one - its name, its place in the count, its members - if
+`query_permitted()` lets it access the job of any member. Members are not
+filtered one by one, since a shortened list would read as the whole of it.
+Asking for the members of one it may not see is `PMIX_ERR_NO_PERMISSIONS`
+(`test_query_visible_sets` in `test_prted.c`).
+
+**Process sets.** `prte_pmix_server_globals.psets` holds every set, on every
+daemon. One named at launch has the job it is part of in `jdata`; one defined
+at run time with `PMIX_JOB_CTRL_DEFINE_PSET` has none, only its members.
+- **The master decides.** Only it holds every name in use, so `change_pset()`
+  relays the request there (`PRTE_PMIX_PSET`), as a daemon does an allocation
+  request, and `prte_pmix_server_pset_request()` judges it. A definition is
+  held to `targets_permitted()` and to a free name; a deletion to the same
+  access to the jobs of all the members, whoever defined the set and however.
+- **The master changes its own record first, then the rest follow.** It does
+  so in the event that judged the request, so the next one finds the name
+  taken or free. The broadcast is delivered to the master as well, where the
+  handler does nothing.
+- **The answer waits for every daemon.** It goes out from
+  `pset_announced()`, the completion callback of `prte_grpcomm_xcast_nb()`.
+  A caller that deletes a set and defines it again relies on that: once the
+  call returns, each member's own daemon has the new members.
+- **Deleting a set named at launch takes `PRTE_APP_PSET_NAME` off the app**,
+  on every daemon. The sets of a job are registered from that attribute, and
+  a daemon that joins later is sent the job with it: left there, the set
+  would come back.
+- **A run-time set ends with the jobs of its members**, the last of them:
+  `sets_purge()`, from `prte_pmix_server_job_departed()`, which does the same
+  for groups. Until then a daemon that joins the DVM is sent it with the
+  running jobs (`prte_util_pack_job_catchup()`).
+
+`test_pset_requests` in `test_prted.c` covers the decisions, and
+`test_pset_changes` in `contrib/dockerswarm/run-tests.sh` what the daemons
+are told.
 
 `PMIX_QUERY_ALLOCATION` describes each node it lists beyond its name and
 slots:
@@ -1656,7 +1691,9 @@ The parts that matter when editing this file:
   decision is made in **two** places, `pass_request()` here and
   `pmix_server_sched()` in `pmix_server.c` (the relay from a peer daemon), and
   they must agree: otherwise the same request is served or refused depending
-  on which daemon the caller happened to attach to.
+  on which daemon the caller happened to attach to. Both forward it with
+  `prte_pmix_server_session_to_scheduler()`, so the scheduler is told the same
+  about the requester either way (`test_relayed_session_ctrl`).
 - **Parse first, act second.** `parse_directives()` walks the whole array and
   records; nothing acts during the walk. An info array has no defined order,
   and the previous single-pass version mis-handled an `INSTANTIATE` that
@@ -1833,6 +1870,10 @@ and send synchronously before returning, on the thread that just designated
 the primary — so nothing can switch it out from under an in-flight request.
 `PMIx_tool_set_server()` blocks until the PMIx progress thread completes it,
 which is fine from the PRRTE progress thread and fatal from the PMIx one.
+For the scheduler it passes the users one may run as (`PMIX_SERVER_UID`,
+from `prte_pmix_server_scheduler_uid_list()`): PMIx makes a tool that
+attached to us our server only if it runs as our own user or one it is told
+to accept.
 
 The flag this replaced (`scheduler_set_as_server`) recorded "the scheduler has
 been made primary" once and never reconsidered — correct only for as long as
@@ -2082,11 +2123,10 @@ held on another node the PMIx server holding it decides (PMIx's
   `modex_resp` like any other status. Keep the info alive on the request
   until `modex_resp` fires - PMIx holds the pointer.
 - **An answer PRRTE gives itself is checked by PRRTE.** PMIx checks the
-  requester of a job registered with it before it asks us, but a daemon
-  deregisters a job when the job's last process there ends
-  (`track_procs()` in `state/prted`), with the job still running on other
-  nodes. From then on PMIx sends every request for it up, and takes any
-  success as leave for that requester to have the job's data. So
+  requester of a job registered with it before it asks us. For a job it does
+  not hold - its registration has yet to reach it, or the job has just been
+  deregistered - it sends every request up, and takes any success as leave
+  for that requester to have the job's data. So
   `dmodex_req()` asks `prte_pmix_server_data_permitted()` before its
   `PMIx_Get` and before deriving a placement key, and `answer_from_job()`
   asks it on the hosting daemon. That has three answers:
@@ -2162,7 +2202,39 @@ with the sentinel-rank screen, and both the master's own registration
 (`prte_pmix_server_register_tool()`) and its relay for a tool attached
 elsewhere call it, so both refuse the same attaches.
 
-**A tool joins a namespace we hold only as a user that may act as its
+**The rank it takes must be its job script's.** A job is made of tools or of
+clients, never both. A script that starts a `prun` is no PMIx client, so the
+`prun` may stand in for it, and that is what keeps its step in the job's
+allocation. `prte_pmix_server_tool_may_join()` therefore takes a tool on a
+rank of an application job only through the daemon hosting that process, and
+only as the user the process runs as (`prte_pmix_server_job_run_as()`, which
+is the job's owner except for root's job on another user's DVM). Root and our
+own user are not excepted.
+
+**A job is of one type for good.** PMIx says which a connection is by the
+upcall it makes, and the first to connect settles it for the job
+(`prte_job_note_conn()`, `prte_job_t.conn_type`). The hosting daemon refuses
+one of the other type: a client with `PMIX_ERR_NOT_SUPPORTED`, a tool with
+`PMIX_ERR_EXISTS`, which sends a `prun` back under a namespace of its own. A
+daemon sees only its own node, so the type goes to the master with each
+report on a proc (`REGISTERED_CMD`, `UPDATE_PROC_STATE`) and with a tool's
+attach; if two nodes accepted different types, the master ends the job
+(`note_conn()` in `plm_base_receive.c`).
+
+**A connection comes from the process we started.** The pid the kernel
+reports for a client or tool on a rank must be that of the process started
+for it, or of a descendant (`prte_pid_descends_from()`), since a script runs
+the client or `prun` as its child. There is no option to turn this off. It is
+asked where the process is, so `_toolconn()` asks before it relays to the
+master. A process whose own parent has exited descends from nothing of ours
+and is refused. Where PMIx reports no pid - the kernel gave none - there is
+nothing to compare. A client is marked `PRTE_PROC_FLAG_REG` only once it has
+passed every check: the mark holds a proc to finalizing, so a refused
+connection that set it would fail its job. The proc is counted toward its
+job's having registered as the mark is set, so once, although a proc that
+finalizes and initializes again connects again.
+
+**A tool joins another tool's namespace only as a user that may act as its
 owner.** Whatever later asks who a request came from by namespace - the
 owner a spawn inherits from its requester's job, the process a data-server
 request names - takes a tool that joined a job for that job, and what it

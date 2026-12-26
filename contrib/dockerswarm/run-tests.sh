@@ -2052,6 +2052,93 @@ DS=/opt/prte/prte/bin/dataserver
 # ...and the same for the slow stdin reader, for the same reason.
 SC=/opt/prte/prte/bin/slowcat
 
+# One job reading its stdin slowly pauses only what feeds that job.
+#
+# The master used to act on any daemon's flow-control message by pausing
+# every process feeding it stdin, whichever job it was for.
+#
+# Job A is held on node2 without reading; job B, on node3, is in the middle of
+# its own input when that happens and must get the rest of it while A is still
+# held. A is then let go, and must get all of its input too: pausing it was
+# the point, losing any of it is not.
+#
+# And the same for a tool that is not attached to the master: job C's prun is
+# on node2, whose daemon relays its stdin. The master can only have PMIx pause
+# what is connected to the master, so that daemon has to be asked to.
+#
+# Its own function so it can be run alone; test_linux calls it.
+stdin_flow_per_job_case() {
+    local bsz out i
+
+    banner "iof: a job that is slow to read stdin pauses only its own"
+    cleanup_swarm
+    RUN 'nohup prte --daemonize --host node1:4,node2:4,node3:4 >/tmp/prte.out 2>&1 & sleep 8' >/dev/null
+    if ! RUN 'pgrep -x prte >/dev/null'; then
+        bad "no DVM for the per-job flow control case"
+        return
+    fi
+    ON 2 'rm -f /tmp/flow.go /tmp/flow_a.out' >/dev/null 2>&1
+    ON 3 'rm -f /tmp/flow_b.out' >/dev/null 2>&1
+    # well past the 50 queued chunks that make a daemon speak up, plus what
+    # the pipes on the way hold
+    RUN 'rm -f /tmp/flow_a.* /tmp/flow_b.*
+         head -c 1048576 /dev/urandom | base64 > /tmp/flow.in' >/dev/null 2>&1
+    bsz=$(RUN 'wc -c < /tmp/flow.in' | tr -d ' ')
+
+    RUN 'cd /tmp
+         (cat flow.in; sleep 9; cat flow.in) | \
+             timeout 60 prun --host node3:1 -n 1 sh -c "cat > /tmp/flow_b.out" >flow_b.log 2>&1 &
+         sleep 3
+         (cat flow.in; touch /tmp/flow_a.fed) | \
+             timeout 90 prun --host node2:1 -n 1 \
+                 sh -c "while [ ! -e /tmp/flow.go ]; do sleep 1; done; cat > /tmp/flow_a.out" >flow_a.log 2>&1 &
+         sleep 16' >/dev/null 2>&1
+
+    # A has to be paused for the rest to mean anything: its input cannot all
+    # have been taken while nothing is reading it
+    RUN 'test ! -e /tmp/flow_a.fed' \
+        && ok "the job that is not reading had its stdin paused" \
+        || bad "flow control never engaged for the job that is not reading"
+    out=$(ON 3 'wc -c < /tmp/flow_b.out 2>/dev/null' | tr -d ' ')
+    [ -n "$bsz" ] && [ "$out" = "$((2 * bsz))" ] \
+        && ok "...while another job got all of its own ($out bytes)" \
+        || bad "another job's stdin was held up with it: got ${out:-none} of $((2 * bsz)) bytes"
+
+    ON 2 'touch /tmp/flow.go' >/dev/null 2>&1
+    for i in $(seq 1 30); do
+        RUN 'pgrep -x prun >/dev/null' || break
+        sleep 1
+    done
+    out=$(ON 2 'md5sum < /tmp/flow_a.out 2>/dev/null' | awk '{print $1}')
+    [ -n "$out" ] && [ "$out" = "$(RUN 'md5sum < /tmp/flow.in' | awk '{print $1}')" ] \
+        && ok "...and the paused job got all of its own once it read" \
+        || bad "the paused job did not get its stdin back intact: $(RUN 'tail -c 200 /tmp/flow_a.log' | tr '\n' ' ')"
+
+    # the bulk input again, for a prun on node2 and a reader on node3
+    ON 3 'rm -f /tmp/flow.go /tmp/flow_c.out' >/dev/null 2>&1
+    ONT 2 'cd /tmp; rm -f flow_c.*
+           head -c 1048576 /dev/urandom | base64 > flow_c.in
+           (cat flow_c.in; touch /tmp/flow_c.fed) | \
+               timeout 60 prun --host node3:1 -n 1 \
+                   sh -c "while [ ! -e /tmp/flow.go ]; do sleep 1; done; cat > /tmp/flow_c.out" >flow_c.log 2>&1 &
+           sleep 7; test -e /tmp/flow_c.fed && touch /tmp/flow_c.early; wait' >/dev/null 2>&1 &
+    sleep 10
+    ON 3 'touch /tmp/flow.go' >/dev/null 2>&1
+    wait $!
+    ON 2 'test -e /tmp/flow_c.fed && test ! -e /tmp/flow_c.early' \
+        && ok "a tool attached to another daemon is paused too, and let go" \
+        || bad "a tool attached to another daemon was not paused, or never let go"
+    out=$(ON 3 'md5sum < /tmp/flow_c.out 2>/dev/null' | awk '{print $1}')
+    [ -n "$out" ] && [ "$out" = "$(ON 2 'md5sum < /tmp/flow_c.in' | awk '{print $1}')" ] \
+        && ok "...and its job got all of its stdin" \
+        || bad "its job's stdin did not arrive intact: $(ON 2 'tail -c 200 /tmp/flow_c.log' | tr '\n' ' ')"
+    ON 2 'rm -f /tmp/flow_c.*' >/dev/null 2>&1
+    ON 3 'rm -f /tmp/flow.go /tmp/flow_c.out' >/dev/null 2>&1
+    RUN 'timeout 20 pterm >/dev/null 2>&1; rm -f /tmp/flow.in /tmp/flow_a.* /tmp/flow_b.*' >/dev/null 2>&1
+    ON 2 'rm -f /tmp/flow.go /tmp/flow_a.out' >/dev/null 2>&1
+    ON 3 'rm -f /tmp/flow_b.out' >/dev/null 2>&1
+}
+
 # A CHAINED relay: DVM A points at DVM B, and B is A's data server while
 # itself pointing at DVM C, which holds the store.  Three DVMs, and no fewer:
 # the claim that goes wrong is the one A's master attaches to what it sends B,
@@ -2830,7 +2917,7 @@ test_runtime() {
         # what passes here says only that the same-user cases work.
 
         banner "runtime/data_server: one node finishing does not purge the job's data"
-        # A daemon reaches job_teardown() when ITS OWN local procs of a job
+        # A daemon finishes its share of a job when ITS OWN local procs of it
         # have terminated -- the gate is num_terminated == num_local_procs,
         # not the whole job.  It used to send the DVM-wide purge from there,
         # so on a job spanning nodes the first node to finish its share took
@@ -3760,18 +3847,21 @@ test_prted() {
     banner "prted: a Get of a proc that has FINALIZED is answered, not parked"
     # A daemon asked for a key that its PMIx server does not hold waits for
     # the proc to post it, looking again every two seconds.  A proc that has
-    # finalized posts nothing more, and its server has dropped what it did
-    # post, so the daemon went on looking until the job ended.  An
-    # application that finalizes its ranks at different times gets here
-    # without doing anything odd: the slow rank asks for the fast one's data.
+    # finalized posts nothing more, and its server no longer gives other
+    # nodes what it did post, so the daemon went on looking until the job
+    # ended.  An application that finalizes its ranks at different times gets
+    # here without doing anything odd: the slow rank asks for the fast one's
+    # data.
     #
     # The proc on node3 posts its key and exits, while the one on node2 keeps
     # the job alive.  Ask from node4, which hosts neither, both for the key it
     # posted and for one it never did.  The first proc is asked the same way,
     # so that a daemon refusing everything does not pass.
     #
-    # Then ask from node3 itself.  That daemon has nobody to pass the request
-    # on to, and used to keep it, whatever timeout the asker gave.
+    # Then ask from node3 itself.  The PMIx server there still has what the proc
+    # posted, for as long as the job is registered, so the key it posted is
+    # found.  For the one it never posted, the daemon has nobody to pass the
+    # request on to, and used to keep it, whatever timeout the asker gave.
     cleanup_swarm
     if ! RUN 'command -v jobinfo >/dev/null'; then
         skp "jobinfo client not installed -- re-run ./build.sh"
@@ -3799,8 +3889,10 @@ test_prted() {
                     t0=$(date +%s)
                     out=$(PRUN "--host $a:1 -n 1 jobinfo fetchkey $ns $n $key 25" 2>&1)
                     t1=$(date +%s)
-                    echo "$out" | grep -qE 'FETCHKEY-DONE .*NOT[-_ ]FOUND' && [ $((t1 - t0)) -lt 20 ] \
-                        && ok "$key of a proc that finalized on node3 is not found from $a ($((t1 - t0))s)" \
+                    want='NOT[-_ ]FOUND'; what="is not found"
+                    [ "$a $key" = "node3 rr.key" ] && { want=SUCCESS; what="is found"; }
+                    echo "$out" | grep -qE "FETCHKEY-DONE .*$want" && [ $((t1 - t0)) -lt 20 ] \
+                        && ok "$key of a proc that finalized on node3 $what from $a ($((t1 - t0))s)" \
                         || bad "$key of a proc that finalized on node3, asked from $a ($((t1 - t0))s): $(echo "$out" | tr '\n' ' ' | tail -c 200)"
                 done
             done
@@ -4278,9 +4370,8 @@ test_session() {
     elif ! prted_dvm_start 'node1:2,node2:2,node3:2,node4:2'; then
         bad "could not start a DVM for the session-control tests"
     else
-        # name the slot counts explicitly: a node list is parsed by the
-        # dash-host rules, so a bare name means ONE slot -- and it overwrites
-        # the count the pool already had for that node.
+        # a node list is parsed by the dash-host rules; the counts are those
+        # the DVM already has for these nodes, which keep them either way
         out=$(RUN "timeout 60 $SESSCTL instantiate 4242 --hosts node3:2,node4:2 \
                        --np 2 --mapby node -- /bin/sleep 240" 2>&1)
         ns=$(echo "$out" | grep -m1 'pmix.nspace' | awk -F'= ' '{print $2}' | tr -d '\r')
@@ -4490,6 +4581,23 @@ test_session() {
             [ "$(echo "$out" | grep -c '^node2$')" = 2 ] \
                 && ok "...and the node is back in the general pool" \
                 || bad "the node a session gave back is not usable: $(echo "$out" | tr '\n' ' ' | tail -c 200)"
+        fi
+
+        banner "session: a session leaves the head node's slots as they were"
+        # A bare name in a node list reads as one slot. Every other node kept
+        # the count the DVM had for it, and the master's own took the one.
+        out=$(RUN "timeout 60 $SESSCTL instantiate 4291 --hosts node1" 2>&1)
+        if ! echo "$out" | grep -q PMIX_SUCCESS; then
+            bad "could not instantiate session 4291: $(echo "$out" | tr '\n' ' ' | tail -c 200)"
+        else
+            out=$(RUN "timeout 60 $SESSCTL terminate 4291" 2>&1)
+            echo "$out" | grep -q PMIX_SUCCESS \
+                || bad "could not terminate session 4291: $(echo "$out" | tr '\n' ' ' | tail -c 200)"
+            sleep 3
+            out=$(PRUN '--host node1:2 -n 2 hostname' 2>&1)
+            [ "$(echo "$out" | grep -c '^node1$')" = 2 ] \
+                && ok "the head node still has both its slots" \
+                || bad "the head node lost slots to a session: $(echo "$out" | tr '\n' ' ' | tail -c 200)"
         fi
 
         banner "session: an unknown session and a conflicting request are refused"
@@ -5577,9 +5685,10 @@ test_requesters() {
     for n in 1 2; do ON $n 'rm -f /tmp/rqleave.uids'; done
 
     banner "requesters: a job's data stays its own on a node it has finished on"
-    # A daemon drops a job from its PMIx server when the job's last process
-    # on that node ends, and is then asked about it itself - so it has to
-    # check who is asking, as PMIx does while the job is registered.
+    # The daemon keeps the job in its PMIx server when the job's last process
+    # on that node ends, since only the master knows when the job is over. So
+    # who may have its data, and what a process there is told of the job, are
+    # the same as before.
     if [ -z "$d2uri" ]; then
         skp "a job finished on one node: no contact for node2's daemon"
     else
@@ -5613,6 +5722,12 @@ test_requesters() {
             echo "$out" | grep -q "ROLE GET PMIX_ERR_NO_PERMISSIONS" \
                 && ok "...and another user is still refused it" \
                 || bad "another user was given what root had fetched: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+            # the size of the job, which its PMIx server answers from the
+            # registration or not at all (4294967294 is PMIX_RANK_WILDCARD)
+            out=$(ONT 2 "timeout 60 $ROLETOOL '$d2uri' get '$name' 4294967294 pmix.job.size" 2>&1)
+            echo "$out" | grep -q "ROLE GET PMIX_SUCCESS" \
+                && ok "...and the job is still known there" \
+                || bad "node2 forgot a job that is still running: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
         fi
         ON 1 'pkill -f "[s]leep 120"; true'
         for n in 1 2; do ON $n 'rm -f /tmp/rqpart.sh /tmp/rqpart.out'; done
@@ -5635,6 +5750,14 @@ test_requesters() {
         echo "$out" | grep -q "ROLE PSET PMIX_SUCCESS" \
             && ok "root defined a process set over its own job" \
             || bad "root could not define a process set over its own job: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        out=$(RUN "timeout 60 $rq pset-delete rqset-root" 2>&1)
+        echo "$out" | grep -q "ROLE PSET-DELETE PMIX_ERR_NO_PERMISSIONS" \
+            && ok "...which another user may not delete" \
+            || bad "another user's deletion of root's process set was not refused: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        out=$(RUN "timeout 60 $ROLETOOL '$uri' pset-delete rqset-root" 2>&1)
+        echo "$out" | grep -q "ROLE PSET-DELETE PMIX_SUCCESS" \
+            && ok "...and root may" \
+            || bad "root could not delete its own process set: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
     fi
 
     banner "requesters: another user may not join root's tool namespace"
@@ -6159,6 +6282,35 @@ test_requesters() {
             && ok "a scheduler running as a user prte_pmix_scheduler_uids names was accepted" \
             || bad "a scheduler running as a listed user was refused: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
         sleep 2
+
+        banner "requesters: requests go to a scheduler of a user the DVM names"
+        # The DVM makes the scheduler that attached to it its PMIx server to
+        # pass a request on, and PMIx takes one only from a user it is told
+        # to accept. A session request is the scheduler's to decide while
+        # one is attached, and this one has no support for it, so it comes
+        # back unsupported. Were the scheduler not made our server, the DVM
+        # would create the session itself.
+        RUN "timeout 60 $rq scheduler 40 >/tmp/rqlsched.out 2>&1 &"
+        for i in $(seq 1 20); do
+            RUN 'grep -q "ROLE INIT" /tmp/rqlsched.out' 2>/dev/null && break
+            sleep 0.5
+        done
+        if ! RUN 'grep -q "ROLE INIT PMIX_SUCCESS" /tmp/rqlsched.out' 2>/dev/null; then
+            bad "the listed user's scheduler did not connect: $(RUN 'cat /tmp/rqlsched.out' 2>&1 | tr '\n' ' ' | tail -c 250)"
+        else
+            out=$(RUN "timeout 30 $ROLETOOL '$uri' instantiate 4285 node2:2" 2>&1)
+            if echo "$out" | grep -q "ROLE SESSION PMIX_ERR_NOT_SUPPORTED"; then
+                ok "a session request went to the listed user's scheduler"
+            else
+                bad "a session request did not go to the listed user's scheduler: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+                echo "$out" | grep -q "ROLE SESSION PMIX_SUCCESS" && undo=1
+            fi
+        fi
+        ON 1 'pkill -f "[r]oletool.* scheduler"; rm -f /tmp/rqlsched.out; true'
+        sleep 2
+        if [ "${undo:-0}" = 1 ]; then
+            RUN "timeout 60 $SESSCTL terminate 4285" >/dev/null 2>&1
+        fi
         out=$(PRUN '-n 2 --map-by node hostname' 2>&1)
         echo "$out" | grep -qE '^node[12]$' \
             && ok "tools start jobs again once that scheduler has gone" \
@@ -6866,6 +7018,25 @@ test_tools() {
     echo "$out" | grep -q 'INNER RC=1' && echo "$out" | grep -q 'OUTER RC=0' \
         && ok "a failed step is the job script's to handle: prterun returns the script's status" \
         || bad "prterun did not return its job script's status: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    cleanup_swarm
+
+    banner "tools: a job is of clients or of tools, and its connections come from its processes"
+    # The daemon hosting a process holds it to both rules: node2's, here, is
+    # not the master.  peerinfo is a PMIx client.
+    out=$(RUN "timeout -k 5 60 prterun --host node2:1 -n 1 sh -c '$PI 2>&1; echo CLIENT RC=\$?' 2>&1; echo OUTER RC=\$?")
+    echo "$out" | grep -q 'SELF' && echo "$out" | grep -q 'CLIENT RC=0' && echo "$out" | grep -q 'OUTER RC=0' \
+        && ok "a client a script runs as its child connects" \
+        || bad "a client run as a script's child did not connect: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    out=$(RUN "timeout -k 5 90 prterun --host node2:1,node3:1 -n 1 sh -c 'timeout -k 5 30 $INNERPRUN --host node3:1 -n 1 echo STEP-OUTPUT; $PI; echo SCRIPT DONE' 2>&1; echo OUTER RC=\$?")
+    echo "$out" | grep -q 'STEP-OUTPUT' && echo "$out" | grep -q 'SCRIPT DONE' && ! echo "$out" | grep -q 'SELF' \
+        && ok "a client is refused in a job a prun has connected in" \
+        || bad "a client joined a job of tools: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    # Two nodes, one of each: neither daemon sees the other's, so each is
+    # accepted, and the master ends the job when it has heard of both.
+    out=$(RUN "timeout -k 5 90 prterun --host node2:1,node3:1 --map-by node -n 2 sh -c 'if [ \$PMIX_RANK = 0 ]; then timeout -k 5 30 $INNERPRUN --host node2:1 -n 1 echo STEP-OUTPUT; else sleep 5; $PI; fi; sleep 40; echo SCRIPT DONE' 2>&1; echo OUTER RC=\$?")
+    echo "$out" | grep -q 'job has both' && ! echo "$out" | grep -q 'SCRIPT DONE' && ! echo "$out" | grep -q 'OUTER RC=0' \
+        && ok "a job with a tool on one node and a client on another is ended, and says why" \
+        || bad "a job mixed across nodes was not ended: $(echo "$out" | tr '\n' ' ' | tail -c 400)"
     cleanup_swarm
 }
 
@@ -8226,8 +8397,10 @@ test_grpcomm() {
     test_grpcomm_reuse
     test_grpcomm_collision
     test_grpcomm_nonparticipants
+    test_grpcomm_added_members
     test_fence_other_jobs
     test_group_other_jobs
+    test_pset_changes
     test_job_end_ops
     test_fence_straggler
     test_fence_early_arrival
@@ -8315,6 +8488,74 @@ test_grpcomm_collision() {
         || bad "the DVM could not run a follow-on job after the collision ($n of 5)"
 
     RUN 'rm -f /tmp/grp-collide-a.out' >/dev/null 2>&1
+    RUN 'timeout -k 5 30 pterm' >/dev/null 2>&1
+    cleanup_swarm
+}
+
+test_grpcomm_added_members() {
+    local out n mode
+
+    if ! have_nodes 5; then
+        skp "group added members: needs 5 nodes, this run has $NNODES"
+        return
+    fi
+
+    banner "grpcomm: a construct adds members that name nobody"
+    # Ranks 0-2, on node1-node3, found the group and name ranks 3-6 as the
+    # ones to add; those call with no procs at all. The founders' calls come
+    # up the routing tree and the added members' go straight to the HNP, and
+    # the group is complete when it has both. Ranks 5 and 6 share node1 and
+    # node2 with a founder, while node4 and node5 host only added members:
+    # the first is a daemon that both passes a call straight up and takes
+    # part in the rollup, on one tracker, and the second takes no part in
+    # the rollup at all but has to answer its client from the release.
+    #
+    # Each order is run, as each used to fail in its own way: with the
+    # founders first the group formed without waiting for the others, which
+    # then waited for good, and with an added member first nobody finished.
+    # So is a bootstrap, whose founders each name only themselves and go
+    # straight up too. Ranks 2, 3 and 4 are each the only one on their node,
+    # which is how their PMIx servers name them - so to the HNP all three had
+    # the same name, and it took the second and third for the first again.
+    cleanup_swarm
+    if ! RUN "test -x $GC"; then
+        skp "groupcon client not installed -- re-run ./build.sh"
+        return
+    fi
+    if ! prted_dvm_start 'node1:2,node2:2,node3:1,node4:1,node5:1'; then
+        bad "could not start a DVM for the group added-members test"
+        cleanup_swarm
+        return
+    fi
+    for mode in "--hold-last 3" "--delay-founders 3" \
+                "--bootstrap --hold-last 3" "--bootstrap --delay-founders 3"; do
+        out=$(PRUN "-n 7 --map-by node $GC --founders 3 --timeout 20 $mode addgrp" 2>&1)
+        n=$(echo "$out" | grep -c 'CONSTRUCT PMIX_SUCCESS')
+        [ "$n" = 7 ] \
+            && ok "all 7 ranks constructed the group ($mode)" \
+            || bad "$n of 7 ranks constructed the group ($mode): $(echo "$out" | tr '\n' ' ' | tail -c 400)"
+        n=$(echo "$out" | grep -c 'MEMBERS 7$')
+        [ "$n" = 7 ] \
+            && ok "...and each was given all 7 members" \
+            || bad "$n of 7 ranks were given all 7 members ($mode)"
+        n=$(echo "$out" | grep -c 'CID-OK 7$')
+        [ "$n" = 7 ] \
+            && ok "...and what each of them contributed" \
+            || bad "$n of 7 ranks read back all 7 contributions ($mode)"
+    done
+
+    # rank 6 never calls in time: the founders are not handed a group it is
+    # not in, and everyone that called is told who was missing
+    out=$(PRUN "-n 7 --map-by node $GC --founders 3 --timeout 4 --hold-last 12 addtmo 20" 2>&1)
+    n=$(echo "$out" | awk '$1=="GRP" && $3=="CONSTRUCT" && $4=="PMIX_ERR_TIMEOUT" && $2!="6"' | wc -l | tr -d ' ')
+    [ "$n" = 6 ] \
+        && ok "with one added member missing, the 6 that called timed out" \
+        || bad "$n of 6 that called timed out: $(echo "$out" | tr '\n' ' ' | tail -c 400)"
+    n=$(echo "$out" | awk '$1=="GRP" && $2!="6" && $3=="NONPART" && $4=="1" && $5 ~ /:6$/' | wc -l | tr -d ' ')
+    [ "$n" = 6 ] \
+        && ok "...and each was told that rank 6, and only rank 6, never called" \
+        || bad "$n of 6 were told rank 6 alone did not call: $(echo "$out" | grep NONPART | tr '\n' ' ')"
+
     RUN 'timeout -k 5 30 pterm' >/dev/null 2>&1
     cleanup_swarm
 }
@@ -9109,6 +9350,130 @@ test_group_other_jobs() {
     done
     RUN "timeout -k 5 30 pterm --dvm-uri file:$PRTED_URI" >/dev/null 2>&1
     for n in 1 4; do ON $n 'rm -f /tmp/grouphold.*'; done
+    cleanup_swarm
+}
+
+PM=/opt/prte/prte/bin/psetmember
+
+# how many members the DVM's daemon on node $1 says set $2 has
+pset_members() {
+    RUN "timeout -k 5 60 prun --dvm-uri file:$PRTED_URI --host node$1:1 -n 1 $PM members $2" 2>/dev/null \
+        | tr -d '\r' | sed -n "s/^PSETMEMBER MEMBERS $2 //p"
+}
+
+test_pset_changes() {
+    local n out
+
+    banner "process sets: defined and deleted while the DVM runs"
+    # The master decides, tells every daemon, and answers when they have all
+    # been told. So whichever rank asks, and wherever the others are, they
+    # know of a change once the request returns: the client asks its own
+    # daemon at once. At radix 2 node4 is two hops from the master.
+    cleanup_swarm
+    if ! RUN "test -x $PM"; then
+        skp "psetmember client not installed -- re-run ./build.sh"
+        return
+    fi
+    for n in 2 3; do ON $n 'rm -f /tmp/psethold.go'; done
+    if ! prted_dvm_start_mca 'node1:4,node2:4,node3:4,node4:4' \
+            '--prtemca rml_base_radix 2 --prtemca prte_elastic_mode 1'; then
+        bad "could not start a DVM for the process set test"
+        cleanup_swarm
+        return
+    fi
+    out=$(PRUN "--host node1:2,node2:2,node3:2,node4:2 -n 8 --map-by node $PM loop 50" 2>&1)
+    n=$(echo "$out" | grep -c 'PSETMEMBER LOOP rank .* rounds 50 wrong 0')
+    [ "$n" = 8 ] \
+        && ok "a set's members were changed 50 times, and 8 ranks on 4 nodes knew each time" \
+        || bad "$n of 8 ranks were told of every change: $(echo "$out" | grep -E 'WRONG|LOOP|rror' | head -5 | tr '\n' ' ')"
+
+    # The ranks above meet in a fence, whose release is itself a broadcast that
+    # follows the set's, so they cannot tell an answer that waited from one
+    # that did not. A daemon that is stopped can: node4's has no part in the
+    # job, and the request is not to be answered until it runs again.
+    ON 4 "pkill -STOP $PSOPT -x prted" >/dev/null 2>&1
+    PRUN_BG /tmp/psethold.out "--host node2:1,node3:1 -n 2 --map-by node $PM hold waitset /tmp/psethold.go"
+    for _ in $(seq 1 20); do
+        RUN 'grep -q "PSETMEMBER ASKING" /tmp/psethold.out' 2>/dev/null && break
+        sleep 1
+    done
+    sleep 3
+    out=$(RUN 'cat /tmp/psethold.out' 2>&1 | tr '\r\n' '  ')
+    ON 4 "pkill -CONT $PSOPT -x prted" >/dev/null 2>&1
+    if echo "$out" | grep -q "PSETMEMBER ASKING" && ! echo "$out" | grep -q "PSETMEMBER HOLD"; then
+        ok "a definition is not answered while a daemon has yet to be told"
+    else
+        bad "with a daemon stopped, the request was not held: $(echo "$out" | tail -c 250)"
+    fi
+    for _ in $(seq 1 20); do
+        RUN 'grep -q "PSETMEMBER HOLD PMIX_SUCCESS" /tmp/psethold.out' 2>/dev/null && break
+        sleep 1
+    done
+    RUN 'grep -q "PSETMEMBER HOLD PMIX_SUCCESS" /tmp/psethold.out' \
+        && ok "...and is once it has been" \
+        || bad "the held request was never answered: $(RUN 'cat /tmp/psethold.out' 2>&1 | tr '\n' ' ' | tail -c 250)"
+    for n in 2 3; do ON $n 'touch /tmp/psethold.go'; done
+    sleep 2
+    for n in 2 3; do ON $n 'rm -f /tmp/psethold.go'; done
+
+    # a set lasts as long as the job of its members
+    PRUN_BG /tmp/psethold.out "--host node2:1,node3:1 -n 2 --map-by node $PM hold heldset /tmp/psethold.go"
+    for _ in $(seq 1 20); do
+        RUN 'grep -q "PSETMEMBER HOLD PMIX_SUCCESS" /tmp/psethold.out' 2>/dev/null && break
+        sleep 1
+    done
+    n=$(pset_members 4 heldset)
+    [ "$n" = 2 ] && ok "a set is known on a node with none of its members" \
+                 || bad "node4 gives the held set '$n' members, not 2: $(RUN 'cat /tmp/psethold.out' 2>&1 | tr '\n' ' ' | tail -c 250)"
+    out=$(PRUN "--host node1:1 -n 1 --pset heldset hostname" 2>&1)
+    if echo "$out" | grep -q "PMIX_ERR_EXISTS"; then
+        ok "...and a job giving that name with --pset is refused"
+    else
+        bad "a job was given the name of a set in use: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    fi
+    # a daemon that joins later was not there to be told
+    out=$(PRUN "--add-host node5:1 --host node5:1 -n 1 $PM members heldset" 2>&1)
+    echo "$out" | grep -q "PSETMEMBER MEMBERS heldset 2" \
+        && ok "...and a node that has just joined the DVM knows it too" \
+        || bad "a node that joined does not know the held set: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    for n in 2 3; do ON $n 'touch /tmp/psethold.go'; done
+    for _ in $(seq 1 15); do
+        n=$(pset_members 5 heldset)
+        [ "$n" = -1 ] && break
+        sleep 1
+    done
+    [ "$n" = -1 ] && ok "...and it goes when the job of its members ends" \
+                  || bad "the held set still has '$n' members after its job"
+
+    # one named at launch can be deleted as well, on a node that hosts none of it
+    for n in 2 3; do ON $n 'rm -f /tmp/psethold.go'; done
+    PRUN_BG /tmp/psethold.out "--host node2:1,node3:1 -n 2 --map-by node --pset launchset $PM hold other /tmp/psethold.go"
+    for _ in $(seq 1 20); do
+        RUN 'grep -q "PSETMEMBER HOLD PMIX_SUCCESS" /tmp/psethold.out' 2>/dev/null && break
+        sleep 1
+    done
+    n=$(pset_members 5 launchset)
+    [ "$n" = 2 ] && ok "a set named with --pset is known on every node" \
+                 || bad "node5 gives the launched set '$n' members, not 2"
+    out=$(PRUN "--host node4:1 -n 1 $PM delete launchset" 2>&1)
+    n=$(pset_members 2 launchset)
+    echo "$out" | grep -q "PSETMEMBER DELETE PMIX_SUCCESS" && [ "$n" = -1 ] \
+        && ok "...and can be deleted from any" \
+        || bad "deleting the launched set left it '$n' members: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    # a node that joins now is sent the job, which must not bring the set back
+    out=$(PRUN "--add-host node6:1 --host node6:1 -n 1 $PM members launchset" 2>&1)
+    echo "$out" | grep -q "PSETMEMBER MEMBERS launchset -1" \
+        && ok "...and a node that then joins does not know it" \
+        || bad "a node that joined knows a deleted set: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    out=$(PRUN "--host node1:1 -n 1 --pset launchset echo NAME-REUSED" 2>&1)
+    echo "$out" | grep -q "NAME-REUSED" \
+        && ok "...and its name can be given to another job" \
+        || bad "the name of a deleted set was not free: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    for n in 2 3; do ON $n 'touch /tmp/psethold.go'; done
+    sleep 1
+    RUN "timeout -k 5 30 pterm --dvm-uri file:$PRTED_URI" >/dev/null 2>&1
+    for n in 2 3; do ON $n 'rm -f /tmp/psethold.go'; done
+    RUN 'rm -f /tmp/psethold.out' >/dev/null 2>&1
     cleanup_swarm
 }
 
@@ -10251,7 +10616,9 @@ test_errmgr() {
     [ "$n" = "$c " ] \
         && ok "a failed exec always gives the status of a failed start ($c)" \
         || bad "a failed exec gave statuses$w, want $c every time"
-    c=$(prted_count 1 2 3 4 5 6 7 8 9 10)
+    # prterun does not wait for the daemons after a failed start: they are
+    # gone within a second or so, not by the time it returns
+    c=$(prted_settle 10 1 2 3 4 5 6 7 8 9 10)
     [ "$c" = 0 ] && ok "...and no daemon is left behind" \
                  || bad "$c stray prted after a failed start"
     cleanup_swarm
@@ -13088,6 +13455,9 @@ gcc -o /root/staged_marker /root/staged_marker.c' >/dev/null 2>&1
     cleanup_swarm
 
 
+    stdin_flow_per_job_case
+    cleanup_swarm
+
     banner "iof: stdin forwarded to a REMOTE proc (HNP -> prted -> proc)"
     # Rank 0 is mapped onto node2, not the head node, so every stdin byte must
     # travel HNP -> RML(PRTE_RML_TAG_IOF_PROXY) -> prted -> the proc's stdin
@@ -13185,10 +13555,9 @@ gcc -o /root/staged_marker /root/staged_marker.c' >/dev/null 2>&1
         # PRTE_IOF_MAX_INPUT_BUFFERS (50 queued chunks), which is what makes
         # the daemon send the HNP a flow-control message.
         #
-        # That message consists of NOTHING but the stream tag -- no proc, no
-        # count, no payload -- and it travels on PRTE_RML_TAG_IOF_HNP, the same
-        # tag forwarded output uses.  The HNP used to unpack the tag and then
-        # reach straight for a proc, which on a tag-only buffer fails, so a
+        # That message names a job and nothing more -- no count, no payload --
+        # and it travels on PRTE_RML_TAG_IOF_HNP, the same tag forwarded
+        # output uses.  The HNP used to read it as output, which fails, so a
         # perfectly ordinary slow reader produced a PMIx unpack error on the
         # user's terminal.  The HNP now screens the XON/XOFF mask first.
         #

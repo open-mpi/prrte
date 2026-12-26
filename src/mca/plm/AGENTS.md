@@ -153,7 +153,7 @@ environment and either offers itself or bows out:
 | `pals` | 100 (MCA `plm_pals_priority`) | Always offers itself — **but only built where Cray PALS is detected** (`PRTE_CHECK_PALS`), so it is simply absent elsewhere. |
 | `slurm` | 75 | a Slurm job id is in the environment and Slurm answers `--version` — both via [`common/slurm`](../common/slurm/AGENTS.md), which probes once for every Slurm component. |
 | `lsf` | 75 | `LSB_JOBID` set, IBM CSM **not** enabled (`CSM_ALLOCATION_ID` unset), and `lsb_init()` succeeds. Only built when LSF headers/libs are found. |
-| `tm` | 75 | `PBS_ENVIRONMENT` and `PBS_JOBID` set, and the TM helper `prte_tm_spawn` is installed in `<libexecdir>/prte` (without it: a `no-helper` warning, and `ssh` launches). Built when configure finds the TM library (`--with-tm`, or under `--with-pbs`); only the helper links it. |
+| `tm` | 75 | `PBS_ENVIRONMENT` and `PBS_JOBID` set, and the TM helper `prte_tm_spawn` is installed in `<libexecdir>/prte` (without it: a `no-helper` warning, and `ssh` launches). Built `--with-pbs`, which needs PBS's TM library; only the helper links it. |
 | `ssh` | 10 (MCA `plm_ssh_priority`) | Always available once a launch agent (`ssh`/`rsh`, or `qrsh`/`llspawn`) is found in PATH. The **default/fallback**. |
 
 Because it is pick-one, in a SLURM allocation `slurm` (75) beats `ssh`
@@ -356,8 +356,8 @@ master it also registers the stack-trace recv; the base
 
 `prte_plm_base_pack_state_for_proc()` and
 `prte_plm_base_pack_state_update()` build the body of the report a daemon
-sends the HNP: per job, the nspace, then `{rank, pid, state, exit_code}`
-per proc, then a `PMIX_RANK_INVALID` terminator. They are deliberately in
+sends the HNP: per job, the nspace, then `{rank, pid, state, exit_code,
+conn_type}` per proc, then a `PMIX_RANK_INVALID` terminator. They are deliberately in
 the same file as `prte_plm_base_recv()`, which is the only thing that
 reads them — the wire carries no format version, so the pair has to
 change in one commit, and there used to be three separate copies of the
@@ -397,8 +397,9 @@ thread-safe on the progress thread) and switches on
 
   Two things about this path are worth internalizing. **Every rejection
   must happen before the job is added to `session->jobs`** — that array
-  borrows its entries and nothing ever removes one, so a job rejected
-  afterwards stays as a phantom for the life of the session. And **the job
+  borrows its entries, so a job rejected afterwards stays as a phantom for the
+  life of the session unless `prte_plm_base_leave_session()` takes it out. And
+  **the job
   arrives with no namespace, so this is where it is named**: the requester
   cannot name it (the jobid counter is the HNP's), and an empty namespace
   is a *wildcard* to `PMIx_Check_nspace`, so an unnamed job matches every
@@ -418,17 +419,21 @@ thread-safe on the progress thread) and switches on
   pid, state, exit code or count - and is logged at verbosity 1.
 - **`PRTE_PLM_UPDATE_PROC_STATE`** — daemons report per-proc pid/state/
   exit-code; the handler activates the corresponding proc state.
-- **`PRTE_PLM_REGISTERED_CMD`** — procs registered for sync; advances to
-  `REGISTERED` when all report.
+- **`PRTE_PLM_REGISTERED_CMD`** — procs registered for sync, each as
+  `{rank, conn_type}`; advances to `REGISTERED` when all report. The type,
+  here and in `UPDATE_PROC_STATE`, says whether the proc connected as a
+  client or a tool; a job with both is ended (`note_conn()`).
 - **`PRTE_PLM_READY_FOR_DEBUG_CMD`** — debugger-stop bookkeeping.
 - **`PRTE_PLM_LOCAL_LAUNCH_COMP_CMD`** — a daemon reports its local app
   procs launched (pid + state); advances to `STARTED` on the first and
   `RUNNING` when `num_launched == num_procs`.
 - **`PRTE_PLM_TOOL_ATTACHED_CMD`** — register a connecting tool as a job.
-  A tool naming an existing namespace may take a rank it already has (a
-  tool started from a job script inherits one), but may add a rank only to
-  a tool's namespace: a rank added to an application job never retires, so
-  the job never completes. That attach is refused with `PMIX_ERR_EXISTS`,
+  A tool may take a rank of an application job only as the tool a job script
+  started, which inherits the script's: the rank exists, the reporting daemon
+  hosts it, and the tool runs as the user the job's processes do. It may add
+  a rank only to a tool's namespace: one added to an application job never
+  retires, so the job never completes. Any other attach is refused with
+  `PMIX_ERR_EXISTS`,
   and the tool's `PMIx_tool_init` fails with it. PMIx connects a tool again
   under a namespace of its own only when the refused name is the one in its
   environment, which here means an environment naming a rank the job does

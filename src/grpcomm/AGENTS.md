@@ -1185,12 +1185,14 @@ and payload.
   membership up as calls arrive, so there the daemon is all there is to
   check.
 - Otherwise it builds the signature from `grpid` + `procs` (a NULL `procs`
-  marks a bootstrap **follower**), scans the directives
+  marks an added member, or **follower**), scans the directives
   (`prte_grpcomm_group_parse_directives()`), gets-or-creates the tracker,
   and relays.
-- **Bootstrap** ops send **directly to the HNP** (no rollup tree — each
-  daemon reports straight to the controller); non-bootstrap ops send to
-  self on `PRTE_RML_TAG_GROUP`.
+- A **solo call** — a bootstrap leader's, or an added member's (a
+  follower's), each one proc's (`solo_call()`) — goes **directly to the
+  HNP**; every other one is sent to self on `PRTE_RML_TAG_GROUP` and goes up
+  the tree. That is decided by the call, not by its tracker: see *Added
+  members* below.
 
 **A signature owns its arrays — always.** A directive can carry a proc
 array (`PMIX_GROUP_ADD_MEMBERS` does), and
@@ -1229,13 +1231,42 @@ the old loops against the index over random lists drawn from few enough
 names that every kind of match occurs.
 
 **Completion** is `nleaders_reported >= nleaders && nfollowers_reported >=
-nfollowers` for bootstrap, else `nreported >= nexpected` — `>=` rather
+nfollowers` for bootstrap, else `nreported >= nexpected` and, on the HNP,
+every added member it waits for — `>=` rather
 than `==` because a fault can lower `nexpected` under a tracker that has
 already counted more than it now needs; the `converged` latch keeps that
 from answering twice. A bootstrap additionally requires `0 < nleaders`:
 both counts are zero until the first *leader* arrives to supply them, so
 without that guard a tracker created by a follower would satisfy `>= 0` on
 its own and converge on one contribution with an empty membership.
+
+**Added members, without a bootstrap.** `PMIX_GROUP_ADD_MEMBERS` works in
+both kinds of construct. In the ordinary kind the founders all name each
+other and roll up the tree, while the members they add call with no procs,
+straight to the HNP, in any order. Four things follow:
+
+- **A follower's call does not say which kind it is.** The tracker it opens
+  is neither (`!bootstrap && !rollup`) and cannot complete. The first call
+  that names the members starts the rollup on it (`start_rollup()`), and
+  clears `sig->follower`, because that signature is what goes up the tree.
+- **The HNP needs both** the rollup and a call from each added member it is
+  waiting for. `added_due` holds those by name, and `find_added_due()` works
+  them out again whenever the membership, the daemons or the jobs change. One
+  who is also listed as a member takes part as such, and is not waited for.
+- **What the added members sent is kept apart** (`added_grpinfo`,
+  `added_endpts`) until the operation completes. A fault
+  restarts the rollup, which discards what came up the tree so that the
+  daemons can send it again; nobody would send these again.
+- **A follower's call is not `my_contribution`.** A daemon can host both an
+  added member and a founder that has yet to call, and must not answer an
+  expiry or a restart with the former's.
+
+When the time runs out the HNP stops waiting for them, and the operation
+fails with `PMIX_ERR_TIMEOUT` naming those that did not call - from
+`added_due`, not from a participant blob: a blob speaks for every member on
+its daemon, and an added member's names only itself. A tracker that
+only followers have called for is treated as a bootstrap is by a fault: it
+is aborted.
 
 **A leader or follower counts once per proc.** Its contribution carries the
 participant blob its server reported, and `prte_grpcomm_solo_is_new()`
@@ -1244,7 +1275,10 @@ repeated by the same proc does not count twice. A solo call goes up from
 its server alone, so its blob names exactly one proc. A blob naming more
 counts for nothing and notes nobody: no server makes one. A blob naming
 nobody, or one that cannot be read, still counts, because without a list
-its calls cannot be told apart. The procs counted are kept in a hash table
+its calls cannot be told apart. The PMIx server names a caller that is its
+job's only proc on its node as `PMIX_RANK_LOCAL_PEERS`, which is the same name
+on every node, so `prte_grpcomm_blob_procs()` looks up the rank from the
+daemon the blob came from. The procs counted are kept in a hash table
 (`solo_seen`, made on first use, keyed by zero-padded namespace and rank).
 A bootstrap of N leaders and followers counts N of them on the HNP's
 progress thread, and a list searched end to end cost N²/2 comparisons.
@@ -1336,6 +1370,10 @@ than appending a second, so the destruct after a reuse finds the group
 that is; and it drops a group once every member's job has ended
 (`prte_pmix_server_job_departed()`). The PMIx servers screen their own
 clients' requests against what they hold; this is the DVM-wide half (N07).
+An ID is shared by every job on the DVM, not kept per user, on purpose: two
+jobs of one user collide in the same way, and the PMIx servers find a group by
+its ID alone. `docs/how-things-work/process-groups.rst` tells users so, and to
+put a namespace in the ID.
 
 **One group ID, two memberships: every participant fails.** The PMIx
 server checks that the calls *it* collects for one ID name the same
@@ -1393,7 +1431,12 @@ controller sets the deadline, once (`expire_group_op()`): on its own timer
 contribution carrying `PMIX_ERR_TIMEOUT`, which every daemon reports to the
 controller as soon as it sees one (`note_timed_out()`), on
 `PRTE_RML_TAG_GROUP_EXPIRE`, because its parent may hold that contribution
-back. The controller then broadcasts the expiry order on the same tag.
+back. Each daemon asks once, and once more after each restart, since the
+daemon that was lost may have been carrying the request. It is not sent
+reliably: that is a queue of its own, and the request must not fall behind the
+contribution it is about - one that names no round, arriving after that round
+was released, would expire the next. The controller then broadcasts the expiry
+order on the same tag.
 Each daemon hosting a member whose own contribution is not yet in calls
 `PMIx_server_collective_expire()`; if its server held nothing - no member
 there called - it contributes an empty list with the timeout status itself

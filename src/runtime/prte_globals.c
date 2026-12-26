@@ -951,6 +951,7 @@ static void prte_job_construct(prte_job_t *job)
     job->map = NULL;
     job->bookmark = NULL;
     job->state = PRTE_JOB_STATE_UNDEF;
+    job->conn_type = PRTE_CONN_NONE;
 
     job->num_mapped = 0;
     job->num_launched = 0;
@@ -964,6 +965,9 @@ static void prte_job_construct(prte_job_t *job)
      * map from nothing, so a job with no interested daemon - which is
      * most of them - carries no allocation at all. */
     PMIX_CONSTRUCT(&job->iof_daemons, pmix_bitmap_t);
+    job->stdin_behind = false;
+    job->stdin_paused = false;
+    PMIX_CONSTRUCT(&job->stdin_producers, pmix_list_t);
     job->num_local_procs = 0;
 
     job->flags = 0;
@@ -1004,6 +1008,7 @@ static void prte_job_destruct(prte_job_t *job)
     }
 
     PMIX_DESTRUCT(&job->iof_daemons);
+    PMIX_LIST_DESTRUCT(&job->stdin_producers);
 
     for (n = 0; n < job->apps->size; n++) {
         if (NULL == (app = (prte_app_context_t *) pmix_pointer_array_get_item(job->apps, n))) {
@@ -1223,6 +1228,17 @@ static void prte_node_destruct(prte_node_t *node)
 PMIX_CLASS_INSTANCE(prte_node_t, pmix_list_item_t,
                     prte_node_construct, prte_node_destruct);
 
+bool prte_job_note_conn(prte_job_t *jdata, prte_proc_t *proc, prte_conn_type_t type)
+{
+    if (PRTE_CONN_NONE == jdata->conn_type) {
+        jdata->conn_type = type;
+    } else if (type != jdata->conn_type) {
+        return false;
+    }
+    proc->conn_type = type;
+    return true;
+}
+
 static void prte_proc_construct(prte_proc_t *proc)
 {
     proc->name = *PRTE_NAME_INVALID;
@@ -1235,6 +1251,7 @@ static void prte_proc_construct(prte_proc_t *proc)
     proc->last_errmgr_state = PRTE_PROC_STATE_UNDEF;
     proc->state = PRTE_PROC_STATE_UNDEF;
     proc->launch = PRTE_PROC_LAUNCH_UNKNOWN;
+    proc->conn_type = PRTE_CONN_NONE;
     proc->app_idx = 0;
     proc->node = NULL;
     proc->obj = NULL;
